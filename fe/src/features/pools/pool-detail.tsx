@@ -14,6 +14,7 @@ import { PoolStats } from './pool-stats';
 import { PoolLinks } from './pool-links';
 import { PoolTransactionList } from './pool-transaction-list';
 import { SwapTrigger } from './swap-trigger';
+import type { UsdPrices } from '@/trading/trade-usd';
 import { formatPoolFee, isHighFeePool, short as symbol } from './pool-format';
 import { StickyDetailHeader } from '@/components/sticky-detail-header';
 
@@ -33,6 +34,18 @@ export function PoolDetail({ pool, trades, candles, history = null, chartRange, 
   // together — never one without the other.
   const pairLabel = `${displayedSymbol ?? symbol(pool.displayedToken)} / ${quote}`;
   const icon = chainIcon(pool.chainId);
+  // Derive per-token USD prices for the Swap modal: `pool.priceUsd` is the USD price of
+  // `pool.displayedToken`, and `pool.priceInQuote` is `other` units per 1 `displayedToken`.
+  const displayedUsdNum = pool.priceUsd !== null ? Number(pool.priceUsd) : NaN;
+  const priceInQuoteNum = pool.priceInQuote !== null ? Number(pool.priceInQuote) : NaN;
+  const otherUsdNum = Number.isFinite(displayedUsdNum) && displayedUsdNum > 0
+    && Number.isFinite(priceInQuoteNum) && priceInQuoteNum > 0
+    ? displayedUsdNum / priceInQuoteNum
+    : NaN;
+  const usdPrices: UsdPrices = {
+    [pool.displayedToken.toLowerCase()]: Number.isFinite(displayedUsdNum) && displayedUsdNum > 0 ? pool.priceUsd : null,
+    [other.toLowerCase()]: Number.isFinite(otherUsdNum) && otherUsdNum > 0 ? String(otherUsdNum) : null,
+  };
   return <article className="space-y-4">
     <nav aria-label="Breadcrumb" className="flex items-center gap-1 text-base text-muted-foreground">
       <Link href="/pools">Pools</Link>
@@ -110,6 +123,7 @@ export function PoolDetail({ pool, trades, candles, history = null, chartRange, 
             hooks={pool.hooks as `0x${string}`}
             explorerBase={explorerBase ?? null}
             targetChainName={chainName(pool.chainId)}
+            usdPrices={usdPrices}
           />
         )}
         <PoolStats

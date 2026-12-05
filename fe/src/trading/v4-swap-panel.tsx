@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { type Address, formatUnits, maxUint256, zeroAddress } from 'viem';
 import { useAccount, useBalance, usePublicClient, useReadContract } from 'wagmi';
 import { chainName, DEFAULT_CHAIN_ID } from '@/api/chains';
+import { quoteLogoUri } from '@/api/quote-logo';
 import { getChainTradingContracts } from './chain-contracts';
 import { erc20Abi } from './erc20Abi';
 import { universalRouterAbi } from './universalRouterAbi';
@@ -76,7 +77,7 @@ export function V4SwapPanel({ poolKey, tokenA, tokenB, explorerBase, usdPrices, 
   });
   const amountIn = amounts.amountIn;
 
-  const { data: tokenInBalance } = useReadContract({
+  const tokenInBalanceQuery = useReadContract({
     address: tokenIn.address,
     abi: erc20Abi,
     functionName: 'balanceOf',
@@ -84,6 +85,7 @@ export function V4SwapPanel({ poolKey, tokenA, tokenB, explorerBase, usdPrices, 
     chainId: targetChainId,
     query: { enabled: Boolean(account) && !isNativeIn },
   });
+  const tokenInBalance = tokenInBalanceQuery.data;
   const nativeBalance = useBalance({
     address: account,
     chainId: targetChainId,
@@ -117,9 +119,13 @@ export function V4SwapPanel({ poolKey, tokenA, tokenB, explorerBase, usdPrices, 
   // while status stays 'confirmed', not just once per confirmation.
   const wasConfirmed = useRef(false);
   useEffect(() => {
-    if (!wasConfirmed.current && submission.status === 'confirmed') erc20Allowance.refetch();
+    if (!wasConfirmed.current && submission.status === 'confirmed') {
+      erc20Allowance.refetch();
+      void nativeBalance.refetch?.();
+      void tokenInBalanceQuery.refetch?.();
+    }
     wasConfirmed.current = submission.status === 'confirmed';
-  }, [submission.status, erc20Allowance]);
+  }, [submission.status, erc20Allowance, nativeBalance, tokenInBalanceQuery]);
 
   const sellBalance = isConnected ? (isNativeIn ? nativeBalance.data?.value : tokenInBalance) : undefined;
   const hasInsufficientBalance = sellBalance !== undefined && sellBalance < amountIn;
@@ -186,7 +192,11 @@ export function V4SwapPanel({ poolKey, tokenA, tokenB, explorerBase, usdPrices, 
   const priceFor = (token: V4SwapToken) => usdPriceFor(usdPrices, token.address);
   const quoteState = deriveQuoteState({ source: amounts.source, reverseStatus: amounts.reverseStatus, amountIn, outputAmount: quote.outputAmount, errorMessage: quote.errorMessage });
   const fixedSelector = (token: V4SwapToken, menuPlacement: 'above' | 'below' = 'below') => {
-    const option = { key: token.address, symbol: token.symbol ?? '—', logoUri: token.logoUri ?? null };
+    const option = {
+      key: token.address,
+      symbol: token.symbol ?? '—',
+      logoUri: quoteLogoUri(token.address, token.logoUri ?? null, targetChainId),
+    };
     return <TokenSelector options={[option]} selected={option} onSelect={() => {}} chainId={targetChainId} menuPlacement={menuPlacement} />;
   };
 

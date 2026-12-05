@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { type Address, formatUnits, zeroAddress } from 'viem';
 import { useAccount, useBalance, usePublicClient, useReadContract } from 'wagmi';
 import { chainName, DEFAULT_CHAIN_ID } from '@/api/chains';
+import { quoteLogoUri } from '@/api/quote-logo';
 import { openWalletDialog } from '@/wallet/open-wallet-dialog';
 import { curveTradeAbi } from './curveAbi';
 import { erc20Abi } from './erc20Abi';
@@ -64,8 +65,12 @@ export function CurveSwapPanel({
   const isWrongChain = chainId !== targetChainId;
 
   const launched: PanelToken = { address: tokenAddress, symbol: tokenSymbol ?? null, decimals: tokenDecimals, logoUri: tokenLogoUri ?? null };
-  // The launch detail does not carry a quote-asset logo today, so the selector shows a letter avatar.
-  const quoteTok: PanelToken = { address: quoteAsset.address, symbol: quoteAsset.symbol, decimals: quoteAsset.decimals, logoUri: null };
+  const quoteTok: PanelToken = {
+    address: quoteAsset.address,
+    symbol: quoteAsset.symbol,
+    decimals: quoteAsset.decimals,
+    logoUri: quoteLogoUri(quoteAsset.address, null, targetChainId),
+  };
   const tokenIn = direction === 'buy' ? quoteTok : launched;
   const tokenOut = direction === 'buy' ? launched : quoteTok;
 
@@ -93,7 +98,7 @@ export function CurveSwapPanel({
     chainId: targetChainId,
     query: { enabled: sellsNative && Boolean(account) },
   });
-  const { data: tokenInBalance } = useReadContract({
+  const tokenInBalanceQuery = useReadContract({
     address: tokenIn.address,
     abi: erc20Abi,
     functionName: 'balanceOf',
@@ -101,7 +106,14 @@ export function CurveSwapPanel({
     chainId: targetChainId,
     query: { enabled: !sellsNative && Boolean(account) },
   });
+  const tokenInBalance = tokenInBalanceQuery.data;
   const allowance = useTokenAllowance(sellsNative ? undefined : tokenIn.address, sellsNative ? undefined : curveAddress, targetChainId);
+
+  const sellBalance = isConnected ? (sellsNative ? nativeBalance.data?.value : tokenInBalance) : undefined;
+  const hasInsufficientBalance = sellBalance !== undefined && sellBalance < amountIn;
+  // Don't prompt the user to approve an amount they're already known not to hold.
+  const needsApproval = !sellsNative && amountIn > 0n && !hasInsufficientBalance && allowance.allowance < amountIn;
+
   const useWalletQuote = Boolean(account && !isWrongChain);
   const walletQuote = useCurveQuote({
     curveAddress: useWalletQuote ? curveAddress : undefined,
@@ -111,11 +123,17 @@ export function CurveSwapPanel({
     nativeValue: sellsNative ? amountIn : undefined,
     chainId: targetChainId,
   });
-  // No wallet (or connected on another chain): simulate as a synthetic funded account on targetChainId.
+  // When disconnected / wrong chain, OR when the connected wallet's own simulation reverts because
+  // it does not yet hold enough balance or allowance (e.g. previewing a larger trade, selling before
+  // approving, or 1-click EIP-5792 approve+trade batching), fall back to the synthetic funded +
+  // approved simulation so the user still sees a live quote, Min received, and Price impact.
+  const walletQuoteBlockedByBalanceOrAllowance =
+    useWalletQuote && (hasInsufficientBalance || needsApproval) && walletQuote.outputAmount === null && walletQuote.errorMessage !== null;
+  const useSyntheticMain = !useWalletQuote || walletQuoteBlockedByBalanceOrAllowance;
   const syntheticQuote = useSyntheticCurveQuote({
-    curveAddress, direction, amountIn, tokenAddress, quoteAssetAddress: quoteAsset.address, isNativeQuote, enabled: !useWalletQuote, chainId: targetChainId,
+    curveAddress, direction, amountIn, tokenAddress, quoteAssetAddress: quoteAsset.address, isNativeQuote, enabled: useSyntheticMain, chainId: targetChainId,
   });
-  const quote = useWalletQuote ? walletQuote : syntheticQuote;
+  const quote = useSyntheticMain ? syntheticQuote : walletQuote;
   // The curve holds the token reserve, so the transfer probe uses the amounts for this quote.
   const tokenWarning = useTokenFeeWarning([
     { ...launched, amount: tokenIn.address === launched.address ? amountIn : quote.outputAmount },
@@ -130,10 +148,12 @@ export function CurveSwapPanel({
     nativeValue: sellsNative && probeIn !== null ? probeIn : undefined,
     chainId: targetChainId,
   });
+  const useSyntheticProbe = !useWalletQuote
+    || ((hasInsufficientBalance || needsApproval) && walletProbeQuote.outputAmount === null && walletProbeQuote.errorMessage !== null);
   const syntheticProbeQuote = useSyntheticCurveQuote({
-    curveAddress, direction, amountIn: probeIn ?? 0n, tokenAddress, quoteAssetAddress: quoteAsset.address, isNativeQuote, enabled: !useWalletQuote, chainId: targetChainId,
+    curveAddress, direction, amountIn: probeIn ?? 0n, tokenAddress, quoteAssetAddress: quoteAsset.address, isNativeQuote, enabled: useSyntheticProbe, chainId: targetChainId,
   });
-  const probeQuote = useWalletQuote ? walletProbeQuote : syntheticProbeQuote;
+  const probeQuote = useSyntheticProbe ? syntheticProbeQuote : walletProbeQuote;
   // Price impact = how much worse this trade's rate is than a small (1%) probe quote's rate, which sits on the marginal price.
   const impact = describePriceImpact(priceImpactBps({ amountIn, output: quote.outputAmount, probeIn, probeOut: probeQuote.outputAmount }), 'curve');
   const impactAck = usePriceImpactAck(amountIn, impact.level);
@@ -142,20 +162,19 @@ export function CurveSwapPanel({
   const paymasterCapable = usePaymasterCapability(targetChainId);
   const isSubmitting = submission.status === 'pending' || submission.status === 'confirming';
 
-  const sellBalance = isConnected ? (sellsNative ? nativeBalance.data?.value : tokenInBalance) : undefined;
-  const hasInsufficientBalance = sellBalance !== undefined && sellBalance < amountIn;
-  // Don't prompt the user to approve an amount they're already known not to hold.
-  const needsApproval = !sellsNative && amountIn > 0n && !hasInsufficientBalance && allowance.allowance < amountIn;
-
-  useRefetchQuoteAfterApproval(allowance.isConfirmingApproval, quote.refetch);
+  useRefetchQuoteAfterApproval(allowance.isConfirmingApproval, walletQuote.refetch);
 
   // A batched approve+trade confirms the ERC20->curve allowance without ever going through
-  // allowance's own approve() (what its internal refetch-after-receipt watches for).
+  // allowance's own approve(), and every confirmed trade updates the user's on-chain sell balance.
   const wasConfirmed = useRef(false);
   useEffect(() => {
-    if (!wasConfirmed.current && submission.status === 'confirmed') allowance.refetch();
+    if (!wasConfirmed.current && submission.status === 'confirmed') {
+      allowance.refetch();
+      void nativeBalance.refetch?.();
+      void tokenInBalanceQuery.refetch?.();
+    }
     wasConfirmed.current = submission.status === 'confirmed';
-  }, [submission.status, allowance]);
+  }, [submission.status, allowance, nativeBalance, tokenInBalanceQuery]);
 
   function submitTrade() {
     if (isWrongChain || amountIn === 0n || !account || quote.outputAmount === null) return;

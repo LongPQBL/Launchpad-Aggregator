@@ -6,6 +6,7 @@ import { chainName, DEFAULT_CHAIN_ID } from '@/api/chains';
 import { Button } from '@/components/ui/button';
 import { Dialog } from '@/components/ui/dialog';
 import { SwapPanel, type SwapToken } from '@/trading/swap-panel';
+import type { UsdPrices } from '@/trading/trade-usd';
 import { V4SwapPanel } from '@/trading/v4-swap-panel';
 
 export interface SwapTriggerProps {
@@ -19,9 +20,10 @@ export interface SwapTriggerProps {
   hooks: Address;
   explorerBase: string | null;
   targetChainName?: string;
+  usdPrices?: UsdPrices;
 }
 
-export function SwapTrigger({ chainId = DEFAULT_CHAIN_ID, protocol, poolId, tokenA, tokenB, fee, tickSpacing, hooks, explorerBase, targetChainName }: SwapTriggerProps) {
+export function SwapTrigger({ chainId = DEFAULT_CHAIN_ID, protocol, poolId, tokenA, tokenB, fee, tickSpacing, hooks, explorerBase, targetChainName, usdPrices }: SwapTriggerProps) {
   const [open, setOpen] = useState(false);
   const resolvedChainName = targetChainName ?? chainName(chainId);
   return (
@@ -36,9 +38,10 @@ export function SwapTrigger({ chainId = DEFAULT_CHAIN_ID, protocol, poolId, toke
             tokenB={tokenB}
             explorerBase={explorerBase}
             targetChainName={resolvedChainName}
+            usdPrices={usdPrices}
           />
         ) : (
-          <SwapPanel chainId={chainId} poolAddress={poolId} venue={protocol === 'uniswap_v2' ? 'v2' : 'v3'} tokenA={tokenA} tokenB={tokenB} explorerBase={explorerBase} targetChainName={resolvedChainName} />
+          <SwapPanel chainId={chainId} poolAddress={poolId} venue={protocol === 'uniswap_v2' ? 'v2' : 'v3'} tokenA={tokenA} tokenB={tokenB} explorerBase={explorerBase} targetChainName={resolvedChainName} usdPrices={usdPrices} />
         )}
       </Dialog>
     </>

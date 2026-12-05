@@ -615,6 +615,35 @@ describe('button states', () => {
     expect(screen.getByLabelText('Buy amount')).toHaveValue('7');
   });
 
+  it('falls back to the synthetic quote when a connected wallet simulation reverts due to insufficient balance or missing allowance', () => {
+    hooks.balance = { data: { value: 0n }, isLoading: false };
+    hooks.simulateError = new Error('insufficient funds for gas * price + value');
+    synthetic.result = { outputAmount: 4_200_000_000_000_000_000n, isLoading: false, errorMessage: null, refetch: vi.fn() };
+    const { unmount } = render(panel(nativeQuote));
+    typeSell('0.01');
+    expect(synthetic.calls.some((call) => call.enabled)).toBe(true);
+    expect(screen.getByLabelText('Buy amount')).toHaveValue('4.2');
+    expect(screen.queryByText(/quote unavailable/i)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Not enough ETH' })).toBeDisabled();
+    unmount();
+
+    // Selling tokens before approving: wallet simulation reverts on ERC20InsufficientAllowance,
+    // synthetic fallback supplies the quote so the user sees output + Min received and 1-click
+    // batching can submit [approve, sell] without being stuck on "Quote unavailable".
+    hooks.allowance = 0n;
+    hooks.capabilities = { 4663: { atomic: { status: 'supported' } } };
+    hooks.simulateError = new Error('ERC20InsufficientAllowance');
+    synthetic.calls = [];
+    synthetic.result = { outputAmount: 500_000_000_000_000n, isLoading: false, errorMessage: null, refetch: vi.fn() };
+    render(panel(nativeQuote, { tokenSymbol: 'MEME' }));
+    flip();
+    typeSell('1');
+    expect(synthetic.calls.some((call) => call.enabled)).toBe(true);
+    expect(screen.getByLabelText('Buy amount')).toHaveValue('0.0005');
+    fireEvent.click(screen.getByRole('button', { name: 'Swap' }));
+    expect(hooks.sendCalls).toHaveBeenCalledTimes(1);
+  });
+
   it('Connect when no wallet is connected; clicking it asks the header to open the wallet dialog', () => {
     hooks.account.isConnected = false;
     hooks.account.address = undefined;

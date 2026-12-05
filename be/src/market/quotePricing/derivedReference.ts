@@ -23,6 +23,9 @@ export const DERIVED_PRICE_DECIMALS = 18;
 export const MIN_DERIVED_REF_TVL_USD = 100;
 
 const DERIVED_SCALE = 10n ** BigInt(DERIVED_PRICE_DECIMALS);
+// Reject drained/broken AMM extreme-tick artifacts (e.g. sqrtPriceX96 pinned at MAX_SQRT_PRICE => >$1e30/token).
+// $1,000,000,000,000 ($1T) per whole token at 18 decimals leaves huge headroom above real assets while blocking overflow/tick artifacts.
+const MAX_DERIVED_USD_ANSWER_RAW = 10n ** 30n;
 const MAX_TRADES_PER_FEED_TICK = 4_000;
 const MAX_HEARTBEAT_ROUNDS_PER_TICK = 200;
 
@@ -34,7 +37,7 @@ export function isDirectOracleFeed(feed: { discoverySource: string }): boolean {
  * Exact BigInt USD price scaled by `10^18` from an asset's rational price in a quote asset
  * (`priceNum / priceDen`, human-unit ratio already decimals-adjusted) multiplied by the quote
  * asset's Tier-0 oracle round (`quoteRoundAnswerRaw / 10^quoteRoundDecimals`).
- * Rounds down (conservative floor); returns null on non-positive or invalid inputs.
+ * Rounds down (conservative floor); returns null on non-positive, invalid, or extreme drained-tick inputs.
  */
 export function computeDerivedUsdAnswerRaw(
   priceNum: bigint,
@@ -47,7 +50,7 @@ export function computeDerivedUsdAnswerRaw(
   const num = priceNum * quoteRoundAnswerRaw * DERIVED_SCALE;
   const den = priceDen * (10n ** BigInt(quoteRoundDecimals));
   const answer = num / den;
-  return answer > 0n ? answer : null;
+  return answer > 0n && answer <= MAX_DERIVED_USD_ANSWER_RAW ? answer : null;
 }
 
 export interface DerivedReferenceDeps {
@@ -252,11 +255,12 @@ async function computeNewRoundsForVenue(pool: Pool, chainId: number, venue: Refe
        LIMIT $6`,
       [chainId, venue.tokenAddress, venue.quoteFeedAddress, lastStoredBlock.toString(), MAX_PRICE_AGE_SECONDS, MAX_TRADES_PER_FEED_TICK],
     );
-    const decimalAdjustNum = venue.tokenDecimals >= venue.quoteDecimals ? 10n ** BigInt(venue.tokenDecimals - venue.quoteDecimals) : 1n;
-    const decimalAdjustDen = venue.quoteDecimals > venue.tokenDecimals ? 10n ** BigInt(venue.quoteDecimals - venue.tokenDecimals) : 1n;
+    // `trades.price_numerator_raw / trades.price_denominator_raw` is ALREADY human-decimals-adjusted
+    // (quote human units per 1 whole token) across curve, V3, and V4 launch adapters — do NOT re-apply
+    // `10^(tokenDecimals - quoteDecimals)`, which would double-scale 18-dec tokens quoted in 6-dec USDG.
     for (const row of trades.rows) {
-      const pNum = BigInt(row.price_numerator_raw) * decimalAdjustNum;
-      const pDen = BigInt(row.price_denominator_raw) * decimalAdjustDen;
+      const pNum = BigInt(row.price_numerator_raw);
+      const pDen = BigInt(row.price_denominator_raw);
       const ans = computeDerivedUsdAnswerRaw(pNum, pDen, BigInt(row.answer_raw), Number(row.decimals));
       const blk = BigInt(row.block_number);
       if (ans === null) continue;
@@ -284,8 +288,8 @@ async function computeNewRoundsForVenue(pool: Pool, chainId: number, venue: Refe
       const r = latest.rows[0];
       if (r) {
         lastTradeBlock = BigInt(r.block_number);
-        lastPriceNum = BigInt(r.price_numerator_raw) * decimalAdjustNum;
-        lastPriceDen = BigInt(r.price_denominator_raw) * decimalAdjustDen;
+        lastPriceNum = BigInt(r.price_numerator_raw);
+        lastPriceDen = BigInt(r.price_denominator_raw);
       }
     }
   } else {

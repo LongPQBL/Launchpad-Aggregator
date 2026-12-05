@@ -1,9 +1,10 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { type Address, type Hex, formatUnits, maxUint256 } from 'viem';
+import { type Address, type Hex, formatUnits, maxUint256, zeroAddress } from 'viem';
 import { useAccount, useBalance, usePublicClient, useReadContract } from 'wagmi';
 import { chainName, chainNativeSymbol, DEFAULT_CHAIN_ID } from '@/api/chains';
+import { quoteLogoUri } from '@/api/quote-logo';
 import { getChainTradingContracts } from './chain-contracts';
 import { erc20Abi } from './erc20Abi';
 import { universalRouterAbi } from './universalRouterAbi';
@@ -102,7 +103,7 @@ export function SwapPanel({ poolAddress, venue = 'v3', tokenA, tokenB, explorerB
   const nativeIn = useNativeEth && isWrappedNative(tokenIn);
   const nativeOut = useNativeEth && isWrappedNative(tokenOut);
 
-  const { data: tokenInBalance } = useReadContract({
+  const tokenInBalanceQuery = useReadContract({
     address: tokenIn.address,
     abi: erc20Abi,
     functionName: 'balanceOf',
@@ -110,6 +111,7 @@ export function SwapPanel({ poolAddress, venue = 'v3', tokenA, tokenB, explorerB
     chainId: targetChainId,
     query: { enabled: Boolean(account) && !nativeIn },
   });
+  const tokenInBalance = tokenInBalanceQuery.data;
   const nativeBalance = useBalance({
     address: account,
     chainId: targetChainId,
@@ -146,9 +148,13 @@ export function SwapPanel({ poolAddress, venue = 'v3', tokenA, tokenB, explorerB
   // while status stays 'confirmed', not just once per confirmation.
   const wasConfirmed = useRef(false);
   useEffect(() => {
-    if (!wasConfirmed.current && submission.status === 'confirmed') erc20Allowance.refetch();
+    if (!wasConfirmed.current && submission.status === 'confirmed') {
+      erc20Allowance.refetch();
+      void nativeBalance.refetch?.();
+      void tokenInBalanceQuery.refetch?.();
+    }
     wasConfirmed.current = submission.status === 'confirmed';
-  }, [submission.status, erc20Allowance]);
+  }, [submission.status, erc20Allowance, nativeBalance, tokenInBalanceQuery]);
 
   const sellBalance = isConnected ? (nativeIn ? nativeBalance.data?.value : tokenInBalance) : undefined;
   const hasInsufficientBalance = sellBalance !== undefined && sellBalance < amountIn;
@@ -227,18 +233,20 @@ export function SwapPanel({ poolAddress, venue = 'v3', tokenA, tokenB, explorerB
   }
 
   function sideOptions(token: SwapToken): readonly TokenSelectorOption[] {
-    if (!isWrappedNative(token)) return [{ key: token.address, symbol: token.symbol ?? '—', logoUri: token.logoUri }];
+    const resolvedLogo = quoteLogoUri(token.address, token.logoUri, targetChainId);
+    if (!isWrappedNative(token)) return [{ key: token.address, symbol: token.symbol ?? '—', logoUri: resolvedLogo }];
     return [
-      { key: 'eth', symbol: nativeSymbol, logoUri: null },
-      { key: 'weth', symbol: token.symbol ?? wrappedSymbol, logoUri: token.logoUri },
+      { key: 'eth', symbol: nativeSymbol, logoUri: quoteLogoUri(zeroAddress, null, targetChainId) },
+      { key: 'weth', symbol: token.symbol ?? wrappedSymbol, logoUri: resolvedLogo },
     ];
   }
 
   function selectedOption(token: SwapToken): TokenSelectorOption {
-    if (!isWrappedNative(token)) return { key: token.address, symbol: token.symbol ?? '—', logoUri: token.logoUri };
+    const resolvedLogo = quoteLogoUri(token.address, token.logoUri, targetChainId);
+    if (!isWrappedNative(token)) return { key: token.address, symbol: token.symbol ?? '—', logoUri: resolvedLogo };
     return useNativeEth
-      ? { key: 'eth', symbol: nativeSymbol, logoUri: null }
-      : { key: 'weth', symbol: token.symbol ?? wrappedSymbol, logoUri: token.logoUri };
+      ? { key: 'eth', symbol: nativeSymbol, logoUri: quoteLogoUri(zeroAddress, null, targetChainId) }
+      : { key: 'weth', symbol: token.symbol ?? wrappedSymbol, logoUri: resolvedLogo };
   }
 
   function handleSelect(token: SwapToken, key: string) {

@@ -79,4 +79,15 @@ describe('decodeTradeError', () => {
   it('falls back to a generic message for a non-Error value', () => {
     expect(decodeTradeError('not an error')).toBe('Unknown error');
   });
+
+  it('maps Uniswap V4/Universal Router slippage, deadline, custom-hook selector, and EIP-1193 rejection codes to clear messages', () => {
+    expect(decodeTradeError(revertError('V4TooLittleReceived'))).toContain('slippage');
+    expect(decodeTradeError(revertError('TransactionDeadlinePassed'))).toContain('deadline');
+    expect(decodeTradeError(revertError('NotEnoughLiquidity'))).toContain('liquidity');
+    const hookInner = new ContractFunctionRevertedError({ abi: [], data: '0x6190b2b0', functionName: 'quoteExactInputSingle' });
+    Object.defineProperty(hookInner, 'signature', { value: '0x6190b2b0' });
+    expect(decodeTradeError(new BaseError('execution reverted', { cause: hookInner }))).toContain('custom hook');
+    expect(decodeTradeError({ code: 4001 })).toBe('User rejected the request.');
+    expect(decodeTradeError({ code: 'ACTION_REJECTED' })).toBe('User rejected the request.');
+  });
 });

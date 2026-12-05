@@ -1,6 +1,7 @@
 import { ChevronRight } from '@/components/chevron-right';
 import Link from 'next/link';
 import { chainExplorerBase, chainName } from '@/api/chains';
+import { quoteLogoUri } from '@/api/quote-logo';
 import { launchpadDocsUrl, launchpadName } from '@/api/launchpads';
 import { displayName, displaySymbol, formatPrice, formatUsdCompact, formatUsdPrice, tvlTooltip } from '@/api/format';
 import { findActiveVenue, type CandlePage, type LaunchDetail as LaunchDetailData, type PoolHistory, type PoolPage, type PoolSummary, type TransactionPage } from '@/api/client';
@@ -232,7 +233,7 @@ export function LaunchDetail({ detail, transactions, candles, pools, v4Pool = nu
                     targetChainName={chainName(detail.chainId)}
                     poolAddress={activeV3Venue.ref as `0x${string}`}
                     tokenA={{ address: detail.tokenAddress as `0x${string}`, symbol: displaySymbol(detail.symbol), decimals: detail.tokenDecimals, logoUri: detail.logoUri }}
-                    tokenB={{ address: detail.quoteAsset.address as `0x${string}`, symbol: detail.quoteAsset.symbol, decimals: detail.quoteAsset.decimals, logoUri: null }}
+                    tokenB={{ address: detail.quoteAsset.address as `0x${string}`, symbol: detail.quoteAsset.symbol, decimals: detail.quoteAsset.decimals, logoUri: quoteLogoUri(detail.quoteAsset.address, null, detail.chainId) }}
                     explorerBase={explorerBase ?? null}
                     usdPrices={usdPrices}
                   />
@@ -251,8 +252,8 @@ export function LaunchDetail({ detail, transactions, candles, pools, v4Pool = nu
                       ? { address: v4Pool.currency0 as `0x${string}`, symbol: v4Pool.currency0Symbol, decimals: v4Pool.currency0Decimals, logoUri: detail.logoUri }
                       : { address: v4Pool.currency1 as `0x${string}`, symbol: v4Pool.currency1Symbol, decimals: v4Pool.currency1Decimals, logoUri: detail.logoUri }}
                     tokenB={v4LaunchTokenIsCurrency0
-                      ? { address: v4Pool.currency1 as `0x${string}`, symbol: v4Pool.currency1Symbol, decimals: v4Pool.currency1Decimals }
-                      : { address: v4Pool.currency0 as `0x${string}`, symbol: v4Pool.currency0Symbol, decimals: v4Pool.currency0Decimals }}
+                      ? { address: v4Pool.currency1 as `0x${string}`, symbol: v4Pool.currency1Symbol, decimals: v4Pool.currency1Decimals, logoUri: quoteLogoUri(v4Pool.currency1, v4Pool.currency1LogoUri, detail.chainId) }
+                      : { address: v4Pool.currency0 as `0x${string}`, symbol: v4Pool.currency0Symbol, decimals: v4Pool.currency0Decimals, logoUri: quoteLogoUri(v4Pool.currency0, v4Pool.currency0LogoUri, detail.chainId) }}
                     explorerBase={explorerBase ?? null}
                     usdPrices={usdPrices}
                   />

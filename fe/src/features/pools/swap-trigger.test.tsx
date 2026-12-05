@@ -3,8 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { openWalletDialog } from '@/wallet/open-wallet-dialog';
 import { SwapTrigger } from './swap-trigger';
 
-vi.mock('@/trading/swap-panel', () => ({ SwapPanel: ({ venue }: { venue?: string }) => <div>{`swap panel ${venue}`}</div> }));
-vi.mock('@/trading/v4-swap-panel', () => ({ V4SwapPanel: () => <div>v4 panel</div> }));
+vi.mock('@/trading/swap-panel', () => ({ SwapPanel: ({ venue, usdPrices }: { venue?: string; usdPrices?: Record<string, string | null> }) => <div data-usd={JSON.stringify(usdPrices ?? null)}>{`swap panel ${venue}`}</div> }));
+vi.mock('@/trading/v4-swap-panel', () => ({ V4SwapPanel: ({ usdPrices }: { usdPrices?: Record<string, string | null> }) => <div data-usd={JSON.stringify(usdPrices ?? null)}>v4 panel</div> }));
 
 const props = {
   protocol: 'uniswap_v4' as const,
@@ -39,8 +39,10 @@ describe('SwapTrigger', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Swap' }));
     expect(screen.getByText('swap panel v3')).toBeInTheDocument();
     unmount();
-    render(<SwapTrigger {...props} protocol="uniswap_v2" poolId="0x3333333333333333333333333333333333333333" />);
+    render(<SwapTrigger {...props} protocol="uniswap_v2" poolId="0x3333333333333333333333333333333333333333" usdPrices={{ [props.tokenA.address]: '2.5' }} />);
     fireEvent.click(screen.getByRole('button', { name: 'Swap' }));
-    expect(screen.getByText('swap panel v2')).toBeInTheDocument();
+    const el = screen.getByText('swap panel v2');
+    expect(el).toBeInTheDocument();
+    expect(el).toHaveAttribute('data-usd', JSON.stringify({ [props.tokenA.address]: '2.5' }));
   });
 });

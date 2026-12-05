@@ -24,4 +24,18 @@ describe('derived intermediate USD pricing math', () => {
     expect(isDirectOracleFeed({ discoverySource: 'stock-reference' })).toBe(true);
     expect(isDirectOracleFeed({ discoverySource: DERIVED_POOL_SOURCE })).toBe(false);
   });
+
+  it('uses already-human-scaled launch trade rationals (e.g. 18-dec token / 6-dec USDG) without double-scaling and rejects drained extreme ticks', () => {
+    // Real VRAX/USDG launch trade rational: priceNumeratorRaw = 2^192 * 10^18, priceDenominatorRaw = sqrtPriceX96^2 * 10^6
+    // => human USDG per VRAX = ~0.00145294, USDG oracle = 1.00010000 (8 dec) => ~$0.00145308 (NOT $1.45 billion!).
+    const pNum = 6277101735386680763835789423207666416102355444464034512896000000000000000000n;
+    const pDen = 4320282112803323099562786676815738765375316348439047039556801246791443600000000n;
+    const answer = computeDerivedUsdAnswerRaw(pNum, pDen, 100_010_000n, 8);
+    expect(answer).not.toBeNull();
+    // 0.00145308 * 1e18 = ~1.453e15
+    expect(answer!).toBeGreaterThan(1_400_000_000_000_000n);
+    expect(answer!).toBeLessThan(1_500_000_000_000_000n);
+    // Extreme drained V4 pool tick (e.g. 1e40 per token) must be rejected cleanly.
+    expect(computeDerivedUsdAnswerRaw(10n ** 40n, 1n, 100_000_000n, 8)).toBeNull();
+  });
 });
