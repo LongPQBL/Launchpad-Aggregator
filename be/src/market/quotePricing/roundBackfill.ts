@@ -200,7 +200,10 @@ async function fetchRoundsViaChainlinkWalk(
       let hitFailureBeforeStart = false;
       for (const tuple of batchTuples) {
         if (tuple === null) { hitFailureBeforeStart = true; break; }
-        if (!pushTuple(tuple)) break;
+        if (!pushTuple(tuple)) {
+          if (!reachedStart) hitFailureBeforeStart = true;
+          break;
+        }
       }
       if (hitFailureBeforeStart && !reachedStart) return null;
       cursor -= BigInt(count);
@@ -228,13 +231,15 @@ async function fetchRoundsViaChainlinkWalk(
   const missed = discovered.filter((d) => !byRoundId.has(d.aggRoundId));
   for (const m of missed) {
     const exactBlock = await blockAtOrAfter(client, m.updatedAt, head, anchor);
-    const from = exactBlock > 50n ? exactBlock - 50n : 0n;
-    const to = exactBlock + 50n > head ? head : exactBlock + 50n;
+    const from = exactBlock > 250n ? exactBlock - 250n : 0n;
+    const to = exactBlock + 250n > head ? head : exactBlock + 250n;
     const logs = await client.getLogs({ address: aggregatorAddress, fromBlock: from, toBlock: to, event: answerUpdatedEvent });
     for (const round of decodeAnswerUpdatedLogs(logs, aggregatorAddress, decimalsResult)) {
       byRoundId.set(round.roundId, round);
     }
   }
+  // Fail closed to getLogsChunked if any discovered round's canonical log still could not be located.
+  if (discovered.some((d) => !byRoundId.has(d.aggRoundId))) return null;
   return [...byRoundId.values()];
 }
 
@@ -257,12 +262,15 @@ export async function backfillRoundsForFeed(
   // If a prior completed round_backfill job already covered up to `coveredEnd` inside
   // `[rangeStart - MAX_PRICE_AGE_SECONDS, rangeStart]`, every round (and its 24h predecessor) up to
   // `coveredEnd` is already in `quote_usd_price_rounds` — no need to re-scan 24h (~345k blocks) on
-  // every 5-minute rolling window tick.
+  // every 5-minute rolling window tick. Clamp by the job's own `created_at` timestamp (strictly <=
+  // completion time) so a legacy job enqueued with a future `range_end` can never tighten
+  // `effectiveStart` past when it actually existed.
   let effectiveStart = rangeStart - MAX_PRICE_AGE_SECONDS;
   const covered = await pool.query<{ max_end: string | number | null }>(
-    `SELECT MAX(range_end) AS max_end FROM price_jobs
+    `SELECT MAX(LEAST(range_end, FLOOR(EXTRACT(EPOCH FROM created_at))::bigint)) AS max_end FROM price_jobs
      WHERE chain_id = $1 AND job_type = 'round_backfill' AND feed_address = $2 AND status = 'done'
-       AND range_end >= $3 AND range_end <= $4`,
+       AND LEAST(range_end, FLOOR(EXTRACT(EPOCH FROM created_at))::bigint) >= $3
+       AND LEAST(range_end, FLOOR(EXTRACT(EPOCH FROM created_at))::bigint) <= $4`,
     [chainId, feedAddress.toLowerCase(), effectiveStart, rangeStart],
   ).catch(() => ({ rows: [] as { max_end: string | number | null }[] }));
   const maxCoveredEnd = covered.rows[0]?.max_end;

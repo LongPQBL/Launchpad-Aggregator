@@ -1,9 +1,9 @@
-import { parseAbi, zeroAddress, type Address } from 'viem';
+import { ContractFunctionExecutionError, parseAbi, zeroAddress, type Address } from 'viem';
 import type { Database } from '../../db/client.js';
 import type { EnvioReadSource } from '../../envioSync/envioGraphql.js';
 import { mapWithConcurrency } from '../../indexer/concurrency.js';
 import { readV1CoreMetadataOutcomes, readV2CoreMetadataOutcomes } from './coreMetadata.js';
-import { ponsExtendedMetadataAbi, readExtendedTokenMetadataOutcomes, readLaunchTimestamp,
+import { classifyReadError, ponsExtendedMetadataAbi, readExtendedTokenMetadataOutcomes, readLaunchTimestamp,
   type BlockReadClient, type ExtendedMetadataReadClient, type ReadOutcome } from './extendedMetadata.js';
 import { claimDueMetadataLaunches, finishCoreMetadataLaunch, finishMetadataLaunch, type ClaimedMetadataLaunch } from './metadataEnrichmentStore.js';
 import { notifyChanged } from '../../envioSync/notifyChanges.js';
@@ -22,10 +22,16 @@ type MulticallCapableClient = ExtendedMetadataReadClient & BlockReadClient & V1R
   multicall?(parameters: {
     contracts: readonly { address: Address; abi: readonly unknown[]; functionName: string; args?: readonly unknown[] }[];
     allowFailure?: boolean;
+    batchSize?: number;
   }): Promise<readonly unknown[]>;
 };
 
 const MULTICALL_CHUNK_SIZE = 200;
+const MULTICALL_BATCH_SIZE_BYTES = 8192;
+
+function isOuterAggregate3Failure(error: unknown): boolean {
+  return error instanceof ContractFunctionExecutionError && error.functionName === 'aggregate3';
+}
 
 function callKey(address: string, functionName: string, args?: readonly unknown[]): string {
   const argKey = args && args.length > 0 ? args.map((a) => String(a).toLowerCase()).join(',') : '';
@@ -73,30 +79,70 @@ async function buildBatchMetadataClient(
     for (let offset = 0; offset < contracts.length; offset += MULTICALL_CHUNK_SIZE) {
       const slice = contracts.slice(offset, offset + MULTICALL_CHUNK_SIZE);
       try {
-        const results = await client.multicall({ contracts: slice, allowFailure: true });
+        const results = await client.multicall({ contracts: slice, allowFailure: true, batchSize: MULTICALL_BATCH_SIZE_BYTES });
+        let outerTransportError: unknown = null;
         for (let i = 0; i < slice.length; i += 1) {
           const item = slice[i]!;
           const res = results[i] as { status?: string; result?: unknown; error?: unknown } | undefined;
           if (!res) continue;
           const key = callKey(item.address, item.functionName, item.args);
-          if (res.status === 'success') preloadedCalls.set(key, { status: 'success', result: res.result });
-          else preloadedCalls.set(key, { status: 'failure', error: res.error });
+          if (res.status === 'success') {
+            preloadedCalls.set(key, { status: 'success', result: res.result });
+          } else if (isOuterAggregate3Failure(res.error)) {
+            // When the outer Multicall3.aggregate3 call itself fails (e.g. a gas-griefing token or HTTP 429),
+            // viem returns that outer error for EVERY sub-call in the slice. Never cache a non-transport outer
+            // revert as a per-token revert (which would permanently poison innocent launches to done+null);
+            // and on outer transport failure, short-circuit remaining slices to prevent an individual-call RPC storm.
+            const outcome = classifyReadError(res.error);
+            if (outcome.state === 'pending' && outcome.errorKind === 'transport') {
+              outerTransportError = res.error;
+              break;
+            }
+          } else {
+            preloadedCalls.set(key, { status: 'failure', error: res.error });
+          }
         }
-      } catch {
-        // Transport failure (e.g. 429): leave remaining calls unpreloaded so readOne classifies transport cleanly.
+        if (outerTransportError !== null) {
+          for (let j = offset; j < contracts.length; j += 1) {
+            const rem = contracts[j]!;
+            const remKey = callKey(rem.address, rem.functionName, rem.args);
+            if (!preloadedCalls.has(remKey)) preloadedCalls.set(remKey, { status: 'failure', error: outerTransportError });
+          }
+          break;
+        }
+      } catch (error) {
+        const outcome = classifyReadError(error);
+        if (outcome.state === 'pending' && outcome.errorKind === 'transport') {
+          for (let j = offset; j < contracts.length; j += 1) {
+            const rem = contracts[j]!;
+            const remKey = callKey(rem.address, rem.functionName, rem.args);
+            if (!preloadedCalls.has(remKey)) preloadedCalls.set(remKey, { status: 'failure', error });
+          }
+        }
         break;
       }
     }
   }
 
-  // Pre-load known block timestamps from Postgres observed_blocks and dedupe RPC getBlock per blockNumber.
+  // Pre-load known block timestamps from existing timestamped tables (launches/trades) grouped by chainId,
+  // and dedupe RPC getBlock per (chainId, blockNumber).
   const blockTimestamps = new Map<string, bigint>();
-  const pendingBlocks = [...new Set(claims.filter((c) => c.timestampReadState === 'pending').map((c) => c.launchBlock.toString()))];
-  if (pendingBlocks.length > 0 && claims[0]) {
+  const pendingBlocksByChain = new Map<number, Set<string>>();
+  for (const claim of claims) {
+    if (claim.timestampReadState !== 'pending') continue;
+    let set = pendingBlocksByChain.get(claim.chainId);
+    if (!set) { set = new Set(); pendingBlocksByChain.set(claim.chainId, set); }
+    set.add(claim.launchBlock.toString());
+  }
+  for (const [chainId, blockSet] of pendingBlocksByChain) {
+    const blocks = [...blockSet];
     const rows = await db.$client.query<{ block_number: string; timestamp: string | number }>(
-      `SELECT block_number::text AS block_number, timestamp FROM observed_blocks
-       WHERE chain_id = $1 AND block_number = ANY($2::bigint[])`,
-      [claims[0].chainId, pendingBlocks],
+      `SELECT launch_block::text AS block_number, launch_timestamp AS timestamp
+       FROM launches WHERE chain_id = $1 AND launch_block = ANY($2::bigint[]) AND launch_timestamp IS NOT NULL
+       UNION
+       SELECT block_number::text AS block_number, timestamp
+       FROM trades WHERE chain_id = $1 AND block_number = ANY($2::bigint[])`,
+      [chainId, blocks],
     ).catch(() => ({ rows: [] as { block_number: string; timestamp: string | number }[] }));
     for (const row of rows.rows) {
       const ts = Number(row.timestamp);

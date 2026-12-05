@@ -123,9 +123,13 @@ async function curveSimulationOverride(client: CallClient, params: CurveReverseP
 }
 
 // Exact-input curve quote without a wallet: the real buy()/sell() simulated as the synthetic account (so every fee and the snipe tax are
-// included). null = no answer (revert, or no way to fund the synthetic account); a transport error rejects.
-export function makeCurveForwardQuote(client: CallClient, params: CurveReverseParams): (amountIn: bigint) => Promise<bigint | null> {
-  const { curveAddress, direction, isNativeQuote } = params;
+// included). When `throwOnRevert` is true (forward UI quotes), real contract reverts like CurveGraduated propagate so decodeTradeError
+// surfaces them; only missing ERC-20 layout discovery returns null.
+export function makeCurveForwardQuote(
+  client: CallClient,
+  params: CurveReverseParams & { throwOnRevert?: boolean },
+): (amountIn: bigint) => Promise<bigint | null> {
+  const { curveAddress, direction, isNativeQuote, throwOnRevert = false } = params;
   let override: Promise<StateOverride | null> | null = null;
   return async (amountIn) => {
     override ??= curveSimulationOverride(client, params);
@@ -133,14 +137,15 @@ export function makeCurveForwardQuote(client: CallClient, params: CurveReversePa
     try { stateOverride = await override; } catch (error) { override = null; throw error; }
     if (!stateOverride) return null;
     const data = encodeFunctionData({ abi: curveTradeAbi, functionName: direction, args: [amountIn, 0n, SIMULATION_ACCOUNT] });
-    return callOrNull(async () => {
+    const run = async (): Promise<bigint | null> => {
       const { data: out } = await client.call({
         to: curveAddress, data, account: SIMULATION_ACCOUNT,
         value: direction === 'buy' && isNativeQuote ? amountIn : undefined, stateOverride,
       });
       if (!out) return null;
       return decodeFunctionResult({ abi: curveTradeAbi, functionName: direction, data: out }) as bigint;
-    });
+    };
+    return throwOnRevert ? run() : callOrNull(run);
   };
 }
 

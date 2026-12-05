@@ -114,6 +114,10 @@ export function CurveSwapPanel({
   // Don't prompt the user to approve an amount they're already known not to hold.
   const needsApproval = !sellsNative && amountIn > 0n && !hasInsufficientBalance && allowance.allowance < amountIn;
 
+  // Never mask a terminal curve revert (CurveGraduated / UnexpectedNativeValue) behind the synthetic fallback.
+  const isTerminalCurveRevert = (message: string | null): boolean => Boolean(
+    message && (/already graduated|does not accept native eth|CurveGraduated|UnexpectedNativeValue/i.test(message)),
+  );
   const useWalletQuote = Boolean(account && !isWrongChain);
   const walletQuote = useCurveQuote({
     curveAddress: useWalletQuote ? curveAddress : undefined,
@@ -124,11 +128,14 @@ export function CurveSwapPanel({
     chainId: targetChainId,
   });
   // When disconnected / wrong chain, OR when the connected wallet's own simulation reverts because
-  // it does not yet hold enough balance or allowance (e.g. previewing a larger trade, selling before
-  // approving, or 1-click EIP-5792 approve+trade batching), fall back to the synthetic funded +
-  // approved simulation so the user still sees a live quote, Min received, and Price impact.
+  // it does not yet hold enough balance or allowance (not a terminal curve revert like CurveGraduated),
+  // fall back to the synthetic funded + approved simulation so the user still sees a live quote.
   const walletQuoteBlockedByBalanceOrAllowance =
-    useWalletQuote && (hasInsufficientBalance || needsApproval) && walletQuote.outputAmount === null && walletQuote.errorMessage !== null;
+    useWalletQuote
+    && (hasInsufficientBalance || needsApproval)
+    && walletQuote.outputAmount === null
+    && walletQuote.errorMessage !== null
+    && !isTerminalCurveRevert(walletQuote.errorMessage);
   const useSyntheticMain = !useWalletQuote || walletQuoteBlockedByBalanceOrAllowance;
   const syntheticQuote = useSyntheticCurveQuote({
     curveAddress, direction, amountIn, tokenAddress, quoteAssetAddress: quoteAsset.address, isNativeQuote, enabled: useSyntheticMain, chainId: targetChainId,
@@ -141,19 +148,18 @@ export function CurveSwapPanel({
   ], curveAddress, targetChainId);
   const probeIn = probeAmount(amountIn);
   const walletProbeQuote = useCurveQuote({
-    curveAddress: useWalletQuote ? curveAddress : undefined,
+    curveAddress: useWalletQuote && !useSyntheticMain ? curveAddress : undefined,
     direction,
     amountIn: probeIn ?? 0n,
     recipient: account,
     nativeValue: sellsNative && probeIn !== null ? probeIn : undefined,
     chainId: targetChainId,
   });
-  const useSyntheticProbe = !useWalletQuote
-    || ((hasInsufficientBalance || needsApproval) && walletProbeQuote.outputAmount === null && walletProbeQuote.errorMessage !== null);
+  // Always keep probe and main quote on the same sender so snipe-tax / address-specific rates match.
   const syntheticProbeQuote = useSyntheticCurveQuote({
-    curveAddress, direction, amountIn: probeIn ?? 0n, tokenAddress, quoteAssetAddress: quoteAsset.address, isNativeQuote, enabled: useSyntheticProbe, chainId: targetChainId,
+    curveAddress, direction, amountIn: probeIn ?? 0n, tokenAddress, quoteAssetAddress: quoteAsset.address, isNativeQuote, enabled: useSyntheticMain, chainId: targetChainId,
   });
-  const probeQuote = useSyntheticProbe ? syntheticProbeQuote : walletProbeQuote;
+  const probeQuote = useSyntheticMain ? syntheticProbeQuote : walletProbeQuote;
   // Price impact = how much worse this trade's rate is than a small (1%) probe quote's rate, which sits on the marginal price.
   const impact = describePriceImpact(priceImpactBps({ amountIn, output: quote.outputAmount, probeIn, probeOut: probeQuote.outputAmount }), 'curve');
   const impactAck = usePriceImpactAck(amountIn, impact.level);
@@ -177,7 +183,7 @@ export function CurveSwapPanel({
   }, [submission.status, allowance, nativeBalance, tokenInBalanceQuery]);
 
   function submitTrade() {
-    if (isWrongChain || amountIn === 0n || !account || quote.outputAmount === null) return;
+    if (isWrongChain || amountIn === 0n || !account || quote.outputAmount === null || quote.outputAmount <= 0n) return;
     // minTokensOut when buying, minQuoteOut when selling.
     const minOut = applySlippage(quote.outputAmount, settings.slippageBps, 'curve');
     const tradeCall = direction === 'buy'
@@ -195,7 +201,15 @@ export function CurveSwapPanel({
     }
   }
 
-  const quoteState = deriveQuoteState({ source: amounts.source, reverseStatus: amounts.reverseStatus, amountIn, outputAmount: quote.outputAmount, errorMessage: quote.errorMessage });
+  const quoteState = deriveQuoteState({
+    source: amounts.source, reverseStatus: amounts.reverseStatus, amountIn, outputAmount: quote.outputAmount, errorMessage: quote.errorMessage,
+    isLoading: useSyntheticMain ? syntheticQuote.isLoading : undefined,
+  });
+  const blockApproveOnQuoteUnavailable = Boolean(
+    isTerminalCurveRevert(quote.errorMessage)
+    || (useSyntheticMain && syntheticQuote.errorMessage !== null)
+    || quote.outputAmount === 0n,
+  );
   const buyText = amounts.source === 'buy'
     ? amounts.buyTypedText
     : (quote.outputAmount !== null ? formatUnits(quote.outputAmount, tokenOut.decimals) : '');
@@ -244,6 +258,7 @@ export function CurveSwapPanel({
             isSubmitting={isSubmitting}
             allowance={allowance}
             actionBlocked={impactAck.blocked}
+            blockApproveOnQuoteUnavailable={blockApproveOnQuoteUnavailable}
             actionLabel="Swap"
             onAction={submitTrade}
             targetChainId={targetChainId}

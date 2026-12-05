@@ -35,9 +35,9 @@ beforeAll(async () => {
     VALUES ($1,$2,1,200000000,8,$3,$3,500,0) ON CONFLICT DO NOTHING`, [chainId, feed, minute - 100]);
   for (const [block, ts] of [[600, minute + 5], [601, minute + 3700]]) {
     await pool.query(`INSERT INTO trades (chain_id, token_address, venue_id, block_number, block_hash, tx_hash, log_index, timestamp,
-      side, token_amount_raw, quote_amount_raw, quote_asset_address, source_event, activity_kind, trader_address)
-      VALUES ($1,$2,$3,$4,$5,$6,0,$7,'buy',$8,$8,$9,'Swap','user_trade',$2)`,
-    [chainId, token, venue, block, `0x${String(block).padStart(64, '0')}`, `0x${'9'}${String(block).padStart(63, '0')}`, ts, e18.toString(), quote]);
+      side, token_amount_raw, quote_amount_raw, quote_asset_address, price_numerator_raw, price_denominator_raw, source_event, activity_kind, trader_address)
+      VALUES ($1,$2,$3,$4,$5,$6,0,$7,'buy',$8,$8,$9,$10,$10,'Swap','user_trade',$2)`,
+    [chainId, token, venue, block, `0x${String(block).padStart(64, '0')}`, `0x${'9'}${String(block).padStart(63, '0')}`, ts, e18.toString(), quote, e18.toString()]);
   }
   await pool.query(`INSERT INTO pool_catalog (chain_id, protocol, pool_id, currency0, currency1, fee, tick_spacing, hooks, block_number, block_hash, tx_hash, log_index, verified)
     VALUES ($1,'uniswap_v4',$2,$3,$4,3000,60,$3,100,$5,$5,0,true) ON CONFLICT DO NOTHING`, [chainId, poolId, quote, other, `0x${'f7'.repeat(32)}`]);

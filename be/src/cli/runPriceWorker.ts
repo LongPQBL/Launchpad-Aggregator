@@ -14,7 +14,10 @@ const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) throw new Error('DATABASE_URL is required');
 const intervalSeconds = Number(process.env.PRICE_WORKER_INTERVAL_SECONDS ?? 30);
 if (!Number.isFinite(intervalSeconds) || intervalSeconds < 5) throw new Error('PRICE_WORKER_INTERVAL_SECONDS must be a number of at least 5');
-const pool = new Pool({ connectionString: databaseUrl, max: 2 });
+const pool = new Pool({ connectionString: databaseUrl, max: 2, keepAlive: true });
+pool.on('error', (error) => {
+  console.error('Price worker DB idle pool error (will reconnect):', error instanceof Error ? error.message : String(error));
+});
 const client = createRobinhoodPublicClient(process.env.RH_HTTP_RPC_URL ?? 'https://rpc.mainnet.chain.robinhood.com');
 const locate = createBlockLocator(client);
 const stockDeps = {

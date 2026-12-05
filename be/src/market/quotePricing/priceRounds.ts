@@ -17,6 +17,7 @@ export async function upsertPriceRounds(pool: Pool, chainId: number, feedAddress
     let inserted = 0;
     let fromBlock: bigint | null = null;
     let toBlock: bigint | null = null;
+    let minUpdatedAt: number | null = null;
     for (const round of rounds) {
       const result = await client.query(
         `INSERT INTO quote_usd_price_rounds (chain_id, feed_address, round_id, answer_raw, decimals, started_at, updated_at, block_number, log_index)
@@ -30,6 +31,7 @@ export async function upsertPriceRounds(pool: Pool, chainId: number, feedAddress
       if (added > 0) {
         if (fromBlock === null || round.blockNumber < fromBlock) fromBlock = round.blockNumber;
         if (toBlock === null || round.blockNumber > toBlock) toBlock = round.blockNumber;
+        if (minUpdatedAt === null || round.updatedAt < minUpdatedAt) minUpdatedAt = round.updatedAt;
       }
     }
     if (fromBlock !== null && toBlock !== null) {
@@ -37,7 +39,7 @@ export async function upsertPriceRounds(pool: Pool, chainId: number, feedAddress
       const executor = drizzle(client);
       for (const row of mapped.rows) {
         await invalidateForPriceChange(executor, { chainId, quoteAssetAddress: row.quote_asset_address, feedAddress: feed, fromBlock, toBlock });
-        await redirtyVolumeForPriceChange(client, { chainId, quoteAssetAddress: row.quote_asset_address, fromBlock });
+        await redirtyVolumeForPriceChange(client, { chainId, quoteAssetAddress: row.quote_asset_address, fromBlock, minUpdatedAt: minUpdatedAt ?? undefined });
       }
     }
     await client.query('COMMIT');

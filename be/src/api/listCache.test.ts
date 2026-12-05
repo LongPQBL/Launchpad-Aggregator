@@ -22,16 +22,15 @@ describe('withLaunchListCache', () => {
     expect(listLaunches).toHaveBeenCalledTimes(3);
   });
 
-  it('drops an entry on an announced change once it is at least half a second old, but not before', async () => {
-    const { cached, listLaunches, events, advance } = setup();
+  it('drops an entry immediately on an announced launch.changed or coverage.changed event so SSE refetches read fresh data', async () => {
+    const { cached, listLaunches, events } = setup();
     await cached.listLaunches({ limit: 50 });
-    events.publish({ type: 'launch.changed', chainId: 4663, tokenAddress: '0x1111111111111111111111111111111111111111' });
-    await cached.listLaunches({ limit: 50 });
-    expect(listLaunches).toHaveBeenCalledTimes(1); // just computed: kept, so a hot list is recomputed at most twice a second
-    advance(600);
     events.publish({ type: 'launch.changed', chainId: 4663, tokenAddress: '0x1111111111111111111111111111111111111111' });
     await cached.listLaunches({ limit: 50 });
     expect(listLaunches).toHaveBeenCalledTimes(2);
+    events.publish({ type: 'coverage.changed', chainId: 4663 });
+    await cached.listLaunches({ limit: 50 });
+    expect(listLaunches).toHaveBeenCalledTimes(3);
   });
 
   it('ignores events that change nothing the list reads', async () => {

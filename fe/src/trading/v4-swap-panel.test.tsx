@@ -391,7 +391,7 @@ describe('V4SwapPanel', () => {
     expect(hooks.signTypedDataAsync).not.toHaveBeenCalled();
   });
 
-  it('submits approve+execute as one batch when approval is needed and the wallet supports atomic call batching', () => {
+  it('submits approve+execute as one batch when approval is needed and the wallet supports atomic call batching', async () => {
     hooks.erc20Allowance = 0n;
     hooks.capabilities = { 4663: { atomic: { status: 'supported' } } };
     hooks.simulateData = { result: [500_000_000_000_000_000n, 100_000n] };
@@ -400,7 +400,7 @@ describe('V4SwapPanel', () => {
     expect(screen.getByRole('button', { name: 'Swap' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Swap' }));
-    expect(hooks.sendCalls).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(hooks.sendCalls).toHaveBeenCalledTimes(1));
     const [{ calls }] = hooks.sendCalls.mock.calls[0] as [{ calls: { to: string; functionName: string; args: readonly unknown[] }[] }];
     expect(calls).toHaveLength(2);
     expect(calls[0]).toEqual(expect.objectContaining({ to: tokenA.address, functionName: 'approve', args: [PERMIT2_ADDRESS, maxUint256] }));
@@ -417,13 +417,14 @@ describe('V4SwapPanel', () => {
     expect(hooks.sendCalls).not.toHaveBeenCalled();
   });
 
-  it('refetches the ERC20->Permit2 allowance once a batched approve+swap confirms, so a later swap of the same token does not re-batch a redundant approve', () => {
+  it('refetches the ERC20->Permit2 allowance once a batched approve+swap confirms, so a later swap of the same token does not re-batch a redundant approve', async () => {
     hooks.erc20Allowance = 0n;
     hooks.capabilities = { 4663: { atomic: { status: 'supported' } } };
     hooks.simulateData = { result: [500_000_000_000_000_000n, 100_000n] };
     const { rerender } = render(<V4SwapPanel poolKey={poolKey} tokenA={tokenA} tokenB={tokenB} explorerBase={null} />);
     fireEvent.change(screen.getByLabelText('Sell amount'), { target: { value: '1' } });
     fireEvent.click(screen.getByRole('button', { name: 'Swap' }));
+    await waitFor(() => expect(hooks.sendCalls).toHaveBeenCalledTimes(1));
     expect(hooks.erc20AllowanceRefetch).not.toHaveBeenCalled();
 
     hooks.sendStatus = 'success';
@@ -433,7 +434,7 @@ describe('V4SwapPanel', () => {
     expect(hooks.erc20AllowanceRefetch).toHaveBeenCalledTimes(1);
   });
 
-  it('attempts a batch for a "ready"-status wallet once the user opts in to 1-click trade via settings', () => {
+  it('attempts a batch for a "ready"-status wallet once the user opts in to 1-click trade via settings', async () => {
     hooks.erc20Allowance = 0n;
     hooks.capabilities = { 4663: { atomic: { status: 'ready' } } };
     hooks.simulateData = { result: [500_000_000_000_000_000n, 100_000n] };
@@ -446,10 +447,10 @@ describe('V4SwapPanel', () => {
     expect(screen.getByRole('button', { name: 'Swap' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Swap' }));
-    expect(hooks.sendCalls).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(hooks.sendCalls).toHaveBeenCalledTimes(1));
   });
 
-  it('attaches a paymasterService capability to the batch when a paymaster URL is configured and the wallet reports support', () => {
+  it('attaches a paymasterService capability to the batch when a paymaster URL is configured and the wallet reports support', async () => {
     hooks.erc20Allowance = 0n;
     hooks.paymasterServiceUrl = 'https://example.com/paymaster';
     hooks.capabilities = { 4663: { atomic: { status: 'supported' }, paymasterService: { supported: true } } };
@@ -457,17 +458,19 @@ describe('V4SwapPanel', () => {
     render(<V4SwapPanel poolKey={poolKey} tokenA={tokenA} tokenB={tokenB} explorerBase={null} />);
     fireEvent.change(screen.getByLabelText('Sell amount'), { target: { value: '1' } });
     fireEvent.click(screen.getByRole('button', { name: 'Swap' }));
+    await waitFor(() => expect(hooks.sendCalls).toHaveBeenCalledTimes(1));
     const [{ capabilities }] = hooks.sendCalls.mock.calls[0] as [{ capabilities?: { paymasterService: { url: string } } }];
     expect(capabilities).toEqual({ paymasterService: { url: 'https://example.com/paymaster' } });
   });
 
-  it('never attaches a paymasterService capability when no paymaster URL is configured, even if the wallet reports support', () => {
+  it('never attaches a paymasterService capability when no paymaster URL is configured, even if the wallet reports support', async () => {
     hooks.erc20Allowance = 0n;
     hooks.capabilities = { 4663: { atomic: { status: 'supported' }, paymasterService: { supported: true } } };
     hooks.simulateData = { result: [500_000_000_000_000_000n, 100_000n] };
     render(<V4SwapPanel poolKey={poolKey} tokenA={tokenA} tokenB={tokenB} explorerBase={null} />);
     fireEvent.change(screen.getByLabelText('Sell amount'), { target: { value: '1' } });
     fireEvent.click(screen.getByRole('button', { name: 'Swap' }));
+    await waitFor(() => expect(hooks.sendCalls).toHaveBeenCalledTimes(1));
     const [{ capabilities }] = hooks.sendCalls.mock.calls[0] as [{ capabilities?: unknown }];
     expect(capabilities).toBeUndefined();
   });
@@ -500,7 +503,7 @@ describe('V4SwapPanel', () => {
     expect(screen.getByLabelText('Sell amount')).toHaveValue('2');
     vi.useRealTimers();
     fireEvent.click(screen.getByRole('button', { name: 'Swap' }));
-    expect(hooks.writeContract).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(hooks.writeContract).toHaveBeenCalledTimes(1));
     const [{ args }] = hooks.writeContract.mock.calls[0] as [{ args: readonly [`0x${string}`, readonly `0x${string}`[], bigint] }];
     const swapInput = args[1][args[1].length - 1];
     const [, params] = decodeAbiParameters(parseAbiParameters('bytes actions, bytes[] params'), swapInput);
@@ -524,7 +527,7 @@ describe('V4SwapPanel', () => {
     expect(screen.getByLabelText('Sell amount')).toHaveValue('2');
     vi.useRealTimers();
     fireEvent.click(screen.getByRole('button', { name: 'Swap' }));
-    expect(hooks.writeContract).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(hooks.writeContract).toHaveBeenCalledTimes(1));
     const [{ args }] = hooks.writeContract.mock.calls[0] as [{ args: readonly [`0x${string}`, readonly `0x${string}`[], bigint] }];
     const swapInput = args[1][args[1].length - 1];
     const [, params] = decodeAbiParameters(parseAbiParameters('bytes actions, bytes[] params'), swapInput);

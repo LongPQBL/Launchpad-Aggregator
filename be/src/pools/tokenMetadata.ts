@@ -1,6 +1,13 @@
-import { parseAbi, zeroAddress, type Address } from 'viem';
+import { BaseError, ContractFunctionRevertedError, ContractFunctionZeroDataError, parseAbi, zeroAddress, type Address } from 'viem';
 import { DEFAULT_CHAIN_ID, getChainConfig } from '../chains/registry.js';
 import type { UsdPriceClient } from '../market/usdPricing.js';
+
+const MAX_TOKEN_METADATA_CACHE_ENTRIES = 10_000;
+
+function isTerminalContractMiss(error: unknown): boolean {
+  if (!(error instanceof BaseError)) return false;
+  return Boolean(error.walk((e) => e instanceof ContractFunctionRevertedError || e instanceof ContractFunctionZeroDataError));
+}
 
 export interface TokenMetadata { symbol: string | null; name: string | null; logoUri: string | null }
 
@@ -37,17 +44,26 @@ export function createTokenMetadataResolver(rpcClient: UsdPriceClient, assetRegi
   const nativeMetadata = nativeMetadataForChain(chainId);
   const cache = new Map<string, Promise<TokenMetadata>>();
 
-  async function resolveUncached(address: Address): Promise<TokenMetadata> {
-    const [name, symbol, asset] = await Promise.all([
-      rpcClient.readContract({ address, abi: erc20MetadataAbi, functionName: 'name' }).catch(() => null),
-      rpcClient.readContract({ address, abi: erc20MetadataAbi, functionName: 'symbol' }).catch(() => null),
-      assetRegistry.resolveMetadata(address).catch(() => null),
-    ]);
-    return {
+  async function resolveUncached(address: Address): Promise<{ meta: TokenMetadata; cacheable: boolean }> {
+    let hadTransientFailure = false;
+    const readStr = (functionName: 'name' | 'symbol') =>
+      rpcClient.readContract({ address, abi: erc20MetadataAbi, functionName }).catch((error: unknown) => {
+        if (!isTerminalContractMiss(error)) hadTransientFailure = true;
+        return null;
+      });
+    const readAsset = () =>
+      assetRegistry.resolveMetadata(address).catch(() => {
+        hadTransientFailure = true;
+        return null;
+      });
+    const [name, symbol, asset] = await Promise.all([readStr('name'), readStr('symbol'), readAsset()]);
+    const meta: TokenMetadata = {
       name: typeof name === 'string' && name ? name : (asset?.name ?? null),
       symbol: typeof symbol === 'string' && symbol ? symbol : null,
       logoUri: asset?.logoUri ?? null,
     };
+    const allNull = meta.name === null && meta.symbol === null && meta.logoUri === null;
+    return { meta, cacheable: !hadTransientFailure && !allNull };
   }
 
   return {
@@ -58,13 +74,16 @@ export function createTokenMetadataResolver(rpcClient: UsdPriceClient, assetRegi
       if (known) return Promise.resolve(known);
       let pending = cache.get(lower);
       if (!pending) {
-        pending = resolveUncached(address as Address);
+        if (cache.size >= MAX_TOKEN_METADATA_CACHE_ENTRIES) {
+          const oldest = cache.keys().next().value;
+          if (oldest !== undefined) cache.delete(oldest);
+        }
+        const resolved = resolveUncached(address as Address);
+        pending = resolved.then((r) => r.meta);
         cache.set(lower, pending);
-        // Never poison the process cache permanently on a transient RPC outage/429 that leaves every field null.
-        void pending.then((meta) => {
-          if (meta.name === null && meta.symbol === null && meta.logoUri === null && cache.get(lower) === pending) {
-            cache.delete(lower);
-          }
+        // Never poison the process cache permanently on a partial or total transient RPC/registry failure (e.g. 429 or 3s timeout).
+        void resolved.then(({ cacheable }) => {
+          if (!cacheable && cache.get(lower) === pending) cache.delete(lower);
         });
       }
       return pending;

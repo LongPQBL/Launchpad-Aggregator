@@ -125,4 +125,37 @@ describe('usePermit2Permit', () => {
     expect(signed).toBeNull();
     expect(hooks.signTypedDataAsync).not.toHaveBeenCalled();
   });
+
+  it('ensurePermit skips signing when live refetched allowance covers amountIn and minDeadlineSeconds', async () => {
+    const deadline = Math.floor(Date.now() / 1000) + 1200;
+    hooks.allowanceData = [2_000_000n, future, 5];
+    const { result } = renderHook(() => usePermit2Permit(token, spender, 1_000_000n));
+    let ensured;
+    await act(async () => { ensured = await result.current.ensurePermit(deadline); });
+    expect(hooks.refetch).toHaveBeenCalled();
+    expect(hooks.signTypedDataAsync).not.toHaveBeenCalled();
+    expect(ensured).toEqual({ kind: 'not_needed' });
+  });
+
+  it('ensurePermit re-signs when live expiration is earlier than the swap deadline even if render-time needsPermit was false', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    // Render-time allowance expires in 5m (so needsPermit is false at render time),
+    // but user configured a 60m swap deadline -> ensurePermit must sign a fresh permit!
+    hooks.allowanceData = [2_000_000n, nowSec + 300, 9];
+    const { result } = renderHook(() => usePermit2Permit(token, spender, 1_000_000n));
+    expect(result.current.needsPermit).toBe(false);
+    let ensured;
+    await act(async () => { ensured = await result.current.ensurePermit(nowSec + 3600); });
+    expect(hooks.signTypedDataAsync).toHaveBeenCalledTimes(1);
+    expect(ensured).toEqual(expect.objectContaining({ kind: 'signed', signature: '0xsignature' }));
+  });
+
+  it('ensurePermit returns failed without signing when live refetch returns no data', async () => {
+    hooks.allowanceData = [2_000_000n, future, 5];
+    hooks.refetch.mockImplementation(async () => ({ data: undefined }));
+    const { result } = renderHook(() => usePermit2Permit(token, spender, 1_000_000n));
+    const ensured = await result.current.ensurePermit(Math.floor(Date.now() / 1000) + 1200);
+    expect(ensured).toEqual({ kind: 'failed' });
+    expect(hooks.signTypedDataAsync).not.toHaveBeenCalled();
+  });
 });

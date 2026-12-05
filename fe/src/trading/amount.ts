@@ -22,12 +22,13 @@ export function parseAmountSafe(amount: string, decimals: number): bigint {
 }
 
 export function applySlippage(amount: bigint, slippageBps: number | 'auto', venueKind: 'curve' | 'pool'): bigint {
+  if (amount <= 0n) return 0n;
   const rawBps = slippageBps === 'auto' ? resolveAutoSlippageBps(venueKind) : slippageBps;
-  // Clamp defensively — a custom value above 100% (10_000 bps) would make (10_000 - bps)
-  // negative, producing a negative minimum-output and throwing when it's later ABI-encoded.
-  // The settings UI already caps what a user can type, but this is the one place that actually
-  // computes the on-chain parameter, so it must never trust an out-of-range value to reach it.
-  // 50% matches the settings UI's own ceiling; anything higher is effectively no minimum output.
-  const bps = Number.isFinite(rawBps) ? Math.min(5_000, Math.max(0, rawBps)) : resolveAutoSlippageBps(venueKind);
-  return (amount * BigInt(10_000 - bps)) / 10_000n;
+  // Clamp defensively and round to an integer — a fractional value from localStorage would throw
+  // RangeError in BigInt(), and a value > 100% would make (10_000 - bps) negative.
+  // 50% matches the settings UI's own ceiling; for any positive output amount, clamp minOut >= 1n
+  // so dust trades never strip slippage protection down to 0n.
+  const bps = Number.isFinite(rawBps) ? Math.min(5_000, Math.max(0, Math.round(rawBps))) : resolveAutoSlippageBps(venueKind);
+  const minOut = (amount * BigInt(10_000 - bps)) / 10_000n;
+  return minOut > 0n ? minOut : 1n;
 }

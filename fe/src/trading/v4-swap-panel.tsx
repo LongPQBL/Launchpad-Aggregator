@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { type Address, formatUnits, maxUint256, zeroAddress } from 'viem';
+import { type Address, formatUnits, maxUint128, maxUint160, maxUint256, zeroAddress } from 'viem';
 import { useAccount, useBalance, usePublicClient, useReadContract } from 'wagmi';
 import { chainName, DEFAULT_CHAIN_ID } from '@/api/chains';
 import { quoteLogoUri } from '@/api/quote-logo';
@@ -11,7 +11,7 @@ import { universalRouterAbi } from './universalRouterAbi';
 import { useV4SwapQuote } from './use-v4-swap-quote';
 import { usePermit2Permit } from './use-permit2-permit';
 import { useTokenAllowance } from './use-token-allowance';
-import { useTradeSettings } from './use-trade-settings';
+import { computeSafeDeadlineSeconds, useTradeSettings } from './use-trade-settings';
 import { useTradeSubmission } from './use-trade-submission';
 import { ApproveOrActionButton } from './approve-or-action-button';
 import { openWalletDialog } from '@/wallet/open-wallet-dialog';
@@ -107,77 +107,71 @@ export function V4SwapPanel({ poolKey, tokenA, tokenB, explorerBase, usdPrices, 
   const submission = useTradeSubmission(targetChainId);
   const canBatch = useCanBatchCalls(settings.oneClickTradeOptIn, targetChainId);
   const paymasterCapable = usePaymasterCapability(targetChainId);
-  const isSubmitting = submission.status === 'pending' || submission.status === 'confirming';
+  const [isPreparing, setIsPreparing] = useState(false);
+  const isPreparingRef = useRef(false);
+  const isSubmitting = isPreparing || submission.status === 'pending' || submission.status === 'confirming';
 
-  // A batched approve+swap confirms the ERC20->Permit2 approval without ever going through
-  // erc20Allowance's own approve() (which is what its internal refetch-after-receipt is watching
-  // for) — without this, the cached pre-batch allowance (0) stays stale, so a later swap of the
-  // same token would wrongly believe approval is still needed and re-batch a redundant approve.
-  // The ref-guarded edge trigger (not just "status === 'confirmed'") matches
-  // use-refetch-quote-after-approval.ts's existing pattern: erc20Allowance.refetch is a fresh
-  // closure every render, so depending on it directly would call refetch() on every re-render
-  // while status stays 'confirmed', not just once per confirmation.
   const wasConfirmed = useRef(false);
   useEffect(() => {
     if (!wasConfirmed.current && submission.status === 'confirmed') {
       erc20Allowance.refetch();
+      permit2.refetch();
       void nativeBalance.refetch?.();
       void tokenInBalanceQuery.refetch?.();
     }
     wasConfirmed.current = submission.status === 'confirmed';
-  }, [submission.status, erc20Allowance, nativeBalance, tokenInBalanceQuery]);
+  }, [submission.status, erc20Allowance, permit2, nativeBalance, tokenInBalanceQuery]);
 
   const sellBalance = isConnected ? (isNativeIn ? nativeBalance.data?.value : tokenInBalance) : undefined;
   const hasInsufficientBalance = sellBalance !== undefined && sellBalance < amountIn;
   const needsErc20Approval = !isNativeIn && amountIn > 0n && !hasInsufficientBalance && erc20Allowance.allowance < amountIn;
 
   async function submitSwap() {
-    // Clear any stale signature-rejection error from a previous attempt as soon as a new submit
-    // begins, regardless of outcome — otherwise a swap that needs no signature at all (e.g. an
-    // existing allowance now covers it) would never call signTypedDataAsync again and the old
-    // rejection message would keep showing even though this attempt is about to succeed.
+    if (isPreparingRef.current || isPreparing) return;
     permit2.resetSignError();
-    if (isWrongChain || !contracts || amountIn === 0n || !account || quote.outputAmount === null) return;
+    if (isWrongChain || !contracts || amountIn === 0n || !account || quote.outputAmount === null || quote.outputAmount <= 0n) return;
+    if (amountIn > maxUint128 || (!isNativeIn && amountIn > maxUint160)) return;
     const amountOutMinimum = applySlippage(quote.outputAmount, settings.slippageBps, 'pool');
+    if (amountOutMinimum > maxUint128) return;
+    const deadline = computeSafeDeadlineSeconds(settings.deadlineMinutes);
 
-    let permitInput: `0x${string}` | null = null;
-    if (!isNativeIn && permit2.needsPermit) {
-      // signPermit() calls signTypedDataAsync, which throws when the user rejects the wallet's
-      // signature request (or the wallet errors). submitSwap is invoked as `void submitSwap()`
-      // from the UI, so an uncaught throw here would become an unhandled promise rejection. Just
-      // stop — permit2.signError already reflects the rejection once useSignTypedData's own error
-      // state updates, so there is nothing more to surface here.
-      let signed;
-      try {
-        signed = await permit2.signPermit();
-      } catch {
-        return;
+    isPreparingRef.current = true;
+    setIsPreparing(true);
+    try {
+      let permitInput: `0x${string}` | null = null;
+      if (!isNativeIn) {
+        let ensured;
+        try {
+          ensured = await permit2.ensurePermit(Number(deadline));
+        } catch {
+          return;
+        }
+        if (ensured.kind === 'failed') return;
+        if (ensured.kind === 'signed') {
+          permitInput = encodePermit2PermitInput(ensured.permitSingle, ensured.signature);
+        }
       }
-      if (!signed) return;
-      permitInput = encodePermit2PermitInput(signed.permitSingle, signed.signature);
-    }
 
-    const swapInput = encodeV4SwapInput({ poolKey, zeroForOne, amountIn, amountOutMinimum });
-    const commands = encodeExecuteCommands({ needsPermit: permitInput !== null });
-    const inputs = permitInput ? [permitInput, swapInput] : [swapInput];
-    // Floor the whole computed deadline — a fractional settings.deadlineMinutes otherwise makes
-    // the sum non-integer, and BigInt() throws a RangeError on a non-integer number (same fix
-    // already applied in swap-panel.tsx for the identical bug shape).
-    const deadline = BigInt(Math.floor(Date.now() / 1000 + settings.deadlineMinutes * 60));
+      const swapInput = encodeV4SwapInput({ poolKey, zeroForOne, amountIn, amountOutMinimum });
+      const commands = encodeExecuteCommands({ needsPermit: permitInput !== null });
+      const inputs = permitInput ? [permitInput, swapInput] : [swapInput];
 
-    const executeCall = {
-      address: contracts.universalRouter, abi: universalRouterAbi, functionName: 'execute',
-      args: [commands, inputs, deadline],
-      value: isNativeIn ? amountIn : undefined,
-    };
+      const executeCall = {
+        address: contracts.universalRouter, abi: universalRouterAbi, functionName: 'execute',
+        args: [commands, inputs, deadline],
+        value: isNativeIn ? amountIn : undefined,
+      };
 
-    if (needsErc20Approval && canBatch) {
-      const approveCall = { address: tokenIn.address, abi: erc20Abi, functionName: 'approve', args: [contracts.permit2, maxUint256] };
-      // Unset in every real environment today (paymasterConfig.ts) — see use-paymaster-capability.ts.
-      const capabilities = PAYMASTER_SERVICE_URL && paymasterCapable ? { paymasterService: { url: PAYMASTER_SERVICE_URL } } : undefined;
-      submission.submitBatch([approveCall, executeCall], { onSuccess: () => amounts.reset() }, capabilities);
-    } else {
-      submission.submit(executeCall, { onSuccess: () => amounts.reset() });
+      if (needsErc20Approval && canBatch) {
+        const approveCall = { address: tokenIn.address, abi: erc20Abi, functionName: 'approve', args: [contracts.permit2, maxUint256] };
+        const capabilities = PAYMASTER_SERVICE_URL && paymasterCapable ? { paymasterService: { url: PAYMASTER_SERVICE_URL } } : undefined;
+        submission.submitBatch([approveCall, executeCall], { onSuccess: () => amounts.reset() }, capabilities);
+      } else {
+        submission.submit(executeCall, { onSuccess: () => amounts.reset() });
+      }
+    } finally {
+      isPreparingRef.current = false;
+      setIsPreparing(false);
     }
   }
 
@@ -233,16 +227,15 @@ export function V4SwapPanel({ poolKey, tokenA, tokenB, explorerBase, usdPrices, 
             hasInsufficientBalance={hasInsufficientBalance}
             tokenInSymbol={tokenIn.symbol ?? undefined}
             canBatchApprove={canBatch}
-            // While the ERC20->Permit2 allowance read is loading it reads back as 0n (unknown), so
-            // hold the button in 'loading' — but only once an amount is typed, so an empty panel
-            // still reads "Enter an amount".
-            quoteState={amountIn > 0n && erc20Allowance.isAllowanceLoading ? 'loading' : quoteState}
+            // Hold in 'loading' while ERC20->Permit2 or Permit2->Router allowance is still loading.
+            quoteState={amountIn > 0n && (erc20Allowance.isAllowanceLoading || (!isNativeIn && permit2.isAllowanceLoading)) ? 'loading' : quoteState}
             isConnected={isConnected}
             balanceKnown={sellBalance !== undefined}
             onConnect={openWalletDialog}
             isSubmitting={isSubmitting || permit2.isSigning}
             allowance={erc20Allowance}
             actionBlocked={impactAck.blocked}
+            blockApproveOnQuoteUnavailable={true}
             actionLabel="Swap"
             onAction={() => { void submitSwap(); }}
             targetChainId={targetChainId}

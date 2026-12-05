@@ -12,11 +12,38 @@ export interface QuoteFeed {
   verificationStatus: 'verified' | 'unverified' | 'rejected';
 }
 
+export const NON_AGGREGATOR_FEED_SOURCES = new Set<string>(['stock-reference', 'derived-pool']);
+
+/**
+ * True when the feed is backed by an on-chain Chainlink-style AggregatorV3 contract whose
+ * historical `AnswerUpdated` logs can be fetched via `round_backfill` jobs. Synthetic feeds
+ * (`stock-reference`, `derived-pool`) are populated by dedicated sync passes instead.
+ */
+export function isAggregatorBackfillableFeed(feed: Pick<QuoteFeed, 'discoverySource'>): boolean {
+  return !NON_AGGREGATOR_FEED_SOURCES.has(feed.discoverySource);
+}
+
 export async function resolveVerifiedFeed(pool: Pool, chainId: number, quoteAssetAddress: string): Promise<QuoteFeed | null> {
   const result = await pool.query(
     `SELECT chain_id, quote_asset_address, feed_address, aggregator_address, discovery_source, verification_status
      FROM quote_usd_feeds WHERE chain_id = $1 AND quote_asset_address = $2 AND verification_status = 'verified'`,
     [chainId, quoteAssetAddress.toLowerCase()],
+  );
+  const row = result.rows[0] as Record<string, unknown> | undefined;
+  if (!row) return null;
+  return {
+    chainId: Number(row.chain_id), quoteAssetAddress: String(row.quote_asset_address) as Address,
+    feedAddress: String(row.feed_address) as Address,
+    aggregatorAddress: row.aggregator_address === null ? null : String(row.aggregator_address) as Address,
+    discoverySource: String(row.discovery_source), verificationStatus: row.verification_status as QuoteFeed['verificationStatus'],
+  };
+}
+
+export async function resolveVerifiedFeedByFeedAddress(pool: Pool, chainId: number, feedAddress: string): Promise<QuoteFeed | null> {
+  const result = await pool.query(
+    `SELECT chain_id, quote_asset_address, feed_address, aggregator_address, discovery_source, verification_status
+     FROM quote_usd_feeds WHERE chain_id = $1 AND feed_address = $2 AND verification_status = 'verified' LIMIT 1`,
+    [chainId, feedAddress.toLowerCase()],
   );
   const row = result.rows[0] as Record<string, unknown> | undefined;
   if (!row) return null;

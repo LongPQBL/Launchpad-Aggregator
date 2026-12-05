@@ -38,6 +38,7 @@ export interface ApproveOrActionButtonProps {
   actionLabel: string;
   // True while a severe price impact has not been acknowledged: the action stays visible but cannot be pressed.
   actionBlocked?: boolean;
+  blockApproveOnQuoteUnavailable?: boolean;
   onAction: () => void;
   targetChainId?: number;
   targetChainName?: string;
@@ -52,11 +53,11 @@ export interface ApproveOrActionButtonProps {
 // paragraph for those same three conditions above this button.
 export function ApproveOrActionButton(props: ApproveOrActionButtonProps) {
   const { needsApproval, amountIn, approveAmount, isWrongChain, hasInsufficientBalance, tokenInSymbol, canBatchApprove,
-    quoteState, isConnected, balanceKnown, onConnect, isSubmitting, allowance, actionLabel, actionBlocked = false, onAction,
+    quoteState, isConnected, balanceKnown, onConnect, isSubmitting, allowance, actionLabel, actionBlocked = false, blockApproveOnQuoteUnavailable = false, onAction,
     targetChainId = DEFAULT_CHAIN_ID, targetChainName } = props;
   const resolvedChainName = targetChainName ?? chainName(targetChainId);
   const state = resolveTradeButton({ isConnected, isWrongChain, amountIn, quoteState, balanceKnown, hasInsufficientBalance,
-    needsApproval, canBatchApprove: Boolean(canBatchApprove), tokenInSymbol });
+    needsApproval, canBatchApprove: Boolean(canBatchApprove), tokenInSymbol, blockApproveOnQuoteUnavailable });
   const approveError = allowance.approveError && (
     <p role="alert" className="text-sm text-destructive">{allowance.approveError}</p>
   );

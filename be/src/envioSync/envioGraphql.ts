@@ -82,6 +82,70 @@ interface EnvioMetaRow {
   isReady?: boolean;
 }
 
+export interface EnvioGraphqlRateLimiter {
+  pace(): Promise<void>;
+  onRateLimited(retryAfterSeconds: number | null, attempt: number): number;
+  onSuccess(): void;
+}
+
+export function createEnvioGraphqlRateLimiter(baseMinRequestIntervalMs: number): EnvioGraphqlRateLimiter {
+  let currentIntervalMs = baseMinRequestIntervalMs;
+  let cleanStreak = 0;
+  let nextSlotAt = 0;
+  let pacingGate: Promise<void> = Promise.resolve();
+  return {
+    async pace(): Promise<void> {
+      if (currentIntervalMs <= 0) return;
+      const prev = pacingGate;
+      let release!: () => void;
+      pacingGate = new Promise<void>((resolve) => { release = resolve; });
+      await prev;
+      try {
+        const wait = nextSlotAt - Date.now();
+        if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+        nextSlotAt = Date.now() + currentIntervalMs;
+      } finally {
+        release();
+      }
+    },
+    onRateLimited(retryAfterSeconds: number | null, attempt: number): number {
+      if (baseMinRequestIntervalMs > 0) {
+        cleanStreak = 0;
+        currentIntervalMs = Math.min(MAX_ADAPTIVE_INTERVAL_MS, currentIntervalMs + 50);
+      }
+      const baseDelayMs = retryAfterSeconds !== null && Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+        ? Math.min(retryAfterSeconds * 1_000, 15_000)
+        : Math.min(15_000, 1_000 * 2 ** attempt);
+      const delayMs = baseDelayMs + Math.floor(Math.random() * Math.min(500, baseDelayMs * 0.25));
+      nextSlotAt = Math.max(nextSlotAt, Date.now() + delayMs);
+      return delayMs;
+    },
+    onSuccess(): void {
+      if (currentIntervalMs > baseMinRequestIntervalMs) {
+        cleanStreak += 1;
+        if (cleanStreak >= 12) {
+          cleanStreak = 0;
+          currentIntervalMs = Math.max(baseMinRequestIntervalMs, currentIntervalMs - 10);
+        }
+      }
+    },
+  };
+}
+
+function requireArrayField<T>(data: Record<string, unknown>, key: string): T[] {
+  const value = data[key];
+  if (!Array.isArray(value)) {
+    throw new Error(`Envio GraphQL response missing array for field "${key}"`);
+  }
+  return value as T[];
+}
+
+function isMissingSchemaFieldError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  if (!message.startsWith('Envio GraphQL error:')) return false;
+  return /not found in type|cannot query field|field .* not found|does not exist/i.test(message);
+}
+
 const ENVIO_GRAPHQL_BRAND = Symbol('EnvioGraphqlClient');
 
 export class EnvioGraphqlClient {
@@ -90,12 +154,8 @@ export class EnvioGraphqlClient {
   readonly maxPageSize: number;
   private readonly token?: string;
   private readonly timeoutMs: number;
-  private readonly baseMinRequestIntervalMs: number;
-  private currentMinRequestIntervalMs: number;
-  private cleanStreak = 0;
+  private readonly rateLimiter: EnvioGraphqlRateLimiter;
   private readonly fetchImpl: typeof fetch;
-  private nextSlotAt = 0;
-  private pacingGate: Promise<void> = Promise.resolve();
   // Short-TTL in-flight + result dedup cache so concurrent sync cycles requesting the exact same raw page
   // (e.g. `v4-swap` in incrementalSync and `swap` in syncV4Pools) share one WAN GraphQL fetch instead of two.
   private readonly pageCache = new Map<string, { expiresAt: number; promise: Promise<RawPage> }>();
@@ -103,11 +163,12 @@ export class EnvioGraphqlClient {
   private pageCacheGeneration = 0;
   private pendingMicroBatch: {
     req: EnvioBatchPageRequest; entity: string; cacheKey: string;
+    enqueuedGeneration: number; promise: Promise<RawPage>;
     resolve: (page: RawPage) => void; reject: (err: unknown) => void;
   }[] = [];
   private microBatchTimer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(options: EnvioGraphqlClientOptions) {
+  constructor(options: EnvioGraphqlClientOptions & { rateLimiter?: EnvioGraphqlRateLimiter }) {
     if (!SAFE_ENDPOINT_PATTERN.test(options.endpoint)) {
       throw new Error('ENVIO_GRAPHQL_URL must use https:// (or http://127.0.0.1 / http://localhost for local dev)');
     }
@@ -115,8 +176,8 @@ export class EnvioGraphqlClient {
     this.token = options.token;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxPageSize = Math.min(ENVIO_GRAPHQL_MAX_PAGE_SIZE, Math.max(1, options.maxPageSize ?? ENVIO_GRAPHQL_MAX_PAGE_SIZE));
-    this.baseMinRequestIntervalMs = options.minRequestIntervalMs ?? (options.fetchImpl ? 0 : DEFAULT_MIN_REQUEST_INTERVAL_MS);
-    this.currentMinRequestIntervalMs = this.baseMinRequestIntervalMs;
+    const baseMinRequestIntervalMs = options.minRequestIntervalMs ?? (options.fetchImpl ? 0 : DEFAULT_MIN_REQUEST_INTERVAL_MS);
+    this.rateLimiter = options.rateLimiter ?? createEnvioGraphqlRateLimiter(baseMinRequestIntervalMs);
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.enablePageCache = options.enablePageCache ?? !options.fetchImpl;
   }
@@ -126,21 +187,6 @@ export class EnvioGraphqlClient {
     this.pageCache.clear();
   }
 
-  private async pace(): Promise<void> {
-    if (this.currentMinRequestIntervalMs <= 0) return;
-    const prev = this.pacingGate;
-    let release!: () => void;
-    this.pacingGate = new Promise<void>((resolve) => { release = resolve; });
-    await prev;
-    try {
-      const wait = this.nextSlotAt - Date.now();
-      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-      this.nextSlotAt = Date.now() + this.currentMinRequestIntervalMs;
-    } finally {
-      release();
-    }
-  }
-
   private async execute<T>(query: string, variables?: Record<string, unknown>): Promise<T> {
     const headers: Record<string, string> = { 'content-type': 'application/json' };
     if (this.token) headers.authorization = `Bearer ${this.token}`;
@@ -148,7 +194,7 @@ export class EnvioGraphqlClient {
     let lastError: unknown;
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
       try {
-        await this.pace();
+        await this.rateLimiter.pace();
         const response = await this.fetchImpl(this.endpoint, {
           method: 'POST',
           headers,
@@ -158,16 +204,11 @@ export class EnvioGraphqlClient {
         });
         if ((response.status === 429 || response.status >= 500) && attempt < MAX_RETRIES) {
           void response.body?.cancel().catch(() => undefined);
-          if (response.status === 429 && this.baseMinRequestIntervalMs > 0) {
-            this.cleanStreak = 0;
-            this.currentMinRequestIntervalMs = Math.min(MAX_ADAPTIVE_INTERVAL_MS, this.currentMinRequestIntervalMs + 50);
-          }
-          const retryAfter = Number(response.headers.get('retry-after'));
-          const baseDelayMs = Number.isFinite(retryAfter) && retryAfter > 0
-            ? Math.min(retryAfter * 1_000, 15_000)
-            : Math.min(15_000, 1_000 * 2 ** attempt);
-          const delayMs = baseDelayMs + Math.floor(Math.random() * Math.min(500, baseDelayMs * 0.25));
-          this.nextSlotAt = Math.max(this.nextSlotAt, Date.now() + delayMs);
+          const retryAfterRaw = response.headers.get('retry-after');
+          const retryAfter = retryAfterRaw !== null ? Number(retryAfterRaw) : null;
+          const delayMs = response.status === 429
+            ? this.rateLimiter.onRateLimited(retryAfter, attempt)
+            : Math.min(15_000, 1_000 * 2 ** attempt) + Math.floor(Math.random() * 250);
           await new Promise((resolve) => setTimeout(resolve, delayMs));
           continue;
         }
@@ -179,13 +220,7 @@ export class EnvioGraphqlClient {
           throw new Error(`Envio GraphQL error: ${payload.errors.map((e) => e.message ?? 'unknown').join('; ')}`);
         }
         if (!payload.data) throw new Error('Envio GraphQL returned empty data');
-        if (this.currentMinRequestIntervalMs > this.baseMinRequestIntervalMs) {
-          this.cleanStreak += 1;
-          if (this.cleanStreak >= 12) {
-            this.cleanStreak = 0;
-            this.currentMinRequestIntervalMs = Math.max(this.baseMinRequestIntervalMs, this.currentMinRequestIntervalMs - 10);
-          }
-        }
+        this.rateLimiter.onSuccess();
         return payload.data;
       } catch (error) {
         lastError = error;
@@ -229,8 +264,9 @@ export class EnvioGraphqlClient {
         'query AdditionalPoolProbe { RawV3PoolCreated(limit: 1) { id } RawV2PairCreated(limit: 1) { id } RawV2Sync(limit: 1) { id } }',
       );
       return true;
-    } catch {
-      return false;
+    } catch (error) {
+      if (isMissingSchemaFieldError(error)) return false;
+      throw error;
     }
   }
 
@@ -240,8 +276,11 @@ export class EnvioGraphqlClient {
   }
 
   private async executeRawPagesList(
-    items: readonly { req: EnvioBatchPageRequest; entity: string; cacheKey: string; resolve?: (page: RawPage) => void; reject?: (err: unknown) => void }[],
-    generation: number,
+    items: readonly {
+      req: EnvioBatchPageRequest; entity: string; cacheKey: string;
+      enqueuedGeneration: number; promise?: Promise<RawPage>;
+      resolve?: (page: RawPage) => void; reject?: (err: unknown) => void;
+    }[],
   ): Promise<Map<string, RawPage>> {
     const out = new Map<string, RawPage>();
     if (items.length === 0) return out;
@@ -277,22 +316,30 @@ export class EnvioGraphqlClient {
 
     const query = `query EnvioPageBatch(${varDecls.join(', ')}) { ${selections.join(' ')} }`;
     try {
-      const data = await this.execute<Record<string, Record<string, unknown>[]>>(query, variables);
-      items.forEach((item, index) => {
-        const rows = data[`s${index}`] ?? [];
+      const data = await this.execute<Record<string, unknown>>(query, variables);
+      // Fail closed if ANY requested alias is missing or non-array so partial responses never advance watermarks.
+      const parsedPages: RawPage[] = items.map((_item, index) => {
+        const rows = requireArrayField<Record<string, unknown>>(data, `s${index}`);
         const last = rows[rows.length - 1];
         const lastPosition: CursorPosition | null = last
           ? { blockNumber: BigInt(String(last.blockNumber)), logIndex: Number(last.logIndex), rawId: String(last.id) }
           : null;
-        const page: RawPage = { rows, lastPosition };
+        return { rows, lastPosition };
+      });
+      items.forEach((item, index) => {
+        const page = parsedPages[index]!;
         out.set(item.req.key, page);
-        if (this.pageCacheGeneration !== generation) this.pageCache.delete(item.cacheKey);
+        if (this.pageCacheGeneration !== item.enqueuedGeneration && item.promise && this.pageCache.get(item.cacheKey)?.promise === item.promise) {
+          this.pageCache.delete(item.cacheKey);
+        }
         item.resolve?.(page);
       });
       return out;
     } catch (error) {
       for (const item of items) {
-        this.pageCache.delete(item.cacheKey);
+        if (item.promise && this.pageCache.get(item.cacheKey)?.promise === item.promise) {
+          this.pageCache.delete(item.cacheKey);
+        }
         item.reject?.(error);
       }
       throw error;
@@ -307,34 +354,38 @@ export class EnvioGraphqlClient {
     const batch = this.pendingMicroBatch;
     this.pendingMicroBatch = [];
     if (batch.length === 0) return;
-    const generation = this.pageCacheGeneration;
     for (let offset = 0; offset < batch.length; offset += MAX_MICRO_BATCH_ALIASES) {
       const slice = batch.slice(offset, offset + MAX_MICRO_BATCH_ALIASES);
-      void this.executeRawPagesList(slice, generation).catch(() => undefined);
+      void this.executeRawPagesList(slice).catch(() => undefined);
     }
   }
 
   /**
    * Fetches multiple stream keyset pages in ONE single GraphQL HTTP round-trip so Hasura resolves
    * all streams in parallel on Envio Cloud instead of N serial WAN requests per tick.
-   * When page caching is enabled, concurrent callers (e.g. launch + V4 pool + V3/V2 pool loops
-   * running via Promise.all) coalesce over an 8ms micro-batch window into a single HTTP request,
-   * and identical requests (e.g. RawV4Swap) share a single in-flight promise for `PAGE_CACHE_TTL_MS`.
+   * When page caching is enabled, concurrent callers within the same client coalesce over an 8ms
+   * micro-batch window into a single HTTP request, and identical requests share one in-flight promise.
    */
   async readRawPagesBatch(requests: readonly EnvioBatchPageRequest[]): Promise<Map<string, RawPage>> {
     const result = new Map<string, RawPage>();
     if (requests.length === 0) return result;
-    const now = Date.now();
-    const generation = this.pageCacheGeneration;
-    const pendingPromises = new Map<string, Promise<RawPage>>();
-    const directToFetch: { req: EnvioBatchPageRequest; entity: string; cacheKey: string }[] = [];
-
-    for (const req of requests) {
+    // Pre-validate every request before mutating pageCache or pendingMicroBatch so a mid-batch
+    // validation throw can never leave earlier requests stranded as never-settled promises.
+    const validated = requests.map((req) => {
       if (!Number.isSafeInteger(req.limit) || req.limit < 1 || req.limit > this.maxPageSize) {
         throw new Error(`Invalid GraphQL raw page limit: ${req.limit} (max ${this.maxPageSize})`);
       }
       const entity = resolveEnvioEntityName(req.table);
-      const cacheKey = `${entity}:${req.chainId}:${req.after.blockNumber}:${req.after.logIndex}:${req.after.rawId}:${req.fence}:${req.limit}`;
+      const cacheKey = JSON.stringify([entity, req.chainId, req.after.blockNumber.toString(), req.after.logIndex, req.after.rawId, req.fence.toString(), req.limit]);
+      return { req, entity, cacheKey };
+    });
+
+    const now = Date.now();
+    const generation = this.pageCacheGeneration;
+    const pendingPromises = new Map<string, Promise<RawPage>>();
+    const directToFetch: { req: EnvioBatchPageRequest; entity: string; cacheKey: string; enqueuedGeneration: number }[] = [];
+
+    for (const { req, entity, cacheKey } of validated) {
       if (this.enablePageCache) {
         const hit = this.pageCache.get(cacheKey);
         if (hit && hit.expiresAt > now) {
@@ -359,9 +410,9 @@ export class EnvioGraphqlClient {
         }
         this.pageCache.set(cacheKey, { expiresAt: now + PAGE_CACHE_TTL_MS, promise });
         pendingPromises.set(req.key, promise);
-        this.pendingMicroBatch.push({ req, entity, cacheKey, resolve: resolveFn, reject: rejectFn });
+        this.pendingMicroBatch.push({ req, entity, cacheKey, enqueuedGeneration: generation, promise, resolve: resolveFn, reject: rejectFn });
       } else {
-        directToFetch.push({ req, entity, cacheKey });
+        directToFetch.push({ req, entity, cacheKey, enqueuedGeneration: generation });
       }
     }
 
@@ -374,8 +425,11 @@ export class EnvioGraphqlClient {
     }
 
     if (directToFetch.length > 0) {
-      const fetched = await this.executeRawPagesList(directToFetch, generation);
-      for (const [k, page] of fetched) result.set(k, page);
+      for (let offset = 0; offset < directToFetch.length; offset += MAX_MICRO_BATCH_ALIASES) {
+        const slice = directToFetch.slice(offset, offset + MAX_MICRO_BATCH_ALIASES);
+        const fetched = await this.executeRawPagesList(slice);
+        for (const [k, page] of fetched) result.set(k, page);
+      }
     }
 
     if (pendingPromises.size > 0) {
@@ -394,11 +448,11 @@ export class EnvioGraphqlClient {
     const chunkSize = Math.min(IDS_CHUNK, this.maxPageSize);
     for (let i = 0; i < unique.length; i += chunkSize) {
       const chunk = unique.slice(i, i + chunkSize);
-      const data = await this.execute<Record<string, Record<string, unknown>[]>>(
+      const data = await this.execute<Record<string, unknown>>(
         `query EnvioByIds($ids: [String!]!, $limit: Int!) { ${entity}(where: { id: { _in: $ids } }, limit: $limit) { ${fields} } }`,
         { ids: chunk, limit: this.maxPageSize },
       );
-      for (const row of data[entity] ?? []) found.set(String(row.id), row);
+      for (const row of requireArrayField<Record<string, unknown>>(data, entity)) found.set(String(row.id), row);
     }
     return found;
   }
@@ -418,13 +472,13 @@ export class EnvioGraphqlClient {
       const chunk = uniqueHashes.slice(i, i + TX_HASH_CHUNK);
       let afterId = '';
       while (true) {
-        const data = await this.execute<Record<string, Record<string, unknown>[]>>(
+        const data = await this.execute<Record<string, unknown>>(
           `query EnvioByTx($chainId: Int!, $hashes: [String!]!, $afterId: String!, $limit: Int!) {`
           + ` ${entity}(where: { chainId: { _eq: $chainId }, txHash: { _in: $hashes }, id: { _gt: $afterId } },`
           + ` order_by: [{ id: asc }], limit: $limit) { ${fields} } }`,
           { chainId, hashes: chunk, afterId, limit: this.maxPageSize },
         );
-        const rows = data[entity] ?? [];
+        const rows = requireArrayField<Record<string, unknown>>(data, entity);
         for (const row of rows) {
           const key = `${String(row.txHash).toLowerCase()}:${Number(row.logIndex)}`;
           if (wanted.has(key)) found.set(key, row);
@@ -445,7 +499,7 @@ export class EnvioGraphqlClient {
     let afterLog = -1;
     let afterId = '';
     while (true) {
-      const data = await this.execute<Record<string, { id: string; blockNumber: string; logIndex: number; txHash: string; blockHash: string }[]>>(
+      const data = await this.execute<Record<string, unknown>>(
         `query EnvioWindowKeys($chainId: Int!, $start: numeric!, $fence: numeric!, $afterBlock: numeric!, $afterLog: Int!, $afterId: String!, $limit: Int!) {`
         + ` ${entity}(where: { chainId: { _eq: $chainId }, blockNumber: { _gte: $start, _lte: $fence }, _or: [`
         + `{ blockNumber: { _gt: $afterBlock } },`
@@ -462,7 +516,7 @@ export class EnvioGraphqlClient {
           limit: this.maxPageSize,
         },
       );
-      const rows = data[entity] ?? [];
+      const rows = requireArrayField<{ id: string; blockNumber: string; logIndex: number; txHash: string; blockHash: string }>(data, entity);
       for (const row of rows) {
         keys.push({
           txHash: String(row.txHash).toLowerCase(),
@@ -472,9 +526,15 @@ export class EnvioGraphqlClient {
       }
       if (rows.length < this.maxPageSize) break;
       const last = rows[rows.length - 1]!;
-      afterBlock = BigInt(String(last.blockNumber));
-      afterLog = Number(last.logIndex);
-      afterId = String(last.id);
+      const nextBlock = BigInt(String(last.blockNumber));
+      const nextLog = Number(last.logIndex);
+      const nextId = String(last.id);
+      if (nextBlock === afterBlock && nextLog === afterLog && nextId === afterId) {
+        throw new Error(`Envio window key cursor stalled at (${nextBlock}, ${nextLog}, ${nextId})`);
+      }
+      afterBlock = nextBlock;
+      afterLog = nextLog;
+      afterId = nextId;
     }
     return keys;
   }
@@ -517,23 +577,23 @@ export class EnvioGraphqlClient {
           + ' order_by: [{ id: asc }], limit: $limit) { id pairAddress txHash logIndex reserve0 reserve1 }',
         );
       });
-      const data = await this.execute<Record<string, SyncRow[]>>(
+      const data = await this.execute<Record<string, unknown>>(
         `query EnvioV2SyncBatch(${varDecls.join(', ')}) { ${selections.join(' ')} }`,
         variables,
       );
       for (let idx = 0; idx < group.length; idx += 1) {
-        const batch = data[`c${idx}`] ?? [];
+        const batch = requireArrayField<SyncRow>(data, `c${idx}`);
         ingest(batch);
         if (batch.length < this.maxPageSize) continue;
         let afterId = String(batch[batch.length - 1]!.id);
         while (true) {
-          const overflow = await this.execute<Record<string, SyncRow[]>>(
+          const overflow = await this.execute<Record<string, unknown>>(
             `query EnvioV2SyncMore($chainId: Int!, $hashes: [String!]!, $afterId: String!, $limit: Int!) {`
             + ` ${entity}(where: { chainId: { _eq: $chainId }, txHash: { _in: $hashes }, id: { _gt: $afterId } },`
             + ' order_by: [{ id: asc }], limit: $limit) { id pairAddress txHash logIndex reserve0 reserve1 } }',
             { chainId, hashes: group[idx]!, afterId, limit: this.maxPageSize },
           );
-          const more = overflow[entity] ?? [];
+          const more = requireArrayField<SyncRow>(overflow, entity);
           ingest(more);
           if (more.length < this.maxPageSize) break;
           const nextId = String(more[more.length - 1]!.id);
@@ -575,8 +635,8 @@ export class EnvioGraphqlClient {
         const variables: Record<string, unknown> = hasBlockRange
           ? { chainId, vals: chunk, fromBlock: blockRange.fromBlock.toString(), toBlock: blockRange.toBlock.toString(), afterId, limit: this.maxPageSize }
           : { chainId, vals: chunk, afterId, limit: this.maxPageSize };
-        const data = await this.execute<Record<string, Record<string, unknown>[]>>(query, variables);
-        const batch = data[entity] ?? [];
+        const data = await this.execute<Record<string, unknown>>(query, variables);
+        const batch = requireArrayField<Record<string, unknown>>(data, entity);
         rows.push(...batch);
         if (batch.length < this.maxPageSize) break;
         const nextId = String(batch[batch.length - 1]!.id);
@@ -594,7 +654,17 @@ export class EnvioGraphqlClient {
   }
 
   async end(): Promise<void> {
-    // Stateless HTTP client; no persistent sockets to tear down.
+    if (this.microBatchTimer !== null) {
+      clearTimeout(this.microBatchTimer);
+      this.microBatchTimer = null;
+    }
+    const stranded = this.pendingMicroBatch;
+    this.pendingMicroBatch = [];
+    const err = new Error('EnvioGraphqlClient closed');
+    for (const item of stranded) {
+      if (this.pageCache.get(item.cacheKey)?.promise === item.promise) this.pageCache.delete(item.cacheKey);
+      item.reject(err);
+    }
   }
 }
 

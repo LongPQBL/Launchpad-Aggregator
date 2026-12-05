@@ -20,7 +20,14 @@ export function matchesResourceKeys(payload: SseEventPayload, resourceKeys: read
   if (payload.tokenAddress !== undefined) {
     return resourceKeys.includes(launchResourceKey(payload.chainId, payload.tokenAddress));
   }
-  // A chain-wide event (no tokenAddress — e.g. a coverage-only change) still matters to any
+  // A pool.changed event carries poolId/poolTokens (no tokenAddress) — only refresh launch pages
+  // whose token actually participates in that pool, instead of triggering chain-wide refresh storms.
+  if (payload.poolId !== undefined || payload.poolTokens !== undefined) {
+    return (payload.poolTokens ?? []).some((token) =>
+      resourceKeys.includes(launchResourceKey(payload.chainId, token)),
+    );
+  }
+  // A chain-wide event (no tokenAddress or poolId — e.g. a coverage-only change) still matters to any
   // launch-scoped subscriber on that chain, since it can affect that launch's coverage badge.
   const chainPrefix = `launch:${payload.chainId}:`;
   return resourceKeys.some((key) => key.startsWith(chainPrefix));

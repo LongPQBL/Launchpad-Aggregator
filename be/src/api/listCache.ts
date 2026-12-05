@@ -4,25 +4,20 @@ import type { ApiDeps } from './server.js';
 type Data = ApiDeps['data'];
 
 const MAX_ENTRIES = 64;
-const MIN_RECOMPUTE_MS = 500;
-const GLOBAL_TX_MIN_RECOMPUTE_MS = 150;
 const TRANSACTIONS_TTL_MS = 2_000;
 
 /**
- * Many browsers refetch the same first page of the launch list right after one announced change. Sharing one computation among them
- * keeps that herd off the database. An entry lives `ttlMs` and is dropped by an announced change that is older than half a second,
- * so a refetch that an announcement triggers reads fresh data unless the list was just computed. Paged and searched requests are not cached.
+ * Many browsers refetch the same first page right after one announced change. Sharing one computation among
+ * concurrent callers keeps that herd off the database, while dropping cached entries immediately when a
+ * matching SSE event commits so event-triggered refetches never see stale pre-event rows.
  */
 export function withLaunchListCache(data: Data, events?: ApiEventBus, ttlMs = 1_000, now: () => number = Date.now): Data {
   // Without an event bus nothing would ever invalidate an entry early, so there is no cache at all.
   if (!events) return data;
   const entries = new Map<string, { at: number; value: ReturnType<Data['listLaunches']> }>();
-  // A trade by itself changes nothing the list reads (its figures are recomputed afterwards and announced as launch.changed). An entry
-  // computed within MIN_RECOMPUTE_MS survives the announcement, which bounds a hot variant to two computations a second; a browser's
-  // trailing refetch a second later reads fresh data.
   events.subscribe((event) => {
     if (event.type !== 'launch.changed' && event.type !== 'coverage.changed') return;
-    for (const [key, entry] of entries) if (now() - entry.at >= MIN_RECOMPUTE_MS) entries.delete(key);
+    entries.clear();
   });
   // A token's page shows its newest transactions and every open browser refetches them on each trade; the busiest tokens take seconds to compute (their
   // pools' swaps are merged in), so the first page is shared for a couple of seconds — EXCEPT when a fresh trade/pool event arrives for that token,
@@ -45,13 +40,13 @@ export function withLaunchListCache(data: Data, events?: ApiEventBus, ttlMs = 1_
       }
     }
   });
-  // Global transactions first page is shared briefly so concurrent refreshes don't slam Postgres, while
-  // invalidating within MIN_RECOMPUTE_MS on any new trade/pool swap so live updates still appear sub-second.
+  // Global transactions first page is shared briefly among concurrent callers and invalidated immediately
+  // on any new trade/pool swap so SSE-triggered refetches always read the freshly committed trade.
   type GlobalTxFn = NonNullable<Data['listAllTransactions']>;
   const globalTransactionEntries = new Map<string, { at: number; value: ReturnType<GlobalTxFn> }>();
   events.subscribe((event) => {
     if (event.type !== 'trade.created' && event.type !== 'launch.changed' && event.type !== 'pool.changed' && event.type !== 'coverage.changed') return;
-    for (const [key, entry] of globalTransactionEntries) if (now() - entry.at >= GLOBAL_TX_MIN_RECOMPUTE_MS) globalTransactionEntries.delete(key);
+    globalTransactionEntries.clear();
   });
   const listAllTransactionsFn = data.listAllTransactions;
   return {

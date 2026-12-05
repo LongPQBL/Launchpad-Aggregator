@@ -10,7 +10,7 @@ import { formatPriceRational, multiplyRationalByUsd } from '../market/price.js';
 import { buildOfficialCandles, computePriceChange } from '../market/aggregate.js';
 import { read52WeekHighLowFromCandles, read52WeekHighLowUsd } from '../market/candleStats.js';
 import { readUsdPrice, type UsdPriceClient } from '../market/usdPricing.js';
-import { resolveVerifiedFeed } from '../market/quotePricing/feedRegistry.js';
+import { isAggregatorBackfillableFeed, resolveVerifiedFeed } from '../market/quotePricing/feedRegistry.js';
 import { valueTradesUsdBatch } from '../market/quotePricing/tradeValuation.js';
 import { enqueueRoundBackfillJob } from '../market/quotePricing/priceJobStore.js';
 import { assetDecimals } from '../pools/stats.js';
@@ -33,6 +33,7 @@ import { readCurveDepthAnswer } from '../pools/curveDepth.js';
 import { readCurrentTvl, NULL_TVL, type TvlFields } from '../market/tvlStats.js';
 import type { VenueAmountInput } from '../market/tvlReserves.js';
 import { readVenueSpotPrice } from '../market/venueSpotPrice.js';
+import { mapWithConcurrency } from '../indexer/concurrency.js';
 import { decodeCursor, encodeCursor } from './cursor.js';
 import { readMetricRankingPage } from './metricRanking.js';
 import { readConfirmedSourceBlock, STREAM_ORDER } from '../envioSync/incrementalSync.js';
@@ -645,13 +646,14 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
           quoteAssetDecimals: nullableNumber(row.quote_asset_decimals), blockNumber: BigInt(string(row.block_number)), logIndex: number(row.log_index),
         },
       })), preloaded);
-      if (feed) {
+      if (feed && isAggregatorBackfillableFeed(feed)) {
         const pendingTimestamps = valuations
           .map((valuation, i) => (valuation.status === 'pending' ? number(visible[i]!.timestamp) : null))
           .filter((t): t is number => t !== null);
         if (pendingTimestamps.length > 0) {
+          const nowSeconds = Math.floor(Date.now() / 1000);
           const rangeStart = Math.min(...pendingTimestamps) - 3600;
-          const rangeEnd = Math.max(...pendingTimestamps) + 3600;
+          const rangeEnd = Math.max(rangeStart, Math.min(nowSeconds, Math.max(...pendingTimestamps) + 3600));
           await enqueueRoundBackfillJob(pool, chainId, feed.feedAddress, rangeStart, rangeEnd).catch(() => {});
         }
       }
@@ -788,13 +790,17 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
       valuations.forEach((valuation, i) => {
         if (valuation.status !== 'pending') return;
         const feed = feedByQuoteAsset.get((interpreted[i]!.quoteAssetAddress ?? '').toLowerCase());
-        if (!feed) return;
+        if (!feed || !isAggregatorBackfillableFeed(feed)) return;
         const list = pendingByFeed.get(feed.feedAddress) ?? [];
         list.push(number(visible[i]!.timestamp));
         pendingByFeed.set(feed.feedAddress, list);
       });
-      await Promise.all([...pendingByFeed.entries()].map(([feedAddress, timestamps]) =>
-        enqueueRoundBackfillJob(pool, chainId, feedAddress, Math.min(...timestamps) - 3600, Math.max(...timestamps) + 3600).catch(() => {})));
+      const nowSecTx = Math.floor(Date.now() / 1000);
+      await Promise.all([...pendingByFeed.entries()].map(([feedAddress, timestamps]) => {
+        const rangeStart = Math.min(...timestamps) - 3600;
+        const rangeEnd = Math.max(rangeStart, Math.min(nowSecTx, Math.max(...timestamps) + 3600));
+        return enqueueRoundBackfillJob(pool, chainId, feedAddress, rangeStart, rangeEnd).catch(() => {});
+      }));
 
       return page(rows, query.limit, (row, i) => {
         const info = interpreted[i]!;
@@ -820,11 +826,9 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
       // produces one page of rows. NULLS LAST is not cosmetic: trades_global_order_idx and
       // pool_trades_global_order_idx are declared DESC NULLS LAST, and Postgres only walks an index for an
       // ORDER BY whose null ordering matches it (measured on trades: 39s without, 0.3s with).
-      const inWindowOfficialSql = process.env.API_ONLY_IN_WINDOW_ENTITIES === 'true'
+      const inWindowOnly = process.env.API_ONLY_IN_WINDOW_ENTITIES === 'true';
+      const inWindowOfficialSql = inWindowOnly
         ? 'AND l.launch_block >= COALESCE((SELECT ecp.indexed_from_block FROM envio_chain_progress ecp WHERE ecp.chain_id = l.chain_id), 0)'
-        : '';
-      const inWindowPoolSql = process.env.API_ONLY_IN_WINDOW_ENTITIES === 'true'
-        ? 'AND pc.block_number >= COALESCE((SELECT ecp.indexed_from_block FROM envio_chain_progress ecp WHERE ecp.chain_id = pc.chain_id), 0) AND l.launch_block >= COALESCE((SELECT ecp.indexed_from_block FROM envio_chain_progress ecp WHERE ecp.chain_id = l.chain_id), 0)'
         : '';
       const result = await pool.query(`
         WITH official_page AS (
@@ -857,11 +861,12 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
             SELECT m.token_address FROM pool_members m
             JOIN launches ml ON ml.chain_id = m.chain_id AND ml.token_address = m.token_address
             WHERE m.chain_id = pc.chain_id AND m.protocol = pc.protocol AND m.pool_id = pc.pool_id
+              ${inWindowOnly ? 'AND ml.launch_block >= COALESCE((SELECT ecp.indexed_from_block FROM envio_chain_progress ecp WHERE ecp.chain_id = ml.chain_id), 0)' : ''}
             ORDER BY m.token_address LIMIT 1
           ) lt
           JOIN launches l ON l.chain_id = pt.chain_id AND l.token_address = lt.token_address
           WHERE ($1::integer[] IS NULL OR pt.chain_id = ANY($1))
-            ${inWindowPoolSql}
+            ${inWindowOnly ? 'AND pc.block_number >= COALESCE((SELECT ecp.indexed_from_block FROM envio_chain_progress ecp WHERE ecp.chain_id = pc.chain_id), 0)' : ''}
             AND NOT EXISTS (SELECT 1 FROM venues ov WHERE ov.chain_id = pc.chain_id
               AND ov.kind IN ('v4_pool','v3_pool') AND ov.ref = pc.pool_id AND ov.official = true)
             AND ($2::bigint IS NULL OR (pt.block_number, pt.tx_hash, pt.log_index) < ($2::bigint, $3::text, $4::integer))
@@ -892,8 +897,8 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
         }),
       ]).values()];
       const decimalsByChainAddress = new Map<string, number | null>(
-        await Promise.all(distinctDecimalsAddresses.map(async ({ chainId: rowChainId, address }) =>
-          [`${rowChainId}:${address}`, await assetDecimals(clientFor(rowChainId), address)] as const)),
+        await mapWithConcurrency(distinctDecimalsAddresses, 6, async ({ chainId: rowChainId, address }) =>
+          [`${rowChainId}:${address}`, await assetDecimals(clientFor(rowChainId), address)] as const),
       );
 
       interface Interpreted { chainId: number; side: string; tokenAmountRaw: bigint; quoteAmountRaw: bigint; quoteAddress: string; quoteDecimals: number | null; quoteSymbol: string | null }
@@ -914,8 +919,7 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
       });
 
       // Symbol and logo of each distinct (chainId, quote asset) — and any unenriched launch token on this
-      // page — resolved from cache/RPC so recent pool swaps never render blank amounts or raw hex while
-      // background metadata enrichment finishes catching up.
+      // page — resolved from cache/RPC with bounded concurrency so recent pool swaps never flood RPC with 429s.
       const resolvedMeta = new Map<string, { name: string | null; symbol: string | null; logoUri: string | null }>();
       const distinctMetaKeys = [...new Map([
         ...interpreted.map((i) => [`${i.chainId}:${i.quoteAddress}`, { chainId: i.chainId, address: i.quoteAddress }] as const),
@@ -925,12 +929,12 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
           return [`${rowChainId}:${address}`, { chainId: rowChainId, address }] as const;
         }),
       ]).values()];
-      await Promise.all(distinctMetaKeys.map(async ({ chainId: rowChainId, address }) => {
+      await mapWithConcurrency(distinctMetaKeys, 6, async ({ chainId: rowChainId, address }) => {
         const resolver = quoteMetadataResolverFor(rowChainId);
         if (!resolver) return;
         const meta = await resolver.resolve(address).catch(() => null);
         if (meta) resolvedMeta.set(`${rowChainId}:${address}`, { name: meta.name, symbol: meta.symbol, logoUri: meta.logoUri });
-      }));
+      });
       const valuations = await valueTradesUsdBatch(pool, visible.map((row, i) => {
         const info = interpreted[i]!;
         return {
@@ -953,9 +957,14 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
         entry.timestamps.push(number(row.timestamp));
         pendingByQuote.set(key, entry);
       });
+      const nowSecAll = Math.floor(Date.now() / 1000);
       await Promise.all([...pendingByQuote.values()].map(async ({ chainId, quoteAsset, timestamps }) => {
         const feed = await resolveVerifiedFeed(pool, chainId, quoteAsset);
-        if (feed) await enqueueRoundBackfillJob(pool, chainId, feed.feedAddress, Math.min(...timestamps) - 3600, Math.max(...timestamps) + 3600).catch(() => {});
+        if (feed && isAggregatorBackfillableFeed(feed)) {
+          const rangeStart = Math.min(...timestamps) - 3600;
+          const rangeEnd = Math.max(rangeStart, Math.min(nowSecAll, Math.max(...timestamps) + 3600));
+          await enqueueRoundBackfillJob(pool, chainId, feed.feedAddress, rangeStart, rangeEnd).catch(() => {});
+        }
       }));
 
       return page(rows, query.limit, (row, i) => {
@@ -1062,7 +1071,7 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
       const venue = (await pool.query(`SELECT v.id, v.ref, v.effective_to_block, l.quote_asset_decimals FROM venues v
         JOIN launches l ON l.chain_id = v.chain_id AND l.token_address = v.token_address
         WHERE v.chain_id = $1 AND v.token_address = $2 AND v.kind = 'curve' AND v.official = true LIMIT 1`, [chainId, token])).rows[0] as Row | undefined;
-      if (!venue) return null;
+      if (!venue || venue.quote_asset_decimals === null) return null;
       const since = Math.floor(Date.now() / 1000) - 86_400;
       // The token's own indexes (chain, token, timestamp / block) narrow the scan; filtering by venue alone read millions of rows (7 s+ on a busy dev DB).
       const volume = (await pool.query(`SELECT COALESCE(sum(quote_amount_raw), 0)::text AS raw, count(*)::int AS trades FROM trades
@@ -1083,7 +1092,7 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
         FROM launches l WHERE l.chain_id = $1 AND l.token_address = $2 LIMIT 1`,
       [chainId, tokenAddress.toLowerCase(), head?.toString() ?? null]);
       const launch = launchResult.rows[0] as Row | undefined;
-      if (!launch) return { items: [], complete: false };
+      if (!launch || launch.quote_asset_decimals === null) return { items: [], complete: false };
       const end = before ?? Math.floor(Date.now() / 1000) + 1;
       const start = Math.floor((end - 1) / intervalSeconds) * intervalSeconds - 499 * intervalSeconds;
       const cacheState = await pool.query('SELECT backfill_complete FROM candle_cache_state WHERE id = 1');

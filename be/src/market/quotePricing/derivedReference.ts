@@ -28,6 +28,8 @@ const DERIVED_SCALE = 10n ** BigInt(DERIVED_PRICE_DECIMALS);
 const MAX_DERIVED_USD_ANSWER_RAW = 10n ** 30n;
 const MAX_TRADES_PER_FEED_TICK = 4_000;
 const MAX_HEARTBEAT_ROUNDS_PER_TICK = 200;
+const HEARTBEAT_LOG_INDEX_OFFSET = 500_000;
+const GAP_HEARTBEAT_THRESHOLD_SECONDS = Math.floor(MAX_PRICE_AGE_SECONDS / 2);
 
 export function isDirectOracleFeed(feed: { discoverySource: string }): boolean {
   return feed.discoverySource !== DERIVED_POOL_SOURCE;
@@ -121,7 +123,7 @@ async function resolveReferenceVenue(
   const token = tokenAddress.toLowerCase();
   const minRefTvlUsd = deps.minRefTvlUsd ?? MIN_DERIVED_REF_TVL_USD;
 
-  // Priority 1: Official launch venue paired with a Tier-0 direct oracle quote asset that has >= 1 priced trade.
+  // Priority 1: Active official launch venue paired with a Tier-0 direct oracle quote asset that has >= 1 priced trade.
   const launch = await pool.query<{
     token_decimals: number;
     quote_asset_decimals: number;
@@ -132,6 +134,7 @@ async function resolveReferenceVenue(
      JOIN quote_usd_feeds f ON f.chain_id = l.chain_id AND f.quote_asset_address = l.quote_asset_address
        AND f.verification_status = 'verified' AND f.discovery_source <> $3
      WHERE l.chain_id = $1 AND l.token_address = $2
+       AND l.lifecycle_status IN ('trading', 'graduated')
        AND l.token_decimals IS NOT NULL AND l.quote_asset_decimals IS NOT NULL
        AND EXISTS (
          SELECT 1 FROM trades t JOIN venues v ON v.id = t.venue_id
@@ -207,27 +210,99 @@ async function resolveReferenceVenue(
 }
 
 function derivedRoundId(blockNumber: bigint, logIndex: number): bigint {
-  // Deterministic unique monotonic key for (blockNumber, logIndex); logIndex fits well under 1e6.
+  // Deterministic unique monotonic key for (blockNumber, logIndex):
+  // - trade rounds use logIndex in [0, 499_999]
+  // - heartbeat rounds use logIndex in [500_000, 999_999]
   return blockNumber * 1_000_000n + BigInt(Math.max(0, Math.min(999_999, logIndex)));
 }
 
+async function readConfirmedVenueHead(pool: Pool, chainId: number, venue: ReferenceVenue): Promise<bigint | null> {
+  if (venue.kind === 'launch') {
+    const cursorRes = await pool.query<{ head: string | null }>(
+      `SELECT MIN(max_wm)::text AS head FROM (
+         SELECT MAX(processed_watermark) AS max_wm
+         FROM envio_sync_cursors
+         WHERE chain_id = $1 AND stream IN ('v1-swap', 'v2-curve', 'v4-swap')
+         GROUP BY stream
+       ) s`,
+      [chainId],
+    ).catch(() => ({ rows: [] as { head: string | null }[] }));
+    if (cursorRes.rows[0]?.head) return BigInt(cursorRes.rows[0].head);
+    const progressRes = await pool.query<{ head: string | null }>(
+      `SELECT head_block::text AS head FROM envio_chain_progress WHERE chain_id = $1`,
+      [chainId],
+    ).catch(() => ({ rows: [] as { head: string | null }[] }));
+    return progressRes.rows[0]?.head ? BigInt(progressRes.rows[0].head) : null;
+  }
+  const stream = venue.protocol === 'uniswap_v4' ? 'swap' : venue.protocol === 'uniswap_v3' ? 'v3_swap' : 'v2_swap';
+  const res = await pool.query<{ head: string | null }>(
+    `SELECT MAX(processed_watermark)::text AS head FROM pool_sync_cursors WHERE chain_id = $1 AND stream = $2`,
+    [chainId, stream],
+  ).catch(() => ({ rows: [] as { head: string | null }[] }));
+  return res.rows[0]?.head ? BigInt(res.rows[0].head) : null;
+}
+
+async function emitGapHeartbeats(
+  pool: Pool,
+  chainId: number,
+  quoteFeedAddress: string,
+  fromBlockExclusive: bigint,
+  toBlockExclusive: bigint,
+  priceNum: bigint,
+  priceDen: bigint,
+  roundsById: Map<bigint, PriceRound>,
+): Promise<void> {
+  if (toBlockExclusive <= fromBlockExclusive + 1n) return;
+  const quoteUpdates = await pool.query<{
+    block_number: string;
+    log_index: number;
+    updated_at: number;
+    answer_raw: string;
+    decimals: number;
+  }>(
+    `SELECT block_number::text AS block_number, log_index, updated_at, answer_raw::text AS answer_raw, decimals
+     FROM quote_usd_price_rounds
+     WHERE chain_id = $1 AND feed_address = $2 AND block_number > $3 AND block_number < $4 AND answer_raw > 0
+     ORDER BY block_number ASC, log_index ASC
+     LIMIT $5`,
+    [chainId, quoteFeedAddress, fromBlockExclusive.toString(), toBlockExclusive.toString(), MAX_HEARTBEAT_ROUNDS_PER_TICK],
+  );
+  for (const qRow of quoteUpdates.rows) {
+    const ans = computeDerivedUsdAnswerRaw(priceNum, priceDen, BigInt(qRow.answer_raw), Number(qRow.decimals));
+    if (ans === null) continue;
+    const blk = BigInt(qRow.block_number);
+    const hbLogIdx = HEARTBEAT_LOG_INDEX_OFFSET + Math.max(0, Math.min(499_999, Number(qRow.log_index)));
+    const roundId = derivedRoundId(blk, hbLogIdx);
+    if (!roundsById.has(roundId)) {
+      roundsById.set(roundId, {
+        roundId, answerRaw: ans, decimals: DERIVED_PRICE_DECIMALS,
+        startedAt: Number(qRow.updated_at), updatedAt: Number(qRow.updated_at),
+        blockNumber: blk, logIndex: hbLogIdx,
+      });
+    }
+  }
+}
+
 async function computeNewRoundsForVenue(pool: Pool, chainId: number, venue: ReferenceVenue): Promise<PriceRound[]> {
-  const existing = await pool.query<{ max_block: string | null }>(
-    `SELECT MAX(block_number)::text AS max_block FROM quote_usd_price_rounds
+  // Track trade-round progress strictly from trade rounds (`log_index < HEARTBEAT_LOG_INDEX_OFFSET`)
+  // so head heartbeat rounds NEVER advance the trade cursor past unprocessed or newly backfilled trades.
+  const existing = await pool.query<{ max_all_block: string | null }>(
+    `SELECT MAX(block_number)::text AS max_all_block FROM quote_usd_price_rounds
      WHERE chain_id = $1 AND feed_address = $2`,
     [chainId, venue.tokenAddress],
   );
-  const lastStoredBlock = existing.rows[0]?.max_block ? BigInt(existing.rows[0].max_block) : 0n;
+  const lastAllStoredBlock = existing.rows[0]?.max_all_block ? BigInt(existing.rows[0].max_all_block) : 0n;
   const roundsById = new Map<bigint, PriceRound>();
 
-  // Track the latest observed on-chain spot price (priceNum / priceDen) of `venue.tokenAddress` in its
-  // Tier-0 quote asset so we can emit heartbeat rounds whenever the Tier-0 oracle updates while the
-  // AMM/curve is quiet (no swap => on-chain AMM spot price in quote is mathematically unchanged).
+  let hasMoreTrades: boolean;
   let lastTradeBlock = 0n;
   let lastPriceNum: bigint | null = null;
   let lastPriceDen: bigint | null = null;
+  const gapSegments: { fromBlock: bigint; toBlock: bigint; priceNum: bigint; priceDen: bigint }[] = [];
 
   if (venue.kind === 'launch') {
+    // Select unrecorded official trades whose Tier-0 oracle round is available (covering both new head
+    // trades and historical trades whose Tier-0 rounds arrived later via backfill).
     const trades = await pool.query<{
       block_number: string;
       log_index: number;
@@ -248,13 +323,21 @@ async function computeNewRoundsForVenue(pool: Pool, chainId: number, venue: Refe
          SELECT answer_raw, decimals, updated_at FROM quote_usd_price_rounds
          WHERE chain_id = $1 AND feed_address = $3 AND (block_number, log_index) <= (t.block_number, t.log_index)
          ORDER BY block_number DESC, log_index DESC LIMIT 1
-       ) r ON r.answer_raw > 0 AND t.timestamp - r.updated_at >= 0 AND t.timestamp - r.updated_at <= $5
-       WHERE t.chain_id = $1 AND t.token_address = $2 AND t.block_number >= $4
+       ) r ON r.answer_raw > 0 AND t.timestamp - r.updated_at >= 0 AND t.timestamp - r.updated_at <= $4
+       WHERE t.chain_id = $1 AND t.token_address = $2
          AND t.price_numerator_raw IS NOT NULL AND t.price_denominator_raw IS NOT NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM quote_usd_price_rounds qr
+           WHERE qr.chain_id = $1 AND qr.feed_address = $2
+             AND qr.block_number = t.block_number
+             AND qr.log_index = LEAST(GREATEST(t.log_index, 0), 499999)
+         )
        ORDER BY t.block_number ASC, t.log_index ASC
-       LIMIT $6`,
-      [chainId, venue.tokenAddress, venue.quoteFeedAddress, lastStoredBlock.toString(), MAX_PRICE_AGE_SECONDS, MAX_TRADES_PER_FEED_TICK],
+       LIMIT $5`,
+      [chainId, venue.tokenAddress, venue.quoteFeedAddress, MAX_PRICE_AGE_SECONDS, MAX_TRADES_PER_FEED_TICK],
     );
+    hasMoreTrades = trades.rows.length >= MAX_TRADES_PER_FEED_TICK;
+    let prevTs: number | null = null;
     // `trades.price_numerator_raw / trades.price_denominator_raw` is ALREADY human-decimals-adjusted
     // (quote human units per 1 whole token) across curve, V3, and V4 launch adapters — do NOT re-apply
     // `10^(tokenDecimals - quoteDecimals)`, which would double-scale 18-dec tokens quoted in 6-dec USDG.
@@ -263,18 +346,24 @@ async function computeNewRoundsForVenue(pool: Pool, chainId: number, venue: Refe
       const pDen = BigInt(row.price_denominator_raw);
       const ans = computeDerivedUsdAnswerRaw(pNum, pDen, BigInt(row.answer_raw), Number(row.decimals));
       const blk = BigInt(row.block_number);
+      const ts = Number(row.timestamp);
       if (ans === null) continue;
-      const roundId = derivedRoundId(blk, Number(row.log_index));
+      if (prevTs !== null && lastPriceNum !== null && lastPriceDen !== null && ts - prevTs > GAP_HEARTBEAT_THRESHOLD_SECONDS && blk > lastTradeBlock + 1n) {
+        gapSegments.push({ fromBlock: lastTradeBlock, toBlock: blk, priceNum: lastPriceNum, priceDen: lastPriceDen });
+      }
+      const tradeLogIdx = Math.max(0, Math.min(HEARTBEAT_LOG_INDEX_OFFSET - 1, Number(row.log_index)));
+      const roundId = derivedRoundId(blk, tradeLogIdx);
       roundsById.set(roundId, {
         roundId, answerRaw: ans, decimals: DERIVED_PRICE_DECIMALS,
-        startedAt: Number(row.timestamp), updatedAt: Number(row.timestamp),
-        blockNumber: blk, logIndex: Number(row.log_index),
+        startedAt: ts, updatedAt: ts,
+        blockNumber: blk, logIndex: tradeLogIdx,
       });
       lastTradeBlock = blk;
       lastPriceNum = pNum;
       lastPriceDen = pDen;
+      prevTs = ts;
     }
-    if (lastPriceNum === null) {
+    if (!hasMoreTrades) {
       const latest = await pool.query<{ block_number: string; price_numerator_raw: string; price_denominator_raw: string }>(
         `SELECT t.block_number::text AS block_number,
            t.price_numerator_raw::text AS price_numerator_raw,
@@ -286,7 +375,7 @@ async function computeNewRoundsForVenue(pool: Pool, chainId: number, venue: Refe
         [chainId, venue.tokenAddress],
       );
       const r = latest.rows[0];
-      if (r) {
+      if (r && BigInt(r.block_number) >= lastTradeBlock) {
         lastTradeBlock = BigInt(r.block_number);
         lastPriceNum = BigInt(r.price_numerator_raw);
         lastPriceDen = BigInt(r.price_denominator_raw);
@@ -310,29 +399,43 @@ async function computeNewRoundsForVenue(pool: Pool, chainId: number, venue: Refe
          SELECT answer_raw, decimals, updated_at FROM quote_usd_price_rounds
          WHERE chain_id = $1 AND feed_address = $4 AND (block_number, log_index) <= (pt.block_number, pt.log_index)
          ORDER BY block_number DESC, log_index DESC LIMIT 1
-       ) r ON r.answer_raw > 0 AND pt.timestamp - r.updated_at >= 0 AND pt.timestamp - r.updated_at <= $6
-       WHERE pt.chain_id = $1 AND pt.protocol = $2 AND pt.pool_id = $3 AND pt.block_number >= $5
+       ) r ON r.answer_raw > 0 AND pt.timestamp - r.updated_at >= 0 AND pt.timestamp - r.updated_at <= $5
+       WHERE pt.chain_id = $1 AND pt.protocol = $2 AND pt.pool_id = $3
+         AND NOT EXISTS (
+           SELECT 1 FROM quote_usd_price_rounds qr
+           WHERE qr.chain_id = $1 AND qr.feed_address = $6
+             AND qr.block_number = pt.block_number
+             AND qr.log_index = LEAST(GREATEST(pt.log_index, 0), 499999)
+         )
        ORDER BY pt.block_number ASC, pt.log_index ASC
        LIMIT $7`,
-      [chainId, venue.protocol, venue.poolId, venue.quoteFeedAddress, lastStoredBlock.toString(), MAX_PRICE_AGE_SECONDS, MAX_TRADES_PER_FEED_TICK],
+      [chainId, venue.protocol, venue.poolId, venue.quoteFeedAddress, MAX_PRICE_AGE_SECONDS, venue.tokenAddress, MAX_TRADES_PER_FEED_TICK],
     );
+    hasMoreTrades = swaps.rows.length >= MAX_TRADES_PER_FEED_TICK;
+    let prevTs: number | null = null;
     for (const row of swaps.rows) {
       const rational = poolPriceRational(BigInt(row.sqrt_price_x96), venue.tokenDecimals, venue.quoteDecimals, venue.tokenIsCurrency0);
       if (!rational) continue;
       const ans = computeDerivedUsdAnswerRaw(rational.numerator, rational.denominator, BigInt(row.answer_raw), Number(row.decimals));
       const blk = BigInt(row.block_number);
+      const ts = Number(row.timestamp);
       if (ans === null) continue;
-      const roundId = derivedRoundId(blk, Number(row.log_index));
+      if (prevTs !== null && lastPriceNum !== null && lastPriceDen !== null && ts - prevTs > GAP_HEARTBEAT_THRESHOLD_SECONDS && blk > lastTradeBlock + 1n) {
+        gapSegments.push({ fromBlock: lastTradeBlock, toBlock: blk, priceNum: lastPriceNum, priceDen: lastPriceDen });
+      }
+      const tradeLogIdx = Math.max(0, Math.min(HEARTBEAT_LOG_INDEX_OFFSET - 1, Number(row.log_index)));
+      const roundId = derivedRoundId(blk, tradeLogIdx);
       roundsById.set(roundId, {
         roundId, answerRaw: ans, decimals: DERIVED_PRICE_DECIMALS,
-        startedAt: Number(row.timestamp), updatedAt: Number(row.timestamp),
-        blockNumber: blk, logIndex: Number(row.log_index),
+        startedAt: ts, updatedAt: ts,
+        blockNumber: blk, logIndex: tradeLogIdx,
       });
       lastTradeBlock = blk;
       lastPriceNum = rational.numerator;
       lastPriceDen = rational.denominator;
+      prevTs = ts;
     }
-    if (lastPriceNum === null) {
+    if (!hasMoreTrades) {
       const latest = await pool.query<{ block_number: string; sqrt_price_x96: string }>(
         `SELECT block_number::text AS block_number, sqrt_price_x96::text AS sqrt_price_x96
          FROM pool_trades WHERE chain_id = $1 AND protocol = $2 AND pool_id = $3
@@ -340,7 +443,7 @@ async function computeNewRoundsForVenue(pool: Pool, chainId: number, venue: Refe
         [chainId, venue.protocol, venue.poolId],
       );
       const r = latest.rows[0];
-      if (r) {
+      if (r && BigInt(r.block_number) >= lastTradeBlock) {
         const rational = poolPriceRational(BigInt(r.sqrt_price_x96), venue.tokenDecimals, venue.quoteDecimals, venue.tokenIsCurrency0);
         if (rational) {
           lastTradeBlock = BigInt(r.block_number);
@@ -351,37 +454,69 @@ async function computeNewRoundsForVenue(pool: Pool, chainId: number, venue: Refe
     }
   }
 
-  // Heartbeat refresh: while the bridge venue has had no swap since `lastTradeBlock`, its exact on-chain
-  // spot price in the Tier-0 quote asset has not changed — emit derived rounds at newer Tier-0 oracle
-  // updates so the derived USD feed tracks Tier-0 price movements and stays within the 24h freshness ceiling.
-  if (lastPriceNum !== null && lastPriceDen !== null && lastTradeBlock > 0n) {
-    const floorBlock = lastStoredBlock > lastTradeBlock ? lastStoredBlock : lastTradeBlock;
-    const quoteUpdates = await pool.query<{
-      block_number: string;
-      log_index: number;
-      updated_at: number;
-      answer_raw: string;
-      decimals: number;
-    }>(
-      `SELECT block_number::text AS block_number, log_index, updated_at, answer_raw::text AS answer_raw, decimals
-       FROM quote_usd_price_rounds
-       WHERE chain_id = $1 AND feed_address = $2 AND block_number > $3 AND answer_raw > 0
-       ORDER BY block_number ASC, log_index ASC
-       LIMIT $4`,
-      [chainId, venue.quoteFeedAddress, floorBlock.toString(), MAX_HEARTBEAT_ROUNDS_PER_TICK],
-    );
-    for (const qRow of quoteUpdates.rows) {
-      const ans = computeDerivedUsdAnswerRaw(lastPriceNum, lastPriceDen, BigInt(qRow.answer_raw), Number(qRow.decimals));
-      if (ans === null) continue;
-      const blk = BigInt(qRow.block_number);
-      const logIdx = Number(qRow.log_index);
-      const roundId = derivedRoundId(blk, logIdx);
-      if (!roundsById.has(roundId)) {
-        roundsById.set(roundId, {
-          roundId, answerRaw: ans, decimals: DERIVED_PRICE_DECIMALS,
-          startedAt: Number(qRow.updated_at), updatedAt: Number(qRow.updated_at),
-          blockNumber: blk, logIndex: logIdx,
-        });
+  // Emit intermediate gap heartbeats strictly inside (prevTradeBlock, currTradeBlock) using prevTrade's
+  // spot price so long quiet periods (>12h) between consecutive historical trades never leave >24h gaps.
+  for (const seg of gapSegments.slice(0, 16)) {
+    await emitGapHeartbeats(pool, chainId, venue.quoteFeedAddress, seg.fromBlock, seg.toBlock, seg.priceNum, seg.priceDen, roundsById);
+  }
+
+  // Head heartbeat refresh: ONLY once all available trades are drained (`!hasMoreTrades`), and capped at
+  // the venue's confirmed sync watermark (and strictly below any newer unpriced launch trade) so a head
+  // heartbeat never jumps ahead of Envio sync or curvePricing with a stale spot price.
+  if (!hasMoreTrades && lastPriceNum !== null && lastPriceDen !== null && lastTradeBlock > 0n) {
+    const confirmedHead = await readConfirmedVenueHead(pool, chainId, venue);
+    let upperBlock: bigint | null = confirmedHead;
+    if (venue.kind === 'launch') {
+      const unpriced = await pool.query<{ min_block: string | null }>(
+        `SELECT MIN(t.block_number)::text AS min_block
+         FROM trades t JOIN venues v ON v.id = t.venue_id AND v.official = true
+         WHERE t.chain_id = $1 AND t.token_address = $2 AND t.block_number > $3
+           AND (t.price_numerator_raw IS NULL OR t.price_denominator_raw IS NULL)`,
+        [chainId, venue.tokenAddress, lastTradeBlock.toString()],
+      );
+      const minUnpriced = unpriced.rows[0]?.min_block ? BigInt(unpriced.rows[0].min_block) : null;
+      if (minUnpriced !== null) {
+        const beforeUnpriced = minUnpriced - 1n;
+        upperBlock = upperBlock === null || beforeUnpriced < upperBlock ? beforeUnpriced : upperBlock;
+      }
+    }
+    const floorBlock = lastAllStoredBlock > lastTradeBlock ? lastAllStoredBlock : lastTradeBlock;
+    if (upperBlock === null || upperBlock > floorBlock) {
+      const quoteUpdates = await pool.query<{
+        block_number: string;
+        log_index: number;
+        updated_at: number;
+        answer_raw: string;
+        decimals: number;
+      }>(
+        upperBlock !== null
+          ? `SELECT block_number::text AS block_number, log_index, updated_at, answer_raw::text AS answer_raw, decimals
+             FROM quote_usd_price_rounds
+             WHERE chain_id = $1 AND feed_address = $2 AND block_number > $3 AND block_number <= $4 AND answer_raw > 0
+             ORDER BY block_number ASC, log_index ASC
+             LIMIT $5`
+          : `SELECT block_number::text AS block_number, log_index, updated_at, answer_raw::text AS answer_raw, decimals
+             FROM quote_usd_price_rounds
+             WHERE chain_id = $1 AND feed_address = $2 AND block_number > $3 AND answer_raw > 0
+             ORDER BY block_number ASC, log_index ASC
+             LIMIT $4`,
+        upperBlock !== null
+          ? [chainId, venue.quoteFeedAddress, floorBlock.toString(), upperBlock.toString(), MAX_HEARTBEAT_ROUNDS_PER_TICK]
+          : [chainId, venue.quoteFeedAddress, floorBlock.toString(), MAX_HEARTBEAT_ROUNDS_PER_TICK],
+      );
+      for (const qRow of quoteUpdates.rows) {
+        const ans = computeDerivedUsdAnswerRaw(lastPriceNum, lastPriceDen, BigInt(qRow.answer_raw), Number(qRow.decimals));
+        if (ans === null) continue;
+        const blk = BigInt(qRow.block_number);
+        const hbLogIdx = HEARTBEAT_LOG_INDEX_OFFSET + Math.max(0, Math.min(499_999, Number(qRow.log_index)));
+        const roundId = derivedRoundId(blk, hbLogIdx);
+        if (!roundsById.has(roundId)) {
+          roundsById.set(roundId, {
+            roundId, answerRaw: ans, decimals: DERIVED_PRICE_DECIMALS,
+            startedAt: Number(qRow.updated_at), updatedAt: Number(qRow.updated_at),
+            blockNumber: blk, logIndex: hbLogIdx,
+          });
+        }
       }
     }
   }

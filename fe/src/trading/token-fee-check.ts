@@ -59,7 +59,8 @@ const asBalance = (result: SimCallResult | undefined): bigint | null => {
 };
 const feeBps = (sent: bigint, received: bigint): number => (received >= sent ? 0 : Number(((sent - received) * 10_000n) / sent));
 
-export function interpretFeeProbe(results: readonly SimCallResult[]): TokenFeeCheck {
+export function interpretFeeProbe(results: readonly SimCallResult[], probeAmount: bigint = PROBE_AMOUNT): TokenFeeCheck {
+  const legAmount = probeAmount === PROBE_AMOUNT ? LEG_AMOUNT : probeAmount / 4n;
   const reverted: ('transfer' | 'buy' | 'sell')[] = [];
   const ok = (index: number) => results[index]?.status === '0x1';
   let buyFeeBps: number | null = null;
@@ -67,18 +68,18 @@ export function interpretFeeProbe(results: readonly SimCallResult[]): TokenFeeCh
   let sellFeeBps: number | null = null;
 
   if (!ok(0)) reverted.push('buy');
-  else { const received = asBalance(results[1]); buyFeeBps = received === null ? null : feeBps(PROBE_AMOUNT, received); }
+  else { const received = asBalance(results[1]); buyFeeBps = received === null ? null : feeBps(probeAmount, received); }
 
   // The later legs spend what the buy leg delivered. If the buy leg delivered too little to fund them (a fee above 50%) or
   // never delivered at all, they fail for that reason, which the buy result already reports; do not blame them too.
   const funded = buyFeeBps !== null && buyFeeBps <= 5_000;
   if (funded) {
     if (!ok(2)) reverted.push('transfer');
-    else { const received = asBalance(results[3]); transferFeeBps = received === null ? null : feeBps(LEG_AMOUNT, received); }
+    else { const received = asBalance(results[3]); transferFeeBps = received === null ? null : feeBps(legAmount, received); }
     if (!ok(5)) reverted.push('sell');
     else {
       const before = asBalance(results[4]); const after = asBalance(results[6]);
-      sellFeeBps = before === null || after === null ? null : feeBps(LEG_AMOUNT, after - before);
+      sellFeeBps = before === null || after === null ? null : feeBps(legAmount, after - before);
     }
   }
   return { status: 'checked', transferFeeBps, buyFeeBps, sellFeeBps, reverted };
@@ -109,13 +110,14 @@ export interface FeeCheckOptions {
 /** Measures what a token actually delivers. Never throws: a failure to measure is `unchecked`, not "no fee". */
 export async function checkTokenFee(client: SimulateClient, token: Address, holder: Address, options: FeeCheckOptions & { amount?: bigint } = {}): Promise<TokenFeeCheck> {
   try {
+    const probeAmount = options.amount !== undefined && options.amount >= 4n ? options.amount : PROBE_AMOUNT;
     const response = await client.request({
       method: 'eth_simulateV1',
-      params: [{ blockStateCalls: [{ ...(options.extraOverrides ? { stateOverrides: options.extraOverrides } : {}), calls: buildFeeProbe(token, holder, options.amount) }], validation: false }, 'latest'],
+      params: [{ blockStateCalls: [{ ...(options.extraOverrides ? { stateOverrides: options.extraOverrides } : {}), calls: buildFeeProbe(token, holder, probeAmount) }], validation: false }, 'latest'],
     }) as { calls?: SimCallResult[] }[];
     const results = response?.[0]?.calls;
     if (!results || results.length !== 7) return { status: 'unchecked', reason: 'unexpected simulation response' };
-    return interpretFeeProbe(results);
+    return interpretFeeProbe(results, probeAmount);
   } catch (error) {
     return { status: 'unchecked', reason: error instanceof Error ? error.message.slice(0, 120) : 'simulation failed' };
   }

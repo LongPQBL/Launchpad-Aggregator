@@ -22,17 +22,29 @@ export function resolveAutoSlippageBps(venueKind: 'curve' | 'pool'): number {
 }
 
 const MAX_SLIPPAGE_BPS = 5000;
-const MAX_DEADLINE_MINUTES = 1440;
+export const MIN_DEADLINE_MINUTES = 1;
+export const MAX_DEADLINE_MINUTES = 1440;
+
+/** Clamps deadline minutes to [1, 1440] and returns an integer unix timestamp in seconds (BigInt). */
+export function computeSafeDeadlineSeconds(deadlineMinutes: number, nowSeconds = Date.now() / 1000): bigint {
+  const safeMinutes = Number.isFinite(deadlineMinutes)
+    ? Math.min(MAX_DEADLINE_MINUTES, Math.max(MIN_DEADLINE_MINUTES, deadlineMinutes))
+    : DEFAULT_SETTINGS.deadlineMinutes;
+  return BigInt(Math.floor(nowSeconds + safeMinutes * 60));
+}
 
 // localStorage is writable by anything running on this origin and survives across sessions, so a stored value is
-// untrusted input: an out-of-range slippage (10000 bps = no minimum output) or deadline would reach the swap as-is.
+// untrusted input: an out-of-range or fractional slippage (10000 bps = no minimum output; 50.5 crashes BigInt)
+// or unbounded deadline must be sanitized before reaching execution.
 export function sanitizeTradeSettings(value: unknown): TradeSettings {
   const raw = (typeof value === 'object' && value !== null ? value : {}) as Record<string, unknown>;
   const slippage = raw.slippageBps;
   const deadline = raw.deadlineMinutes;
+  const roundedSlippage = typeof slippage === 'number' && Number.isFinite(slippage) ? Math.round(slippage) : NaN;
   return {
-    slippageBps: typeof slippage === 'number' && Number.isFinite(slippage) && slippage >= 1 && slippage <= MAX_SLIPPAGE_BPS ? slippage : 'auto',
-    deadlineMinutes: typeof deadline === 'number' && Number.isFinite(deadline) && deadline > 0 && deadline <= MAX_DEADLINE_MINUTES ? deadline : DEFAULT_SETTINGS.deadlineMinutes,
+    slippageBps: Number.isInteger(roundedSlippage) && roundedSlippage >= 1 && roundedSlippage <= MAX_SLIPPAGE_BPS ? roundedSlippage : 'auto',
+    deadlineMinutes: typeof deadline === 'number' && Number.isFinite(deadline) && deadline >= MIN_DEADLINE_MINUTES && deadline <= MAX_DEADLINE_MINUTES
+      ? deadline : DEFAULT_SETTINGS.deadlineMinutes,
     oneClickTradeOptIn: raw.oneClickTradeOptIn === true,
   };
 }
@@ -52,8 +64,9 @@ export function useTradeSettings(): { settings: TradeSettings; update: (next: Tr
   }, []);
 
   function update(next: TradeSettings) {
-    setSettings(next);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    const sanitized = sanitizeTradeSettings(next);
+    setSettings(sanitized);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(sanitized));
   }
 
   return { settings, update };

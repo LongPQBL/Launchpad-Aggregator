@@ -70,17 +70,24 @@ interface Row { chain_id: number; protocol: PoolKey['protocol']; pool_id: string
 const supportedSourceSql = `(p.protocol='uniswap_v4' OR EXISTS (SELECT 1 FROM pool_source_audits a
   WHERE a.chain_id=p.chain_id AND a.protocol=p.protocol AND a.status='complete'))`;
 
+const MAX_PG_BIGINT = 9_223_372_036_854_775_807n;
+const MAX_PG_INT = 2_147_483_647;
+const MAX_BLOCK_TIME_CACHE_ENTRIES = 2_000;
+
 function decodeCursor(value: string): { tvl: string; block: bigint; log: number; chain: number; protocol: string; poolId: string } {
   try {
     const raw: unknown = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
     if (!Array.isArray(raw) || raw.length !== 6
-      || typeof raw[0] !== 'string' || !/^-?\d+(?:\.\d+)?$/.test(raw[0])
+      || typeof raw[0] !== 'string' || raw[0].length > 120 || !/^-?\d+(?:\.\d+)?$/.test(raw[0])
       || typeof raw[1] !== 'string' || !/^\d+$/.test(raw[1])
-      || !Number.isSafeInteger(raw[2]) || raw[2] < 0 || !Number.isSafeInteger(raw[3]) || raw[3] < 1
+      || !Number.isSafeInteger(raw[2]) || raw[2] < 0 || raw[2] > MAX_PG_INT
+      || !Number.isSafeInteger(raw[3]) || raw[3] < 1 || raw[3] > MAX_PG_INT
       || !['uniswap_v4', 'uniswap_v3', 'uniswap_v2'].includes(raw[4])
       || typeof raw[5] !== 'string' || !(raw[4] === 'uniswap_v4'
         ? /^0x[0-9a-f]{64}$/.test(raw[5]) : /^0x[0-9a-f]{40}$/.test(raw[5]))) throw new Error('bad');
-    return { tvl: raw[0], block: BigInt(raw[1]), log: raw[2] as number, chain: raw[3] as number,
+    const block = BigInt(raw[1]);
+    if (block > MAX_PG_BIGINT) throw new Error('bad');
+    return { tvl: raw[0], block, log: raw[2] as number, chain: raw[3] as number,
       protocol: raw[4], poolId: raw[5] };
   } catch { throw new Error('Invalid pool cursor'); }
 }
@@ -105,7 +112,8 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
     }
     return resolver;
   };
-  const blockTimeCache = new Map<string, number | null>();
+  const blockTimeCache = new Map<string, number>();
+  const inFlightBlockTimes = new Map<string, Promise<number | null>>();
   const poolHistoryMemo = intervalTtlMemo(
     (_key: string, arg: { key: PoolKey; window: { intervalSeconds: number; buckets: number } }) =>
       readPoolHistory(pool, arg.key, { ...arg.window, asOf: Math.floor(Date.now() / 1000), rpcClient: clientFor(arg.key.chainId) }),
@@ -141,31 +149,43 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
   }
   async function createdTimestamp(chainId: number, block: string): Promise<number | null> {
     const cacheKey = `${chainId}:${block}`;
-    if (blockTimeCache.has(cacheKey)) return blockTimeCache.get(cacheKey)!;
-    let timestamp: number | null = null;
-    try {
-      const obs = await pool.query<{ timestamp: string | number }>(
-        'SELECT timestamp FROM observed_blocks WHERE chain_id = $1 AND block_number = $2 LIMIT 1',
-        [chainId, block],
-      );
-      const val = obs.rows[0]?.timestamp;
-      if (val !== undefined && val !== null && Number.isSafeInteger(Number(val)) && Number(val) > 0) {
-        timestamp = Number(val);
+    const hit = blockTimeCache.get(cacheKey);
+    if (hit !== undefined) return hit;
+    const inflight = inFlightBlockTimes.get(cacheKey);
+    if (inflight) return inflight;
+    const load = (async (): Promise<number | null> => {
+      let timestamp: number | null = null;
+      try {
+        const obs = await pool.query<{ timestamp: string | number }>(
+          'SELECT timestamp FROM pool_trades WHERE chain_id = $1 AND block_number = $2 LIMIT 1',
+          [chainId, block],
+        );
+        const val = obs.rows[0]?.timestamp;
+        if (val !== undefined && val !== null && Number.isSafeInteger(Number(val)) && Number(val) > 0) {
+          timestamp = Number(val);
+        }
+      } catch { /* fall through to RPC */ }
+      if (timestamp === null) {
+        const client = clientFor(chainId) as (UsdPriceClient & {
+          getBlock?: (args: { blockNumber: bigint }) => Promise<{ timestamp: bigint }> }) | undefined;
+        if (client?.getBlock) try {
+          const value = Number((await client.getBlock({ blockNumber: BigInt(block) })).timestamp);
+          if (Number.isSafeInteger(value) && value > 0) timestamp = value;
+        } catch { /* Historical block unavailable; leave age unknown. */ }
       }
-    } catch { /* fall through to RPC */ }
-    if (timestamp === null) {
-      const client = clientFor(chainId) as (UsdPriceClient & {
-        getBlock?: (args: { blockNumber: bigint }) => Promise<{ timestamp: bigint }> }) | undefined;
-      if (client?.getBlock) try {
-        const value = Number((await client.getBlock({ blockNumber: BigInt(block) })).timestamp);
-        if (Number.isSafeInteger(value) && value > 0) timestamp = value;
-      } catch { /* Historical block unavailable; leave age unknown. */ }
-    }
-    if (blockTimeCache.size >= 500) blockTimeCache.clear();
-    // RPC errors are transient. Caching null here makes every pool created at that block show no age
-    // for the lifetime of the API process, even after the RPC starts answering again.
-    if (timestamp !== null) blockTimeCache.set(cacheKey, timestamp);
-    return timestamp;
+      // RPC errors are transient. Caching null here makes every pool created at that block show no age
+      // for the lifetime of the API process, even after the RPC starts answering again.
+      if (timestamp !== null) {
+        if (blockTimeCache.size >= MAX_BLOCK_TIME_CACHE_ENTRIES) {
+          const oldest = blockTimeCache.keys().next().value;
+          if (oldest !== undefined) blockTimeCache.delete(oldest);
+        }
+        blockTimeCache.set(cacheKey, timestamp);
+      }
+      return timestamp;
+    })().finally(() => { inFlightBlockTimes.delete(cacheKey); });
+    inFlightBlockTimes.set(cacheKey, load);
+    return load;
   }
   async function supportedProtocols(chainId?: number): Promise<PoolKey['protocol'][]> {
     const result = await pool.query(`SELECT DISTINCT a.protocol FROM pool_source_audits a
@@ -248,7 +268,7 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
     LEFT JOIN LATERAL (
       SELECT s.tvl_usd FROM pool_tvl_snapshots s
       WHERE s.chain_id=p.chain_id AND s.protocol=p.protocol AND s.pool_id=p.pool_id AND s.tvl_usd IS NOT NULL
-      ORDER BY s.captured_at DESC LIMIT 1
+      ORDER BY s.block_number DESC LIMIT 1
     ) latest_tvl ON true`;
   return {
     async listPools(query) {

@@ -1,4 +1,5 @@
 import type { Pool } from 'pg';
+import { isDirectOracleFeed } from '../market/quotePricing/derivedReference.js';
 import { resolveVerifiedFeed } from '../market/quotePricing/feedRegistry.js';
 import type { UsdPriceClient } from '../market/usdPricing.js';
 import { assetDecimals, readIndexedFromTimestamp, type PoolKey } from './stats.js';
@@ -27,16 +28,23 @@ function trimFractionZeros(value: string): string {
   return value.includes('.') ? value.replace(/\.?0+$/, '') : value;
 }
 
-/** The side whose raw amounts value a swap in USD: the first of currency1, then currency0 with a verified USD feed and known decimals (the same choice as the pool's 24h volume). */
+/** The side whose raw amounts value a swap in USD: prefers a Tier-0 direct oracle feed (currency1 then currency0) before falling back to a Tier-1 derived-pool feed (matching stats.ts and tvlCapture.ts). */
 export async function pickPricedSide(pool: Pool, chainId: number, catalog: { currency0: string; currency1: string }, rpcClient?: UsdPriceClient): Promise<{ decimals: number; side: 0 | 1 } | null> {
-  const [decimals0, decimals1] = await Promise.all([assetDecimals(rpcClient, catalog.currency0), assetDecimals(rpcClient, catalog.currency1)]);
-  const sides = [
-    { address: catalog.currency1, decimals: decimals1, side: 1 as const },
-    { address: catalog.currency0, decimals: decimals0, side: 0 as const },
+  const [decimals0, decimals1, feed0, feed1] = await Promise.all([
+    assetDecimals(rpcClient, catalog.currency0),
+    assetDecimals(rpcClient, catalog.currency1),
+    resolveVerifiedFeed(pool, chainId, catalog.currency0),
+    resolveVerifiedFeed(pool, chainId, catalog.currency1),
+  ]);
+  const candidates = [
+    { decimals: decimals1, feed: feed1, side: 1 as const },
+    { decimals: decimals0, feed: feed0, side: 0 as const },
   ];
-  for (const side of sides) {
-    const feed = side.decimals === null ? null : await resolveVerifiedFeed(pool, chainId, side.address);
-    if (feed && side.decimals !== null) return { decimals: side.decimals, side: side.side };
+  for (const c of candidates) {
+    if (c.feed && isDirectOracleFeed(c.feed) && c.decimals !== null) return { decimals: c.decimals, side: c.side };
+  }
+  for (const c of candidates) {
+    if (c.feed && c.decimals !== null) return { decimals: c.decimals, side: c.side };
   }
   return null;
 }
@@ -108,7 +116,7 @@ export async function readPoolHistory(pool: Pool, key: PoolKey, options: { inter
       const quoteAddress = priced.side === 0 ? catalog.currency0 : catalog.currency1;
       const live = await pool.query(`WITH valued AS (
         SELECT d.bucket_start,
-          CASE WHEN r.answer_raw IS NULL OR pt.timestamp - r.updated_at < 0 OR pt.timestamp - r.updated_at > 86400 THEN NULL
+          CASE WHEN r.answer_raw IS NULL OR r.answer_raw <= 0 OR pt.timestamp - r.updated_at < 0 OR pt.timestamp - r.updated_at > 86400 THEN NULL
             ELSE abs(pt.amount${priced.side}_raw::numeric) * r.answer_raw::numeric / power(10::numeric, r.decimals + $5::int) END AS usd
         FROM unnest($4::bigint[]) AS d(bucket_start)
         JOIN pool_trades pt ON pt.chain_id=$1 AND pt.protocol=$2 AND pt.pool_id=$3

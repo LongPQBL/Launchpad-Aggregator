@@ -33,7 +33,9 @@ export function useSyntheticCurveQuote(params: SyntheticCurveQuoteParams): Curve
     enabled: active,
     retry: 1,
     queryFn: async () => {
-      const quote = makeCurveForwardQuote(client as never, { curveAddress: curveAddress!, direction, tokenAddress, quoteAssetAddress, isNativeQuote, chainId });
+      const quote = makeCurveForwardQuote(client as never, {
+        curveAddress: curveAddress!, direction, tokenAddress, quoteAssetAddress, isNativeQuote, chainId, throwOnRevert: true,
+      });
       return { result: await quote(amountIn) };
     },
   });

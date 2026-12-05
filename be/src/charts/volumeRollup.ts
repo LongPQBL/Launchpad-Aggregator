@@ -158,9 +158,12 @@ export async function rebuildPoolVolume(client: PoolClient, dirty: readonly Pool
 
 // A new oracle round can price trades that were waiting for one. Re-queue only the minutes of trades that could be
 // affected (after the changed block, within a day of the rounds) so the candle workers rebuild their rollups.
-export async function redirtyVolumeForPriceChange(client: PoolClient, change: { chainId: number; quoteAssetAddress: string; fromBlock: bigint }): Promise<void> {
+export async function redirtyVolumeForPriceChange(client: PoolClient, change: { chainId: number; quoteAssetAddress: string; fromBlock: bigint; minUpdatedAt?: number }): Promise<void> {
   const quote = change.quoteAssetAddress.toLowerCase();
-  const since = Math.floor(Date.now() / 1000) - 2 * MAX_PRICE_AGE_SECONDS;
+  const defaultSince = Math.floor(Date.now() / 1000) - 2 * MAX_PRICE_AGE_SECONDS;
+  // When historical rounds (e.g. newly registered derived-pool or backfilled oracle feeds) arrive earlier than
+  // 48h ago, re-dirty from their earliest updatedAt so historical 30d/1Y pool_volume_buckets rebuild too.
+  const since = change.minUpdatedAt !== undefined ? Math.min(defaultSince, Math.max(0, change.minUpdatedAt - 60)) : defaultSince;
   await client.query(`INSERT INTO candle_dirty_buckets (chain_id, token_address, bucket_start)
     SELECT DISTINCT t.chain_id, t.token_address, (t.timestamp / 60) * 60
     FROM launches l JOIN trades t ON t.chain_id = l.chain_id AND t.token_address = l.token_address

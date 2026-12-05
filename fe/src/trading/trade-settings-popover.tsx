@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { slippageWarning } from './price-impact';
-import { resolveAutoSlippageBps, type TradeSettings } from './use-trade-settings';
+import { MAX_DEADLINE_MINUTES, MIN_DEADLINE_MINUTES, resolveAutoSlippageBps, type TradeSettings } from './use-trade-settings';
 
 function InfoTooltip({ label, description }: { label: string; description: string }) {
   const tooltipId = `trade-setting-${label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
@@ -154,10 +154,12 @@ export function TradeSettingsPopover({ settings, onChange, venueKind }: TradeSet
                 <Input
                   aria-label="Deadline minutes"
                   type="number"
+                  min={MIN_DEADLINE_MINUTES}
+                  max={MAX_DEADLINE_MINUTES}
                   value={settings.deadlineMinutes}
                   onChange={(event) => {
                     const minutes = Number(event.target.value);
-                    if (!Number.isFinite(minutes) || minutes <= 0) return;
+                    if (!Number.isFinite(minutes) || minutes < MIN_DEADLINE_MINUTES || minutes > MAX_DEADLINE_MINUTES) return;
                     onChange({ ...settings, deadlineMinutes: minutes });
                   }}
                   className="h-6 w-8 border-0 px-0 text-right text-sm shadow-none focus-visible:border-0 focus-visible:ring-0"

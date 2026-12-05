@@ -2,7 +2,7 @@ import type { Pool } from 'pg';
 import type { Address } from 'viem';
 import { claimDuePriceJobs, enqueueRoundBackfillJob, finishPriceJob } from './priceJobStore.js';
 import { discoverAndVerifyFeed, type DiscoveryClient } from './feedDiscovery.js';
-import { upsertQuoteFeed } from './feedRegistry.js';
+import { isAggregatorBackfillableFeed, resolveVerifiedFeedByFeedAddress, upsertQuoteFeed } from './feedRegistry.js';
 import { backfillRoundsForFeed, type BackfillRpcClient } from './roundBackfill.js';
 
 // A chain-wide `coverage.changed` makes every page watching the chain refetch; announced through Postgres because the price worker is its own process.
@@ -39,6 +39,14 @@ export async function enrichPricesOnce(
         pending++;
       }
     } else {
+      // Defensively reject round_backfill jobs for non-aggregator feeds (stock-reference / derived-pool)
+      // so stale or external jobs never loop calling Chainlink aggregator() on an ERC-20 token address.
+      const feedRow = await resolveVerifiedFeedByFeedAddress(pool, chainId, job.feedAddress!);
+      if (feedRow && !isAggregatorBackfillableFeed(feedRow)) {
+        await finishPriceJob(pool, job, { ok: false, errorKind: 'rejected', error: 'feed has no on-chain aggregator' }, now);
+        pending++;
+        continue;
+      }
       try {
         await backfillRoundsForFeed(client, pool, chainId, job.feedAddress as Address, job.rangeStart!, job.rangeEnd!);
         const finished = await finishPriceJob(pool, job, { ok: true }, now);
@@ -69,7 +77,9 @@ export async function maintainRollingWindows(pool: Pool, chainId: number, now: D
   const bucketEnd = Math.floor(nowSeconds / ROLLING_WINDOW_BUCKET_SECONDS) * ROLLING_WINDOW_BUCKET_SECONDS;
   const bucketStart = bucketEnd - ROLLING_WINDOW_BUCKET_SECONDS;
   const result = await pool.query(
-    `SELECT DISTINCT feed_address FROM quote_usd_feeds WHERE chain_id = $1 AND verification_status = 'verified' AND aggregator_address IS NOT NULL`,
+    `SELECT DISTINCT feed_address FROM quote_usd_feeds
+     WHERE chain_id = $1 AND verification_status = 'verified'
+       AND discovery_source NOT IN ('stock-reference', 'derived-pool')`,
     [chainId],
   );
   for (const row of result.rows as { feed_address: string }[]) {

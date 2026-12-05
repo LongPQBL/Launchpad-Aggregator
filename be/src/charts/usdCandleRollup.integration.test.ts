@@ -82,7 +82,7 @@ describe('USD candle rollup', () => {
     await addTrade(curveVenue, 599, 1, liveMinute + 5, 1n, 2n);
     try {
       const page = await createApiStore(pool).listUsdCandles(chainId, token, 60, liveMinute + 60);
-      expect(page.items).toContainEqual(expect.objectContaining({ bucketStart: liveMinute, open: '4.00000000000000000000', close: '4.00000000000000000000' }));
+      expect(page.items).toContainEqual(expect.objectContaining({ bucketStart: liveMinute, open: '4', close: '4' }));
     } finally {
       await pool.query('DELETE FROM trades WHERE chain_id = $1 AND block_number = 599', [chainId]);
       await pool.query('DELETE FROM candle_dirty_buckets WHERE chain_id = $1 AND bucket_start = $2', [chainId, liveMinute]);
@@ -101,8 +101,8 @@ describe('USD candle rollup', () => {
     const store = createApiStore(pool);
     const before = await store.listUsdCandles(chainId, token, 60, minute + 600);
     expect(before.complete).toBe(false);
-    expect(before.items).toEqual([{ intervalSeconds: 60, bucketStart: minute, open: '2.00000000000000000000', high: '6.00000000000000000000',
-      low: '2.00000000000000000000', close: '4.00000000000000000000', volumeUsd: '12.000000', tradeCount: 3 }]);
+    expect(before.items).toEqual([{ intervalSeconds: 60, bucketStart: minute, open: '2', high: '6',
+      low: '2', close: '4', volumeUsd: '12.000000', tradeCount: 3 }]);
     await markRollupBackfilled(pool, 'launch_usd_candles');
     expect((await store.listUsdCandles(chainId, token, 60, minute + 600)).items).toHaveLength(1);
   });

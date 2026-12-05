@@ -1,7 +1,7 @@
 import type { Pool } from 'pg';
 import { mapWithConcurrency } from '../../indexer/concurrency.js';
 import { formatPriceRational } from '../price.js';
-import { resolveVerifiedFeed, type QuoteFeed } from './feedRegistry.js';
+import { isAggregatorBackfillableFeed, resolveVerifiedFeed, type QuoteFeed } from './feedRegistry.js';
 import { findRoundAtOrBefore, findRoundsAtOrBeforeBatch, type PriceRound } from './priceRounds.js';
 import { findCompletedRoundBackfillCoverageBatch, hasCompletedRoundBackfillCovering } from './priceJobStore.js';
 
@@ -49,6 +49,9 @@ export async function valueTradeUsd(pool: Pool, chainId: number, quoteAssetAddre
   // fresh round would need to be in), there is nothing left to wait for, so it's `unavailable`,
   // not `pending` forever (final review, Important 6).
   if (!isUsableRound(trade.timestamp, round)) {
+    // Non-aggregator feeds (stock-reference, derived-pool) have no Chainlink round_backfill job;
+    // when no usable round exists for the trade, report 'unavailable' immediately rather than 'pending' forever.
+    if (!isAggregatorBackfillableFeed(feed)) return { status: 'unavailable' };
     const covered = await hasCompletedRoundBackfillCovering(pool, chainId, feed.feedAddress, trade.timestamp, trade.timestamp);
     return { status: covered ? 'unavailable' : 'pending' };
   }
@@ -122,11 +125,15 @@ export async function valueTradesUsdBatch(
       }
     }
     if (missingIndexes.length > 0) {
-      const covered = await findCompletedRoundBackfillCoverageBatch(
-        pool, group.chainId, feed.feedAddress, missingIndexes.map((idx) => entries[idx]!.trade.timestamp),
-      );
-      for (let j = 0; j < missingIndexes.length; j += 1) {
-        results[missingIndexes[j]!] = { status: covered[j] ? 'unavailable' : 'pending' };
+      if (!isAggregatorBackfillableFeed(feed)) {
+        for (const idx of missingIndexes) results[idx] = { status: 'unavailable' };
+      } else {
+        const covered = await findCompletedRoundBackfillCoverageBatch(
+          pool, group.chainId, feed.feedAddress, missingIndexes.map((idx) => entries[idx]!.trade.timestamp),
+        );
+        for (let j = 0; j < missingIndexes.length; j += 1) {
+          results[missingIndexes[j]!] = { status: covered[j] ? 'unavailable' : 'pending' };
+        }
       }
     }
   });

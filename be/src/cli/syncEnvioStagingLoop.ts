@@ -8,7 +8,7 @@ import { resolveSyncTablesFromEnv, runAllSyncsOnce, runIncrementalCycle, runRepa
 import { ensureRegisteredSources } from '../envioSync/ensureSources.js';
 import { ensureEnvioReadIndexes, envioTablesPresent } from '../envioSync/ensureEnvioIndexes.js';
 import { indexedFromBlockFromEnv, readEnvioProgress, recordEnvioChainProgress } from '../envioSync/envioDb.js';
-import { EnvioGraphqlClient, ENVIO_GRAPHQL_MAX_PAGE_SIZE, isEnvioGraphqlClient, type EnvioReadSource } from '../envioSync/envioGraphql.js';
+import { createEnvioGraphqlRateLimiter, EnvioGraphqlClient, ENVIO_GRAPHQL_MAX_PAGE_SIZE, isEnvioGraphqlClient, type EnvioReadSource } from '../envioSync/envioGraphql.js';
 import { clearNonPonsCaches } from '../envioSync/incrementalSync.js';
 import { enrichMetadataSafely, resolveMetadataBatchLimit, startMetadataEnrichmentLoop } from '../launchpads/pons/metadataEnrichment.js';
 import { enrichPricesOnce, maintainRollingWindows, startPriceEnrichmentLoop } from '../market/quotePricing/priceEnrichment.js';
@@ -43,15 +43,21 @@ if (syncTarget === 'staging' && envioGraphqlUrl && !envioDatabaseUrl) {
 }
 
 const { db, pool } = createDatabase(databaseUrl);
-// Prefer Envio Cloud GraphQL when ENVIO_GRAPHQL_URL is configured; otherwise connect directly to Envio Postgres.
+// Prefer Envio Cloud GraphQL when ENVIO_GRAPHQL_URL is configured (real target); otherwise connect directly to Envio Postgres.
+// For GraphQL mode, isolate tail and history micro-batch queues on separate EnvioGraphqlClient instances sharing
+// one rate-limit pacer so slow multi-million-block history backfills never coalesce into realtime tail queries.
 let envioPool: EnvioReadSource;
-if (envioGraphqlUrl) {
-  envioPool = new EnvioGraphqlClient({
+let historyEnvioPool: EnvioReadSource;
+if (envioGraphqlUrl && syncTarget === 'real') {
+  const sharedLimiter = createEnvioGraphqlRateLimiter(positiveIntEnv('ENVIO_GRAPHQL_MIN_INTERVAL_MS', 220, 0));
+  const gqlOpts = {
     endpoint: envioGraphqlUrl,
     token: process.env.ENVIO_GRAPHQL_TOKEN || undefined,
     timeoutMs: positiveIntEnv('ENVIO_STATEMENT_TIMEOUT_MS', 30_000, 1_000),
-    minRequestIntervalMs: positiveIntEnv('ENVIO_GRAPHQL_MIN_INTERVAL_MS', 220, 0),
-  });
+    rateLimiter: sharedLimiter,
+  };
+  envioPool = new EnvioGraphqlClient(gqlOpts);
+  historyEnvioPool = new EnvioGraphqlClient(gqlOpts);
 } else {
   // WAN-hardened pool for Envio Cloud / remote Postgres: TCP keep-alive prevents silent NAT socket drops,
   // bounded statement timeout prevents hung pages from wedging the realtime loop, and configurable max supports parallel pool syncs.
@@ -67,6 +73,7 @@ if (envioGraphqlUrl) {
     console.error('Envio DB idle pool error (will reconnect):', error instanceof Error ? error.message : String(error));
   });
   envioPool = pgEnvioPool;
+  historyEnvioPool = pgEnvioPool;
 }
 const tables = resolveSyncTablesFromEnv();
 const metadataClient = syncTarget === 'real' ? createChainPublicClient(chainConfig, process.env) : null;
@@ -199,7 +206,9 @@ if (syncTarget === 'staging') {
   let repairGate: Promise<void> | null = null;
   let activeSyncLanes = 0;
   let drainWaiters: (() => void)[] = [];
-  let rollbackRepairRequested = false;
+  let rollbackRequestedGen = 0;
+  let rollbackCompletedGen = 0;
+  const hasPendingRollback = () => rollbackRequestedGen > rollbackCompletedGen;
 
   const enterSyncLane = async (): Promise<() => void> => {
     while (repairGate !== null) await repairGate;
@@ -228,7 +237,7 @@ if (syncTarget === 'staging') {
       if (activeSyncLanes > 0) {
         await new Promise<void>((resolve) => { drainWaiters.push(resolve); });
       }
-      rollbackRepairRequested = false;
+      const targetRollbackGen = rollbackRequestedGen;
       const repairProgress = await readEnvioProgress(envioPool, tables.v1.progressTable, chainId);
       latestProgress = repairProgress;
       const [repairReport, poolRepair, additionalPoolRepair] = await Promise.all([
@@ -240,18 +249,23 @@ if (syncTarget === 'staging') {
       ]);
       clearNonPonsCaches();
       if (isEnvioGraphqlClient(envioPool)) envioPool.clearPageCache();
-      if (reason === 'rollback') {
+      if (historyEnvioPool !== envioPool && isEnvioGraphqlClient(historyEnvioPool)) historyEnvioPool.clearPageCache();
+      const effectiveRollback = reason === 'rollback' || targetRollbackGen > rollbackCompletedGen;
+      if (effectiveRollback) {
         await recordEnvioChainProgress(db, chainId, repairProgress.headBlock, undefined, { allowRollback: true });
       }
+      // Only mark rollback repair complete AFTER all repair cycles and progress rollback succeed,
+      // so a transient failure never skips reorg repair on retry.
+      rollbackCompletedGen = Math.max(rollbackCompletedGen, targetRollbackGen);
       const hadChanges = repairReport.changedLaunchKeys.length > 0
         || poolRepair.removedPools > 0 || poolRepair.removedSwaps > 0
         || (additionalPoolRepair?.some((result) => result.removedPools > 0 || result.removedSwaps > 0) ?? false);
-      if (hadChanges || reason === 'rollback') {
+      if (hadChanges || effectiveRollback) {
         // Force both loops to re-read rewound cursors even on a same-height reorg.
         lastTailBlock = null;
         lastHistoryBlock = null;
       }
-      if (hadChanges || reason === 'rollback') {
+      if (hadChanges || effectiveRollback) {
         console.log(`[${startedAt}] Envio reorg repair (${reason}) applied changes:`, { launches: repairReport.changedLaunchKeys.length,
           v4Pools: poolRepair, additionalPools: additionalPoolRepair });
       }
@@ -262,7 +276,7 @@ if (syncTarget === 'staging') {
   };
 
   const onRollbackDetected = () => {
-    rollbackRepairRequested = true;
+    rollbackRequestedGen += 1;
   };
 
   // Decoupled fast realtime tail loop: polls _meta on tailIntervalMs, skips all work when processedBlock
@@ -270,7 +284,7 @@ if (syncTarget === 'staging') {
   const runTailLoop = async () => {
     let failureStreak = 0;
     while (!stopping) {
-      if (rollbackRepairRequested) {
+      if (hasPendingRollback()) {
         try {
           await runExclusiveRepair(new Date().toISOString(), 'rollback');
           failureStreak = 0;
@@ -305,7 +319,7 @@ if (syncTarget === 'staging') {
         failureStreak = 0;
         hasTailBacklog = hasFullStreamPage(tail) || hasFullPoolPage(poolPages)
           || (additionalPoolPages !== null && hasFullPoolPage(additionalPoolPages));
-        if (!hasTailBacklog && !rollbackRepairRequested) lastTailBlock = progress.processedBlock;
+        if (!hasTailBacklog && !hasPendingRollback()) lastTailBlock = progress.processedBlock;
         const tailHadStreamProgress = hasStreamProgress(tail);
         if (tailHadStreamProgress) {
           metadataLoop?.trigger();
@@ -328,17 +342,18 @@ if (syncTarget === 'staging') {
         leaveLane();
       }
       if (stopping) break;
-      if (!hasTailBacklog && !rollbackRepairRequested) await interruptibleSleep(tailIntervalMs);
+      if (!hasTailBacklog && !hasPendingRollback()) await interruptibleSleep(tailIntervalMs);
     }
   };
 
-  // Independent history backfill + periodic reorg repair loop: drains backfill continuously without blocking realtime tail.
+  // Independent history backfill + periodic reorg repair loop: drains backfill continuously on its own
+  // isolated GraphQL micro-batch queue without ever blocking or coalescing into realtime tail.
   const runHistoryLoop = async () => {
     let failureStreak = 0;
     let tick = 0;
     while (!stopping) {
       await ensureIndexes();
-      if (rollbackRepairRequested) {
+      if (hasPendingRollback()) {
         try {
           await runExclusiveRepair(new Date().toISOString(), 'rollback');
           failureStreak = 0;
@@ -356,7 +371,7 @@ if (syncTarget === 'staging') {
       let shouldRunPeriodicRepair: boolean;
       const leaveLane = await enterSyncLane();
       try {
-        const progress = latestProgress ?? await readEnvioProgress(envioPool, tables.v1.progressTable, chainId);
+        const progress = latestProgress ?? await readEnvioProgress(historyEnvioPool, tables.v1.progressTable, chainId);
         latestProgress = progress;
         // Once caught up, let tail ingest the brand-new block first (sub-second SSE!) before history confirms its watermark.
         const historyTarget: { processedBlock: bigint; headBlock: bigint } = lastHistoryBlock !== null && lastTailBlock !== null
@@ -371,20 +386,23 @@ if (syncTarget === 'staging') {
           await interruptibleSleep(tailIntervalMs);
           continue;
         }
-        if (additionalPoolSourcesAllowed && tick % 30 === 0) {
-          additionalPoolSourcesReady = await additionalPoolRawTablesReady(envioPool);
+        // Only probe additional V3/V2 tables until ready; never flip ready=true back to false on a transient error.
+        if (additionalPoolSourcesAllowed && !additionalPoolSourcesReady && tick % 30 === 0) {
+          try {
+            additionalPoolSourcesReady = await additionalPoolRawTablesReady(historyEnvioPool);
+          } catch { /* transient GraphQL/network error — retry on next probe */ }
         }
         const [{ history }, poolPages, additionalPoolPages] = await Promise.all([
-          runIncrementalCycle(envioPool, db, chainId, { limit, progressTable: tables.v1.progressTable, progress: historyTarget, lanes: ['history'], onRollbackDetected }),
-          runPoolCatalogCycle(envioPool, db, chainId, { limit, progressTable: tables.v1.progressTable, tables: poolTables, progress: historyTarget, lanes: ['history'], onRollbackDetected }),
+          runIncrementalCycle(historyEnvioPool, db, chainId, { limit, progressTable: tables.v1.progressTable, progress: historyTarget, lanes: ['history'], onRollbackDetected }),
+          runPoolCatalogCycle(historyEnvioPool, db, chainId, { limit, progressTable: tables.v1.progressTable, tables: poolTables, progress: historyTarget, lanes: ['history'], onRollbackDetected }),
           additionalPoolSourcesReady
-            ? runAdditionalPoolCatalogCycle(envioPool, db, chainId, { limit, progressTable: tables.v1.progressTable, progress: historyTarget, lanes: ['history'], onRollbackDetected })
+            ? runAdditionalPoolCatalogCycle(historyEnvioPool, db, chainId, { limit, progressTable: tables.v1.progressTable, progress: historyTarget, lanes: ['history'], onRollbackDetected })
             : Promise.resolve(null),
         ]);
         failureStreak = 0;
         hasBacklogPage = hasFullStreamPage(history) || hasFullPoolPage(poolPages)
           || (additionalPoolPages !== null && hasFullPoolPage(additionalPoolPages));
-        if (!hasBacklogPage && !rollbackRepairRequested) lastHistoryBlock = historyTarget.processedBlock;
+        if (!hasBacklogPage && !hasPendingRollback()) lastHistoryBlock = historyTarget.processedBlock;
         const historyHadStreamProgress = hasStreamProgress(history);
         if (historyHadStreamProgress) {
           metadataLoop?.trigger();
@@ -399,7 +417,7 @@ if (syncTarget === 'staging') {
           lastIdleProgressAt = Date.now();
         }
         tick += 1;
-        shouldRunPeriodicRepair = tick % repairEveryTicks === 0 && !hasBacklogPage && !rollbackRepairRequested;
+        shouldRunPeriodicRepair = tick % repairEveryTicks === 0 && !hasBacklogPage && !hasPendingRollback();
       } catch (error) {
         failureStreak += 1;
         console.error(`[${startedAt}] Envio history sync cycle failed (streak ${failureStreak}), backing off:`, error);
@@ -415,7 +433,7 @@ if (syncTarget === 'staging') {
         catch (error) { console.error(`[${startedAt}] Envio periodic reorg repair failed:`, error); }
       }
       if (stopping) break;
-      if (!hasBacklogPage && !rollbackRepairRequested) await interruptibleSleep(tailIntervalMs);
+      if (!hasBacklogPage && !hasPendingRollback()) await interruptibleSleep(tailIntervalMs);
     }
   };
 
@@ -426,4 +444,5 @@ await (metadataStop ?? metadataLoop?.stop());
 await (priceStop ?? priceLoop?.stop());
 await pool.end();
 await envioPool.end();
+if (historyEnvioPool !== envioPool) await historyEnvioPool.end();
 console.log('Envio staging sync loop stopped.');

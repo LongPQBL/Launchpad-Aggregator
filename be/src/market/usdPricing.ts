@@ -21,7 +21,8 @@ export interface UsdPrice { priceUsd: number; updatedAt: number; source: 'chainl
 function priceFromRound(round: { answerRaw: bigint; decimals: number; updatedAt: number } | null, nowMs: number): UsdPrice | null {
   if (!round || round.answerRaw <= 0n) return null;
   const priceUsd = Number(formatUnits(round.answerRaw, round.decimals));
-  if (!Number.isFinite(priceUsd) || priceUsd <= 0 || nowMs - round.updatedAt * 1000 > MAX_PRICE_AGE_MS) return null;
+  const ageMs = nowMs - round.updatedAt * 1000;
+  if (!Number.isFinite(priceUsd) || priceUsd <= 0 || ageMs > MAX_PRICE_AGE_MS || ageMs < -MAX_FUTURE_SKEW_MS) return null;
   return { priceUsd, updatedAt: round.updatedAt, source: 'chainlink' };
 }
 
@@ -72,7 +73,7 @@ Promise<UsdPrice | null> {
   if (!Array.isArray(roundData) || typeof roundData[1] !== 'bigint' || typeof roundData[3] !== 'bigint') {
     throw new Error(`Invalid Chainlink feed response for ${quoteAssetAddress}`);
   }
-  const priceUsd = Number(roundData[1]) / 10 ** decimals;
+  const priceUsd = Number(formatUnits(roundData[1], decimals));
   const updatedAt = Number(roundData[3]);
   if (!Number.isFinite(priceUsd) || priceUsd <= 0) throw new Error(`Invalid Chainlink price for ${quoteAssetAddress}`);
   if (!Number.isSafeInteger(updatedAt) || updatedAt <= 0) throw new Error(`Invalid Chainlink timestamp for ${quoteAssetAddress}`);
@@ -131,14 +132,14 @@ export async function readUsdPriceAtBlock(pool: Pool, client: UsdPriceClient, ch
   const address = quoteAssetAddress.toLowerCase();
   const feed = await resolveVerifiedFeed(pool, chainId, address);
   if (!feed) return null;
-  if (feed.discoverySource === STOCK_REFERENCE_SOURCE) {
+  if (feed.discoverySource === STOCK_REFERENCE_SOURCE || feed.discoverySource === DERIVED_POOL_SOURCE) {
     const round = await findRoundAtOrBefore(pool, chainId, feed.feedAddress, blockNumber, MAX_LOG_INDEX);
     return priceFromRound(round, atSeconds * 1000)?.priceUsd ?? null;
   }
   const decimals = await readFeedDecimals(client, chainId, feed.feedAddress, address);
   const roundData = await client.readContract({ address: feed.feedAddress, abi: aggregatorAbi, functionName: 'latestRoundData', blockNumber });
   if (!Array.isArray(roundData) || typeof roundData[1] !== 'bigint' || typeof roundData[3] !== 'bigint') return null;
-  const priceUsd = Number(roundData[1]) / 10 ** decimals;
+  const priceUsd = Number(formatUnits(roundData[1], decimals));
   const updatedAt = Number(roundData[3]);
   if (!Number.isFinite(priceUsd) || priceUsd <= 0 || !Number.isSafeInteger(updatedAt) || updatedAt <= 0) return null;
   if ((atSeconds - updatedAt) * 1000 > MAX_PRICE_AGE_MS) return null;

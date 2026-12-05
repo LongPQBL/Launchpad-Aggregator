@@ -4,7 +4,10 @@ import * as priceRounds from './priceRounds.js';
 import * as priceJobStore from './priceJobStore.js';
 import { valueTradesUsdBatch, valueTradeUsd } from './tradeValuation.js';
 
-vi.mock('./feedRegistry.js');
+vi.mock('./feedRegistry.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./feedRegistry.js')>();
+  return { ...actual, resolveVerifiedFeed: vi.fn(), upsertQuoteFeed: vi.fn() };
+});
 vi.mock('./priceRounds.js');
 vi.mock('./priceJobStore.js');
 
@@ -74,6 +77,16 @@ describe('valueTradeUsd', () => {
     const later = await valueTradeUsd({} as never, chainId, quote, { ...trade, timestamp: 3000, blockNumber: 300n });
     expect(early).toEqual({ status: 'priced', usdValue: '1000' });
     expect(later).toEqual({ status: 'priced', usdValue: '5000' });
+  });
+  it('returns unavailable immediately for non-aggregator derived-pool and stock-reference feeds when no round exists', async () => {
+    vi.mocked(priceJobStore.hasCompletedRoundBackfillCovering).mockReset();
+    for (const source of ['derived-pool', 'stock-reference']) {
+      vi.mocked(feedRegistry.resolveVerifiedFeed).mockResolvedValue({ chainId, quoteAssetAddress: quote as never,
+        feedAddress: quote as never, aggregatorAddress: null, discoverySource: source, verificationStatus: 'verified' });
+      vi.mocked(priceRounds.findRoundAtOrBefore).mockResolvedValue(null);
+      expect(await valueTradeUsd({} as never, chainId, quote, trade)).toEqual({ status: 'unavailable' });
+    }
+    expect(priceJobStore.hasCompletedRoundBackfillCovering).not.toHaveBeenCalled();
   });
 });
 

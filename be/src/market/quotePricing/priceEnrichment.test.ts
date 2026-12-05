@@ -7,7 +7,15 @@ import { enrichPricesOnce } from './priceEnrichment.js';
 
 vi.mock('./priceJobStore.js');
 vi.mock('./feedDiscovery.js');
-vi.mock('./feedRegistry.js');
+vi.mock('./feedRegistry.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./feedRegistry.js')>();
+  return {
+    ...actual,
+    resolveVerifiedFeed: vi.fn(),
+    resolveVerifiedFeedByFeedAddress: vi.fn().mockResolvedValue(null),
+    upsertQuoteFeed: vi.fn(),
+  };
+});
 vi.mock('./roundBackfill.js');
 
 describe('enrichPricesOnce', () => {
@@ -77,5 +85,21 @@ describe('enrichPricesOnce', () => {
     vi.mocked(priceJobStore.finishPriceJob).mockResolvedValue(false); // the lease was lost: someone else owns the result
     await enrichPricesOnce({ query } as never, {} as never, 4663, new Date(), vi.fn());
     expect(query).not.toHaveBeenCalled();
+  });
+
+  it('rejects round-backfill jobs targeting non-aggregator derived-pool or stock-reference feeds', async () => {
+    vi.mocked(roundBackfill.backfillRoundsForFeed).mockReset();
+    vi.mocked(priceJobStore.claimDuePriceJobs).mockResolvedValue([
+      { id: 'j6', jobType: 'round_backfill', quoteAssetAddress: null, feedAddress: '0xderived', rangeStart: 1000, rangeEnd: 2000, attempts: 0, leaseId: 'l6' },
+    ]);
+    vi.mocked(feedRegistry.resolveVerifiedFeedByFeedAddress).mockResolvedValueOnce({
+      chainId: 4663, quoteAssetAddress: '0xderived' as never, feedAddress: '0xderived' as never,
+      aggregatorAddress: null, discoverySource: 'derived-pool', verificationStatus: 'verified',
+    });
+    const report = await enrichPricesOnce({} as never, {} as never, 4663, new Date(), vi.fn());
+    expect(roundBackfill.backfillRoundsForFeed).not.toHaveBeenCalled();
+    expect(priceJobStore.finishPriceJob).toHaveBeenCalledWith(expect.anything(), expect.anything(),
+      { ok: false, errorKind: 'rejected', error: 'feed has no on-chain aggregator' }, expect.anything());
+    expect(report).toEqual({ claimed: 1, done: 0, pending: 1 });
   });
 });

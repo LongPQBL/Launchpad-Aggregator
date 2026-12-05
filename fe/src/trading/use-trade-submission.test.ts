@@ -2,8 +2,17 @@ import { act, renderHook } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useTradeSubmission } from './use-trade-submission';
 
+const HASH_A = `0x${'a'.repeat(64)}` as const;
+const HASH_B = `0x${'b'.repeat(64)}` as const;
+const HASH_C = `0x${'c'.repeat(64)}` as const;
+
 const hooks = vi.hoisted(() => ({
-  account: { chainId: 4663 as number | undefined },
+  account: {
+    address: '0x1111111111111111111111111111111111111111' as `0x${string}` | undefined,
+    chainId: 4663 as number | undefined,
+    isConnected: true,
+    connector: undefined as { getProvider?: () => Promise<unknown> } | undefined,
+  },
   writeContract: vi.fn(),
   writeStatus: 'idle' as 'idle' | 'pending' | 'error' | 'success',
   writeError: null as Error | null,
@@ -28,7 +37,10 @@ vi.mock('wagmi', async (importOriginal) => ({
 }));
 
 beforeEach(() => {
+  hooks.account.address = '0x1111111111111111111111111111111111111111';
   hooks.account.chainId = 4663;
+  hooks.account.isConnected = true;
+  hooks.account.connector = undefined;
   hooks.writeContract.mockReset();
   hooks.writeStatus = 'idle';
   hooks.writeError = null;
@@ -70,19 +82,29 @@ describe('useTradeSubmission', () => {
 
   it('reports confirming once a hash exists but the receipt has not landed', () => {
     hooks.writeStatus = 'success';
-    hooks.hash = '0xabc';
+    hooks.hash = HASH_A;
     hooks.receiptStatus = 'pending';
     const { result } = renderHook(() => useTradeSubmission());
     expect(result.current.status).toBe('confirming');
-    expect(result.current.txHash).toBe('0xabc');
+    expect(result.current.txHash).toBe(HASH_A);
   });
 
   it('reports confirmed once the receipt lands', () => {
     hooks.writeStatus = 'success';
-    hooks.hash = '0xabc';
+    hooks.hash = HASH_A;
     hooks.receiptStatus = 'success';
     const { result } = renderHook(() => useTradeSubmission());
     expect(result.current.status).toBe('confirmed');
+  });
+
+  it('reports failed when the wallet returns a malformed non-64-hex transaction hash', () => {
+    hooks.writeStatus = 'success';
+    hooks.hash = '0xabc';
+    hooks.receiptStatus = 'pending';
+    const { result } = renderHook(() => useTradeSubmission());
+    expect(result.current.status).toBe('failed');
+    expect(result.current.txHash).toBeUndefined();
+    expect(result.current.errorMessage).toContain('invalid transaction hash');
   });
 
   it('reports failed with a decoded message when the wallet write errors', () => {
@@ -95,7 +117,7 @@ describe('useTradeSubmission', () => {
 
   it('reports failed with the decoded receipt error when a mined transaction reverts', () => {
     hooks.writeStatus = 'success';
-    hooks.hash = '0xabc';
+    hooks.hash = HASH_A;
     hooks.receiptStatus = 'error';
     hooks.receiptError = new Error('Slippage exceeded minOut');
     const { result } = renderHook(() => useTradeSubmission());
@@ -138,10 +160,10 @@ describe('useTradeSubmission', () => {
     act(() => { result.current.submitBatch([call], {}); });
     hooks.sendStatus = 'success';
     hooks.sendData = { id: '0xbatch' };
-    hooks.callsStatusData = { status: 'success', receipts: [{ transactionHash: '0x111' }, { transactionHash: '0x222' }] };
+    hooks.callsStatusData = { status: 'success', receipts: [{ transactionHash: HASH_A }, { transactionHash: HASH_B }] };
     rerender();
     expect(result.current.status).toBe('confirmed');
-    expect(result.current.txHash).toBe('0x222');
+    expect(result.current.txHash).toBe(HASH_B);
   });
 
   it('reports failed with a decoded message when the wallet rejects the batch prompt', () => {
@@ -205,7 +227,7 @@ describe('useTradeSubmission', () => {
     act(() => { result.current.submitBatch([call], {}); });
     hooks.sendStatus = 'success';
     hooks.sendData = { id: '0xbatch' };
-    hooks.callsStatusData = { status: 'success', receipts: [{ transactionHash: '0xbatchhash' }] };
+    hooks.callsStatusData = { status: 'success', receipts: [{ transactionHash: HASH_C }] };
     rerender();
     expect(result.current.status).toBe('confirmed');
 
@@ -214,5 +236,44 @@ describe('useTradeSubmission', () => {
     rerender();
     expect(result.current.status).toBe('pending');
     expect(result.current.txHash).toBeUndefined();
+  });
+
+  it('blocks duplicate same-tick submit calls via the synchronous inFlight lock', () => {
+    const { result } = renderHook(() => useTradeSubmission());
+    act(() => {
+      result.current.submit(call);
+      result.current.submit(call);
+    });
+    expect(hooks.writeContract).toHaveBeenCalledTimes(1);
+  });
+
+  it('aborts without signing when live EIP-1193 accounts[0] mismatches the connected address', async () => {
+    const request = vi.fn(async ({ method }: { method: string }) =>
+      method === 'eth_accounts' ? ['0x2222222222222222222222222222222222222222', '0x1111111111111111111111111111111111111111'] : '0x1237');
+    hooks.account.connector = { getProvider: async () => ({ request }) };
+    const { result } = renderHook(() => useTradeSubmission(4663));
+    await act(async () => {
+      result.current.submit(call);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(hooks.writeContract).not.toHaveBeenCalled();
+    expect(result.current.status).toBe('failed');
+    expect(result.current.errorMessage).toContain('account changed');
+  });
+
+  it('aborts without signing when live EIP-1193 eth_chainId mismatches targetChainId', async () => {
+    const request = vi.fn(async ({ method }: { method: string }) =>
+      method === 'eth_accounts' ? ['0x1111111111111111111111111111111111111111'] : '0x1');
+    hooks.account.connector = { getProvider: async () => ({ request }) };
+    const { result } = renderHook(() => useTradeSubmission(4663));
+    await act(async () => {
+      result.current.submit(call);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(hooks.writeContract).not.toHaveBeenCalled();
+    expect(result.current.status).toBe('failed');
+    expect(result.current.errorMessage).toContain('different network');
   });
 });

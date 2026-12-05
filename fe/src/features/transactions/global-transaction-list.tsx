@@ -13,6 +13,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { TokenLogo } from '@/features/launches/token-logo';
 import { TRANSACTION_COLUMNS, transactionColumnWidth } from '@/features/transactions/transaction-columns';
 import { TypeFilter } from '@/features/transactions/type-filter';
+import { POOL_CHANGED_EVENT, TRADE_CREATED_EVENT } from '@/hooks/live-events';
 import { useLiveFirstPage } from '@/hooks/use-live-first-page';
 import { mergeRefreshedPage } from '@/lib/merge-refreshed-page';
 import { formatRelativeTime, useNow } from '@/lib/relative-time';
@@ -50,7 +51,7 @@ function walletLabel(address: string): string {
 }
 
 function rowKey(row: GlobalTransaction): string {
-  return `${row.blockNumber}-${row.txHash}-${row.logIndex}`;
+  return `${row.token.chainId}-${row.blockNumber}-${row.txHash}-${row.logIndex}`;
 }
 
 function SkeletonRows({ count }: { count: number }) {
@@ -88,71 +89,95 @@ export function GlobalTransactionList({ transactions, nextCursor: initialCursor,
   const [typeFilter, setTypeFilter] = useState<TransactionType[]>(['swap']);
   const [filtering, setFiltering] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [loadError, setLoadError] = useState(false);
+  const [loadError, setLoadError] = useState<'filter' | 'more' | null>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
   const loadingRef = useRef(false);
+  const filterEpochRef = useRef(0);
+  const selectedChainsRef = useRef(selectedChains);
+  useEffect(() => { selectedChainsRef.current = selectedChains; }, [selectedChains]);
 
   const [synced, setSynced] = useState({ transactions, initialCursor });
   if (synced.transactions !== transactions || synced.initialCursor !== initialCursor) {
     setSynced({ transactions, initialCursor });
-    const merged = mergeRefreshedPage(transactions, initialCursor, items, nextCursor, rowKey);
-    setItems(merged.items);
-    setNextCursor(merged.nextCursor);
-    setLoadError(false);
+    // Only merge refreshed server props if the user has not switched chains client-side.
+    const sameServerFilter = selectedChains.length === selectedChainIds.length
+      && selectedChains.every((id, i) => id === selectedChainIds[i]);
+    if (sameServerFilter) {
+      const merged = mergeRefreshedPage(transactions, initialCursor, items, nextCursor, rowKey);
+      setItems(merged.items);
+      setNextCursor(merged.nextCursor);
+      setLoadError(null);
+    }
   }
 
   const chainQuery = selectedChains.length > 0 ? selectedChains : undefined;
 
-  // A trade announced on a shown chain is fetched right away and merged in as the new head of the feed.
+  // A trade OR verified pool swap announced on a shown chain is fetched right away and merged in as the new head of the feed.
   const latestRef = useRef({ items, nextCursor });
   useEffect(() => { latestRef.current = { items, nextCursor }; });
   const chainKey = selectedChains.join(',');
   useLiveFirstPage(
     (payload) => selectedChains.length === 0 || selectedChains.includes(payload.chainId),
     async (isStale) => {
+      const epoch = filterEpochRef.current;
       const page = await getAllTransactions({ chainId: chainQuery });
-      if (isStale()) return;
+      if (isStale() || epoch !== filterEpochRef.current) return;
       const { items: previous, nextCursor: previousCursor } = latestRef.current;
       const merged = mergeRefreshedPage(page.items, page.nextCursor, previous, previousCursor, rowKey);
       setItems(merged.items);
       setNextCursor(merged.nextCursor);
     },
     [chainKey],
+    [TRADE_CREATED_EVENT, POOL_CHANGED_EVENT],
   );
 
   const changeChains = useCallback(async (values: number[]) => {
+    const epoch = ++filterEpochRef.current;
+    loadingRef.current = false;
+    setLoadingMore(false);
     setSelectedChains(values);
     setFiltering(true);
-    setLoadError(false);
+    setLoadError(null);
     const url = new URL(window.location.href);
     if (values.length > 0) url.searchParams.set('chainId', values.join(','));
     else url.searchParams.delete('chainId');
     window.history.replaceState(null, '', url);
     try {
       const page = await getAllTransactions({ chainId: values.length > 0 ? values : undefined });
+      if (epoch !== filterEpochRef.current) return;
       setItems(page.items);
       setNextCursor(page.nextCursor);
     } catch {
-      setLoadError(true);
+      if (epoch !== filterEpochRef.current) return;
+      setLoadError('filter');
     } finally {
-      setFiltering(false);
+      if (epoch === filterEpochRef.current) setFiltering(false);
     }
   }, []);
 
   const loadMore = useCallback(async () => {
     if (!nextCursor || loadingRef.current) return;
+    const epoch = filterEpochRef.current;
     loadingRef.current = true;
     setLoadingMore(true);
-    setLoadError(false);
+    setLoadError(null);
     try {
       const nextPage = await getAllTransactions({ cursor: nextCursor, chainId: chainQuery });
-      setItems((current) => [...current, ...nextPage.items]);
+      if (epoch !== filterEpochRef.current) return;
+      setItems((current) => {
+        const seen = new Set(current.map(rowKey));
+        const fresh = nextPage.items.filter((row) => !seen.has(rowKey(row)));
+        return fresh.length > 0 ? [...current, ...fresh] : current;
+      });
       setNextCursor(nextPage.nextCursor);
     } catch {
-      setLoadError(true);
+      if (epoch !== filterEpochRef.current) return;
+      setLoadError('more');
     } finally {
-      loadingRef.current = false;
-      setLoadingMore(false);
+      if (epoch === filterEpochRef.current) {
+        loadingRef.current = false;
+        setLoadingMore(false);
+      }
     }
   }, [nextCursor, chainQuery]);
 
@@ -178,7 +203,7 @@ export function GlobalTransactionList({ transactions, nextCursor: initialCursor,
           )}
         </PageHeading>
       )}
-      <Table aria-label="Latest transactions" className="table-fixed border-separate border-spacing-0">
+      <Table aria-label="Latest transactions" className="min-w-[920px] table-fixed border-separate border-spacing-0">
         <TableHeader className="border-b-0 [&_tr]:!border-0">
           <TableRow className="h-10 border-0 [&>th]:h-10 [&>th]:bg-muted [&>th:first-child]:rounded-l-lg [&>th:last-child]:rounded-r-lg">
             <TableHead style={{ width: transactionColumnWidth(0) }} className="pl-4">Time</TableHead>
@@ -250,7 +275,7 @@ export function GlobalTransactionList({ transactions, nextCursor: initialCursor,
       {!filtering && items.length === 0 && !loadError && <p role="status" className="py-6 text-center text-sm text-muted-foreground">No transactions yet.</p>}
       {nextCursor && !filtering && <div ref={sentinelRef} data-testid="global-transactions-sentinel" aria-hidden="true" className="h-px" />}
       {(loadingMore || filtering) && <p role="status" className="sr-only">Loading transactions…</p>}
-      {loadError && <div className="text-center text-sm"><span role="alert">Could not load transactions. </span><button type="button" onClick={() => void loadMore()}>Retry</button></div>}
+      {loadError && <div className="text-center text-sm"><span role="alert">Could not load transactions. </span><button type="button" onClick={() => void (loadError === 'filter' ? changeChains([...selectedChainsRef.current]) : loadMore())}>Retry</button></div>}
     </>
   );
 }
