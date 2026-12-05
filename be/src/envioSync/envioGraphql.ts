@@ -6,10 +6,12 @@ import type { CanonicalEventKey, RawPage, ReadRawPageInput } from './incremental
 export const ENVIO_GRAPHQL_MAX_PAGE_SIZE = 1_000;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_RETRIES = 5;
-const DEFAULT_MIN_REQUEST_INTERVAL_MS = 180;
-const MAX_ADAPTIVE_INTERVAL_MS = 450;
+const DEFAULT_MIN_REQUEST_INTERVAL_MS = 220;
+const MAX_ADAPTIVE_INTERVAL_MS = 500;
 const PAGE_CACHE_TTL_MS = 3_000;
-const MAX_PAGE_CACHE_ENTRIES = 32;
+const MAX_PAGE_CACHE_ENTRIES = 64;
+const MICRO_BATCH_WINDOW_MS = 8;
+const MAX_MICRO_BATCH_ALIASES = 20;
 const IDS_CHUNK = 500;
 const TX_HASH_CHUNK = 250;
 
@@ -98,6 +100,12 @@ export class EnvioGraphqlClient {
   // (e.g. `v4-swap` in incrementalSync and `swap` in syncV4Pools) share one WAN GraphQL fetch instead of two.
   private readonly pageCache = new Map<string, { expiresAt: number; promise: Promise<RawPage> }>();
   private readonly enablePageCache: boolean;
+  private pageCacheGeneration = 0;
+  private pendingMicroBatch: {
+    req: EnvioBatchPageRequest; entity: string; cacheKey: string;
+    resolve: (page: RawPage) => void; reject: (err: unknown) => void;
+  }[] = [];
+  private microBatchTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: EnvioGraphqlClientOptions) {
     if (!SAFE_ENDPOINT_PATTERN.test(options.endpoint)) {
@@ -114,6 +122,7 @@ export class EnvioGraphqlClient {
   }
 
   clearPageCache(): void {
+    this.pageCacheGeneration += 1;
     this.pageCache.clear();
   }
 
@@ -230,18 +239,95 @@ export class EnvioGraphqlClient {
     return pages.get('page') ?? { rows: [], lastPosition: null };
   }
 
+  private async executeRawPagesList(
+    items: readonly { req: EnvioBatchPageRequest; entity: string; cacheKey: string; resolve?: (page: RawPage) => void; reject?: (err: unknown) => void }[],
+    generation: number,
+  ): Promise<Map<string, RawPage>> {
+    const out = new Map<string, RawPage>();
+    if (items.length === 0) return out;
+    const varDecls: string[] = [];
+    const selections: string[] = [];
+    const variables: Record<string, unknown> = {};
+    items.forEach(({ req, entity }, index) => {
+      const fields = ENTITY_FIELDS[entity]!;
+      const alias = `s${index}`;
+      varDecls.push(
+        `$${alias}_c: Int!`,
+        `$${alias}_f: numeric!`,
+        `$${alias}_b: numeric!`,
+        `$${alias}_l: Int!`,
+        `$${alias}_i: String!`,
+        `$${alias}_n: Int!`,
+      );
+      variables[`${alias}_c`] = req.chainId;
+      variables[`${alias}_f`] = req.fence.toString();
+      variables[`${alias}_b`] = req.after.blockNumber.toString();
+      variables[`${alias}_l`] = req.after.logIndex;
+      variables[`${alias}_i`] = req.after.rawId;
+      variables[`${alias}_n`] = req.limit;
+      selections.push(
+        `${alias}: ${entity}(`
+        + `where: { chainId: { _eq: $${alias}_c }, blockNumber: { _gte: $${alias}_b, _lte: $${alias}_f }, _or: [`
+        + `{ blockNumber: { _gt: $${alias}_b } }, `
+        + `{ blockNumber: { _eq: $${alias}_b }, logIndex: { _gt: $${alias}_l } }, `
+        + `{ blockNumber: { _eq: $${alias}_b }, logIndex: { _eq: $${alias}_l }, id: { _gt: $${alias}_i } }`
+        + `] }, order_by: [{ blockNumber: asc }, { logIndex: asc }, { id: asc }], limit: $${alias}_n) { ${fields} }`,
+      );
+    });
+
+    const query = `query EnvioPageBatch(${varDecls.join(', ')}) { ${selections.join(' ')} }`;
+    try {
+      const data = await this.execute<Record<string, Record<string, unknown>[]>>(query, variables);
+      items.forEach((item, index) => {
+        const rows = data[`s${index}`] ?? [];
+        const last = rows[rows.length - 1];
+        const lastPosition: CursorPosition | null = last
+          ? { blockNumber: BigInt(String(last.blockNumber)), logIndex: Number(last.logIndex), rawId: String(last.id) }
+          : null;
+        const page: RawPage = { rows, lastPosition };
+        out.set(item.req.key, page);
+        if (this.pageCacheGeneration !== generation) this.pageCache.delete(item.cacheKey);
+        item.resolve?.(page);
+      });
+      return out;
+    } catch (error) {
+      for (const item of items) {
+        this.pageCache.delete(item.cacheKey);
+        item.reject?.(error);
+      }
+      throw error;
+    }
+  }
+
+  private flushMicroBatch(): void {
+    if (this.microBatchTimer !== null) {
+      clearTimeout(this.microBatchTimer);
+      this.microBatchTimer = null;
+    }
+    const batch = this.pendingMicroBatch;
+    this.pendingMicroBatch = [];
+    if (batch.length === 0) return;
+    const generation = this.pageCacheGeneration;
+    for (let offset = 0; offset < batch.length; offset += MAX_MICRO_BATCH_ALIASES) {
+      const slice = batch.slice(offset, offset + MAX_MICRO_BATCH_ALIASES);
+      void this.executeRawPagesList(slice, generation).catch(() => undefined);
+    }
+  }
+
   /**
    * Fetches multiple stream keyset pages in ONE single GraphQL HTTP round-trip so Hasura resolves
    * all streams in parallel on Envio Cloud instead of N serial WAN requests per tick.
-   * Identical concurrent/back-to-back page requests (e.g. RawV4Swap shared between launch sync and
-   * pool catalog sync) share a single in-flight promise for `PAGE_CACHE_TTL_MS`.
+   * When page caching is enabled, concurrent callers (e.g. launch + V4 pool + V3/V2 pool loops
+   * running via Promise.all) coalesce over an 8ms micro-batch window into a single HTTP request,
+   * and identical requests (e.g. RawV4Swap) share a single in-flight promise for `PAGE_CACHE_TTL_MS`.
    */
   async readRawPagesBatch(requests: readonly EnvioBatchPageRequest[]): Promise<Map<string, RawPage>> {
     const result = new Map<string, RawPage>();
     if (requests.length === 0) return result;
     const now = Date.now();
-    const cachedPromises = new Map<string, Promise<RawPage>>();
-    const toFetch: { req: EnvioBatchPageRequest; entity: string; cacheKey: string; resolve?: (page: RawPage) => void; reject?: (err: unknown) => void }[] = [];
+    const generation = this.pageCacheGeneration;
+    const pendingPromises = new Map<string, Promise<RawPage>>();
+    const directToFetch: { req: EnvioBatchPageRequest; entity: string; cacheKey: string }[] = [];
 
     for (const req of requests) {
       if (!Number.isSafeInteger(req.limit) || req.limit < 1 || req.limit > this.maxPageSize) {
@@ -252,13 +338,10 @@ export class EnvioGraphqlClient {
       if (this.enablePageCache) {
         const hit = this.pageCache.get(cacheKey);
         if (hit && hit.expiresAt > now) {
-          cachedPromises.set(req.key, hit.promise);
+          pendingPromises.set(req.key, hit.promise);
           continue;
         }
         if (hit) this.pageCache.delete(cacheKey);
-      }
-      const item: { req: EnvioBatchPageRequest; entity: string; cacheKey: string; resolve?: (page: RawPage) => void; reject?: (err: unknown) => void } = { req, entity, cacheKey };
-      if (this.enablePageCache) {
         let resolveFn!: (page: RawPage) => void;
         let rejectFn!: (err: unknown) => void;
         const promise = new Promise<RawPage>((resolve, reject) => {
@@ -266,8 +349,6 @@ export class EnvioGraphqlClient {
           rejectFn = reject;
         });
         promise.catch(() => undefined);
-        item.resolve = resolveFn;
-        item.reject = rejectFn;
         if (this.pageCache.size >= MAX_PAGE_CACHE_ENTRIES) {
           for (const [k, v] of this.pageCache) if (v.expiresAt <= now) this.pageCache.delete(k);
           while (this.pageCache.size >= MAX_PAGE_CACHE_ENTRIES) {
@@ -277,65 +358,28 @@ export class EnvioGraphqlClient {
           }
         }
         this.pageCache.set(cacheKey, { expiresAt: now + PAGE_CACHE_TTL_MS, promise });
-      }
-      toFetch.push(item);
-    }
-
-    if (toFetch.length > 0) {
-      const varDecls: string[] = [];
-      const selections: string[] = [];
-      const variables: Record<string, unknown> = {};
-      toFetch.forEach(({ req, entity }, index) => {
-        const fields = ENTITY_FIELDS[entity]!;
-        const alias = `s${index}`;
-        varDecls.push(
-          `$${alias}_c: Int!`,
-          `$${alias}_f: numeric!`,
-          `$${alias}_b: numeric!`,
-          `$${alias}_l: Int!`,
-          `$${alias}_i: String!`,
-          `$${alias}_n: Int!`,
-        );
-        variables[`${alias}_c`] = req.chainId;
-        variables[`${alias}_f`] = req.fence.toString();
-        variables[`${alias}_b`] = req.after.blockNumber.toString();
-        variables[`${alias}_l`] = req.after.logIndex;
-        variables[`${alias}_i`] = req.after.rawId;
-        variables[`${alias}_n`] = req.limit;
-        selections.push(
-          `${alias}: ${entity}(`
-          + `where: { chainId: { _eq: $${alias}_c }, blockNumber: { _lte: $${alias}_f }, _or: [`
-          + `{ blockNumber: { _gt: $${alias}_b } }, `
-          + `{ blockNumber: { _eq: $${alias}_b }, logIndex: { _gt: $${alias}_l } }, `
-          + `{ blockNumber: { _eq: $${alias}_b }, logIndex: { _eq: $${alias}_l }, id: { _gt: $${alias}_i } }`
-          + `] }, order_by: [{ blockNumber: asc }, { logIndex: asc }, { id: asc }], limit: $${alias}_n) { ${fields} }`,
-        );
-      });
-
-      const query = `query EnvioPageBatch(${varDecls.join(', ')}) { ${selections.join(' ')} }`;
-      try {
-        const data = await this.execute<Record<string, Record<string, unknown>[]>>(query, variables);
-        toFetch.forEach((item, index) => {
-          const rows = data[`s${index}`] ?? [];
-          const last = rows[rows.length - 1];
-          const lastPosition: CursorPosition | null = last
-            ? { blockNumber: BigInt(String(last.blockNumber)), logIndex: Number(last.logIndex), rawId: String(last.id) }
-            : null;
-          const page: RawPage = { rows, lastPosition };
-          result.set(item.req.key, page);
-          item.resolve?.(page);
-        });
-      } catch (error) {
-        for (const item of toFetch) {
-          this.pageCache.delete(item.cacheKey);
-          item.reject?.(error);
-        }
-        throw error;
+        pendingPromises.set(req.key, promise);
+        this.pendingMicroBatch.push({ req, entity, cacheKey, resolve: resolveFn, reject: rejectFn });
+      } else {
+        directToFetch.push({ req, entity, cacheKey });
       }
     }
 
-    if (cachedPromises.size > 0) {
-      const settled = await Promise.all([...cachedPromises.entries()].map(async ([k, p]) => [k, await p] as const));
+    if (this.enablePageCache && this.pendingMicroBatch.length > 0) {
+      if (this.pendingMicroBatch.length >= MAX_MICRO_BATCH_ALIASES) {
+        this.flushMicroBatch();
+      } else if (this.microBatchTimer === null) {
+        this.microBatchTimer = setTimeout(() => this.flushMicroBatch(), MICRO_BATCH_WINDOW_MS);
+      }
+    }
+
+    if (directToFetch.length > 0) {
+      const fetched = await this.executeRawPagesList(directToFetch, generation);
+      for (const [k, page] of fetched) result.set(k, page);
+    }
+
+    if (pendingPromises.size > 0) {
+      const settled = await Promise.all([...pendingPromises.entries()].map(async ([k, p]) => [k, await p] as const));
       for (const [k, page] of settled) result.set(k, page);
     }
     return result;

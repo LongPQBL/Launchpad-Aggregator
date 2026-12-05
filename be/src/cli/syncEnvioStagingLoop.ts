@@ -50,7 +50,7 @@ if (envioGraphqlUrl) {
     endpoint: envioGraphqlUrl,
     token: process.env.ENVIO_GRAPHQL_TOKEN || undefined,
     timeoutMs: positiveIntEnv('ENVIO_STATEMENT_TIMEOUT_MS', 30_000, 1_000),
-    minRequestIntervalMs: positiveIntEnv('ENVIO_GRAPHQL_MIN_INTERVAL_MS', 180, 0),
+    minRequestIntervalMs: positiveIntEnv('ENVIO_GRAPHQL_MIN_INTERVAL_MS', 220, 0),
   });
 } else {
   // WAN-hardened pool for Envio Cloud / remote Postgres: TCP keep-alive prevents silent NAT socket drops,
@@ -143,7 +143,7 @@ if (syncTarget === 'staging') {
     console.log('Waiting for Envio to create its tables...');
     while (!stopping && !(await envioTablesPresent(envioPool).catch(() => false))) await interruptibleSleep(5_000);
   }
-  const tailIntervalMs = positiveIntEnv('ENVIO_TAIL_PASS_INTERVAL_MS', isEnvioGraphqlClient(envioPool) ? 300 : 250, 50);
+  const tailIntervalMs = positiveIntEnv('ENVIO_TAIL_PASS_INTERVAL_MS', isEnvioGraphqlClient(envioPool) ? 350 : 250, 50);
   const requestedLimit = positiveIntEnv(
     'ENVIO_INCREMENTAL_PAGE_LIMIT',
     isEnvioGraphqlClient(envioPool) ? ENVIO_GRAPHQL_MAX_PAGE_SIZE : 5000,

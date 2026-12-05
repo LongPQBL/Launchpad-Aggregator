@@ -135,4 +135,30 @@ describe('EnvioGraphqlClient', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2);
     expect(c.get('swap')?.rows[0]?.id).toBe('4663-2');
   });
+
+  it('micro-batches distinct concurrent readRawPagesBatch callers into one GraphQL HTTP call', async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse({
+      data: {
+        s0: [{ id: '4663-v4', blockNumber: '130000001', logIndex: 0 }],
+        s1: [{ id: '4663-v3', blockNumber: '130000002', logIndex: 1 }],
+      },
+    }));
+    const client = new EnvioGraphqlClient({
+      endpoint: 'https://indexer.dev.hyperindex.xyz/test/v1/graphql',
+      fetchImpl: fetchImpl as never,
+      enablePageCache: true,
+    });
+    const reqA = {
+      key: 'v4', table: 'envio."RawV4Swap"', chainId: 4663,
+      after: { blockNumber: 130_000_000n, logIndex: -1, rawId: '' }, fence: 130_000_500n, limit: 1000,
+    };
+    const reqB = {
+      key: 'v3', table: 'envio."RawV3Swap"', chainId: 4663,
+      after: { blockNumber: 130_000_000n, logIndex: -1, rawId: '' }, fence: 130_000_500n, limit: 1000,
+    };
+    const [a, b] = await Promise.all([client.readRawPagesBatch([reqA]), client.readRawPagesBatch([reqB])]);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(a.get('v4')?.rows[0]?.id).toBe('4663-v4');
+    expect(b.get('v3')?.rows[0]?.id).toBe('4663-v3');
+  });
 });

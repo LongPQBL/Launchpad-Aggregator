@@ -32,7 +32,7 @@ const MAX_LOG_RANGE_BLOCKS = 2000n;
 // Only engage Chainlink getRoundData() fast-path on wide real-chain windows (> 20k blocks, e.g. 24h on Robinhood = ~345k blocks).
 const ROUND_WALK_THRESHOLD_BLOCKS = 20_000n;
 const ROUND_WALK_BATCH_SIZE = 32;
-const ROUND_WALK_MAX_BATCHES = 16;
+const ROUND_WALK_MAX_BATCHES = 64;
 const CHUNK_PACE_MS = 120;
 
 async function getLogsChunked(

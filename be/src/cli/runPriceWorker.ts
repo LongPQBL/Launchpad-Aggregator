@@ -35,15 +35,15 @@ try {
     await maintainRollingWindows(pool, robinhood.id, new Date()).catch((error) => console.error('rolling windows failed:', error));
     const stocks = await syncStockReferenceFeeds(pool, robinhood.id, stockDeps, new Date()).catch((error) => { console.error('stock reference prices failed:', error); return null; });
     if (stocks && (stocks.registered > 0 || stocks.inserted > 0)) console.log(new Date().toISOString(), 'stock reference', stocks);
-    const report = await enrichPricesOnce(pool, client, robinhood.id, new Date(), quoteFeedRegistry.resolve).catch((error) => {
-      console.error('price enrichment failed:', error);
-      return null;
-    });
     const derived = await syncDerivedReferenceFeeds(pool, robinhood.id, { decimalsOf: (address) => assetDecimals(client, address) }, new Date()).catch((error) => {
       console.error('derived reference prices failed:', error);
       return null;
     });
     if (derived && (derived.registered > 0 || derived.inserted > 0)) console.log(new Date().toISOString(), 'derived reference', derived);
+    const report = await enrichPricesOnce(pool, client, robinhood.id, new Date(), quoteFeedRegistry.resolve).catch((error) => {
+      console.error('price enrichment failed:', error);
+      return null;
+    });
     console.log(new Date().toISOString(), report);
     for (let waited = 0; waited < intervalSeconds && !stopping; waited += 1) await new Promise((resolve) => setTimeout(resolve, 1000));
   }
