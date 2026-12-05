@@ -7,6 +7,9 @@ const nextConfig: NextConfig = {
   // its own HMR dev-resource requests from that origin (cosmetic in prod, noisy in dev logs).
   allowedDevOrigins: ['127.0.0.1'],
   poweredByHeader: false,
+  experimental: {
+    agentUpgrade: 'security',
+  },
   async headers() {
     const securityHeaders = [
       { key: 'X-Content-Type-Options', value: 'nosniff' },
