@@ -1,8 +1,9 @@
-import type { Pool } from 'pg';
 import { keccak256, toHex } from 'viem';
 import type { Database } from '../db/client.js';
 import { poolPendingSwaps, poolSourceAudits, poolSyncCursors } from '../db/schema.js';
 import { and, eq, lte } from 'drizzle-orm';
+import { isEnvioGraphqlClient, type EnvioReadSource } from '../envioSync/envioGraphql.js';
+import { readRawRowsByFieldValues, readRawWindowKeys } from '../envioSync/incrementalPage.js';
 import { DEFAULT_ADDITIONAL_POOL_TABLES } from './syncV3V2Pools.js';
 import { getAdditionalPoolSource, type AdditionalPoolProtocol } from './sourceRegistry.js';
 
@@ -18,7 +19,7 @@ const signatures = {
   uniswap_v2: { factory: 'PairCreated(address,address,address,uint256)',
     swap: 'Swap(address,uint256,uint256,uint256,uint256,address)' },
 } as const;
-const SAFE_TABLE = /^"?[A-Za-z_][A-Za-z0-9_]*"?\."?[A-Za-z_][A-Za-z0-9_]*"?$/;
+const SAFE_TABLE = /^(?:[A-Za-z_][A-Za-z0-9_]*|"[A-Za-z_][A-Za-z0-9_]*")\.(?:[A-Za-z_][A-Za-z0-9_]*|"[A-Za-z_][A-Za-z0-9_]*")$/;
 function key(row: { blockHash: string; transactionHash: string; logIndex: string | number }): string {
   return `${row.blockHash.toLowerCase()}:${row.transactionHash.toLowerCase()}:${Number(row.logIndex)}`;
 }
@@ -30,7 +31,7 @@ function differences(rpc: SourceLog[], raw: { blockHash: string; txHash: string;
 }
 
 /** Compare bounded canonical factory and one verified pool's Swap logs against Envio raw rows. */
-export async function comparePoolSourceWindow(envioPool: Pool, rpc: SourceLogReader,
+export async function comparePoolSourceWindow(envioPool: EnvioReadSource, rpc: SourceLogReader,
   input: PoolParityInput): Promise<PoolParityReport> {
   const poolSource = getAdditionalPoolSource(input.chainId, input.protocol);
   if (!poolSource || input.fromBlock < poolSource.deploymentBlock
@@ -39,22 +40,32 @@ export async function comparePoolSourceWindow(envioPool: Pool, rpc: SourceLogRea
   const prefix = input.protocol === 'uniswap_v3' ? 'v3' : 'v2';
   const factoryTable = tables[`${prefix}_created`];
   const swapTable = tables[`${prefix}_swap`];
-  if (!SAFE_TABLE.test(factoryTable) || !SAFE_TABLE.test(swapTable)) throw new Error('Unsafe parity table');
+  if (!isEnvioGraphqlClient(envioPool) && (!SAFE_TABLE.test(factoryTable) || !SAFE_TABLE.test(swapTable))) {
+    throw new Error('Unsafe parity table');
+  }
   const factoryAddress = poolSource.factory;
-  const [factoryLogs, poolLogs, rawFactory, rawSwaps] = await Promise.all([
+  const poolField = prefix === 'v3' ? 'poolAddress' : 'pairAddress';
+  const normalizedPool = input.samplePoolAddress.toLowerCase();
+  const [factoryLogs, poolLogs, rawFactoryRows, rawSwapRows] = await Promise.all([
     rpc.getLogs({ address: factoryAddress, topic: keccak256(toHex(signatures[input.protocol].factory)),
       fromBlock: input.fromBlock, toBlock: input.toBlock }),
     rpc.getLogs({ address: input.samplePoolAddress, topic: keccak256(toHex(signatures[input.protocol].swap)),
       fromBlock: input.fromBlock, toBlock: input.toBlock }),
-    envioPool.query(`SELECT "blockHash","txHash","logIndex" FROM ${factoryTable}
-      WHERE "chainId"=$1 AND "blockNumber" BETWEEN $2 AND $3`,
-    [input.chainId, input.fromBlock.toString(), input.toBlock.toString()]),
-    envioPool.query(`SELECT "blockHash","txHash","logIndex" FROM ${swapTable}
-      WHERE "chainId"=$1 AND "blockNumber" BETWEEN $2 AND $3 AND "${prefix === 'v3' ? 'poolAddress' : 'pairAddress'}"=$4`,
-    [input.chainId, input.fromBlock.toString(), input.toBlock.toString(), input.samplePoolAddress.toLowerCase()]),
+    isEnvioGraphqlClient(envioPool)
+      ? readRawWindowKeys(envioPool, factoryTable, input.chainId, input.fromBlock, input.toBlock)
+      : envioPool.query(`SELECT "blockHash","txHash","logIndex" FROM ${factoryTable}
+          WHERE "chainId"=$1 AND "blockNumber" BETWEEN $2 AND $3`,
+      [input.chainId, input.fromBlock.toString(), input.toBlock.toString()]).then((r) => r.rows as { blockHash: string; txHash: string; logIndex: number }[]),
+    isEnvioGraphqlClient(envioPool)
+      ? readRawRowsByFieldValues(envioPool, swapTable, input.chainId, poolField, [normalizedPool],
+        { fromBlock: input.fromBlock, toBlock: input.toBlock }).then((rows) =>
+        rows.map((row) => ({ blockHash: String(row.blockHash), txHash: String(row.txHash), logIndex: Number(row.logIndex) })))
+      : envioPool.query(`SELECT "blockHash","txHash","logIndex" FROM ${swapTable}
+          WHERE "chainId"=$1 AND "blockNumber" BETWEEN $2 AND $3 AND "${poolField}"=$4`,
+      [input.chainId, input.fromBlock.toString(), input.toBlock.toString(), normalizedPool]).then((r) => r.rows as { blockHash: string; txHash: string; logIndex: number }[]),
   ]);
-  const mismatches = differences(factoryLogs, rawFactory.rows, 'factory')
-    .concat(differences(poolLogs, rawSwaps.rows, 'pool swap'));
+  const mismatches = differences(factoryLogs, rawFactoryRows, 'factory')
+    .concat(differences(poolLogs, rawSwapRows, 'pool swap'));
   return { protocol: input.protocol, fromBlock: input.fromBlock.toString(), toBlock: input.toBlock.toString(),
     factoryLogCount: factoryLogs.length, poolSwapLogCount: poolLogs.length,
     complete: mismatches.length === 0 && factoryLogs.length > 0 && poolLogs.length > 0, mismatches };

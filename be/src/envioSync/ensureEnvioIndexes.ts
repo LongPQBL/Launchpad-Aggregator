@@ -1,6 +1,6 @@
-import type { Pool } from 'pg';
 import { DEFAULT_STREAM_TABLES } from './incrementalSync.js';
 import { DEFAULT_ADDITIONAL_POOL_TABLES } from '../pools/syncV3V2Pools.js';
+import { isEnvioGraphqlClient, type EnvioReadSource } from './envioGraphql.js';
 
 /**
  * Envio declares `@index` on its raw tables but, while it is still catching up, a database holds only the primary keys: every page the
@@ -19,7 +19,8 @@ function splitTable(table: string): { schema: string; name: string } {
 export interface EnsureEnvioIndexesResult { created: string[]; skippedMissingTables: string[] }
 
 /** True once Envio has created the tables the sync reads (it creates them while initializing its storage, a minute or more after its container starts). */
-export async function envioTablesPresent(envioPool: Pool): Promise<boolean> {
+export async function envioTablesPresent(envioPool: EnvioReadSource): Promise<boolean> {
+  if (isEnvioGraphqlClient(envioPool)) return envioPool.checkTablesPresent();
   const result = await envioPool.query(`SELECT to_regclass('envio.chain_metadata') IS NOT NULL AND to_regclass('envio."RawLaunchV2"') IS NOT NULL AS present`);
   return result.rows[0]?.present === true;
 }
@@ -28,7 +29,8 @@ export async function envioTablesPresent(envioPool: Pool): Promise<boolean> {
  * True once Envio has finished initializing its storage and has processed a first batch. Before that Envio creates, resets and re-tracks its
  * tables, and an index built CONCURRENTLY in that window is left invalid ("Ignoring invalid PostgreSQL indexes", seen on a fresh window).
  */
-export async function envioStorageReady(envioPool: Pool): Promise<boolean> {
+export async function envioStorageReady(envioPool: EnvioReadSource): Promise<boolean> {
+  if (isEnvioGraphqlClient(envioPool)) return envioPool.checkTablesPresent();
   const exists = await envioPool.query(`SELECT to_regclass('envio.envio_chains') IS NOT NULL AS present`);
   if (!exists.rows[0]?.present) return false;
   const progress = await envioPool.query('SELECT max(progress_block) AS progress FROM envio.envio_chains');
@@ -37,10 +39,12 @@ export async function envioStorageReady(envioPool: Pool): Promise<boolean> {
 }
 
 export async function ensureEnvioReadIndexes(
-  envioPool: Pool,
+  envioPool: EnvioReadSource,
   tables: readonly string[] = [...new Set([...Object.values(DEFAULT_STREAM_TABLES), ...Object.values(DEFAULT_ADDITIONAL_POOL_TABLES)])],
   options: { waitForEnvio?: boolean } = {},
 ): Promise<EnsureEnvioIndexesResult> {
+  // Envio Cloud manages its own Postgres indexes declaratively from schema.graphql.
+  if (isEnvioGraphqlClient(envioPool)) return { created: [], skippedMissingTables: [] };
   const created: string[] = [];
   const skippedMissingTables: string[] = [];
   if ((options.waitForEnvio ?? true) && !(await envioStorageReady(envioPool))) return { created, skippedMissingTables: [...tables] };

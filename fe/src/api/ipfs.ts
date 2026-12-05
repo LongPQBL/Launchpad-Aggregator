@@ -5,7 +5,9 @@ import { isHttpUrl } from './url';
 // A real CID (base32 or base58) is alphanumeric; an optional /subresource path may follow it.
 // Rejects path traversal (`..`), query strings, and fragments.
 const CID_PATH_PATTERN = /^[A-Za-z0-9]+(\/[^?#]*)?$/;
-const GATEWAY_URL_PATTERN = /^https:\/\/gateway\.pinata\.cloud\/ipfs\/([A-Za-z0-9]+(?:\/[A-Za-z0-9._-]+)*)$/;
+// Public IPFS gateway URLs (Pinata, ipfs.io, Filebase, dweb.link, w3s.link, Cloudflare) are rewritten through
+// our own cached /api/logo proxy so sunsetted/429/CORP-blocked gateways never break or leak visitor IPs.
+const GATEWAY_URL_PATTERN = /^https:\/\/(?:gateway\.pinata\.cloud|ipfs\.io|ipfs\.filebase\.io|cloudflare-ipfs\.com|dweb\.link|w3s\.link)\/ipfs\/([A-Za-z0-9]+(?:\/[A-Za-z0-9._-]+)*)$/;
 
 function logoProxyUrl(cid: string): string { return `/api/logo?c=${encodeURIComponent(cid)}`; }
 
@@ -17,8 +19,8 @@ export function resolveLogoUrl(uri: string | null): string | null {
     const cid = uri.slice('ipfs://'.length);
     return CID_PATH_PATTERN.test(cid) && !cid.includes('..') ? logoProxyUrl(cid) : null;
   }
-  // A launch that stored a Pinata gateway link is the same image as its CID.
   const gateway = GATEWAY_URL_PATTERN.exec(uri);
-  if (gateway) return logoProxyUrl(gateway[1]!);
-  return isHttpUrl(uri) ? uri : null;
+  if (gateway) return !gateway[1]!.includes('..') ? logoProxyUrl(gateway[1]!) : null;
+  // External logos must be HTTPS (CSP `img-src 'self' data: blob: https:` blocks plain HTTP anyway).
+  return isHttpUrl(uri) && uri.startsWith('https://') ? uri : null;
 }

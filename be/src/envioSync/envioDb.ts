@@ -1,7 +1,9 @@
 import type { Pool } from 'pg';
+import { sql } from 'drizzle-orm';
 import { DEFAULT_CHAIN_ID } from '../chains/registry.js';
 import type { Database } from '../db/client.js';
 import { envioChainProgress } from '../db/schema.js';
+import { isEnvioGraphqlClient, type EnvioReadSource } from './envioGraphql.js';
 
 const SAFE_TABLE_PATTERN = /^(?:[A-Za-z_][A-Za-z0-9_]*|"[A-Za-z_][A-Za-z0-9_]*")\.(?:[A-Za-z_][A-Za-z0-9_]*|"[A-Za-z_][A-Za-z0-9_]*")$/;
 function assertSafeTable(tableName: string): void {
@@ -11,10 +13,14 @@ function assertSafeTable(tableName: string): void {
 }
 
 export async function readEnvioProgress(
-  envioPool: Pool,
+  envioPool: EnvioReadSource,
   tableName = 'envio.chain_metadata',
   chainId: number = DEFAULT_CHAIN_ID,
 ): Promise<{ processedBlock: bigint; headBlock: bigint }> {
+  if (isEnvioGraphqlClient(envioPool)) {
+    const { processedBlock, headBlock } = await envioPool.readProgress(chainId);
+    return { processedBlock, headBlock };
+  }
   assertSafeTable(tableName);
   const result = await envioPool.query(`SELECT latest_processed_block, block_height FROM ${tableName} WHERE chain_id = $1`, [chainId]);
   const row = result.rows[0] as { latest_processed_block: number | string | null; block_height: number | string | null } | undefined;
@@ -28,10 +34,22 @@ export async function readEnvioProgress(
 // be/src/api/store.ts's safeHead()/coverage() can see it without the API process needing a second
 // database connection to Envio's own Postgres. Written once per real-table sync cycle — see
 // be/src/envioSync/syncAll.ts's runAllSyncsOnce.
-export async function recordEnvioChainProgress(appDb: Database, chainId: number, headBlock: bigint,
-  indexedFromBlock: bigint | null = indexedFromBlockFromEnv()): Promise<void> {
+export async function recordEnvioChainProgress(
+  appDb: Database,
+  chainId: number,
+  headBlock: bigint,
+  indexedFromBlock: bigint | null = historyStartBlockFromEnv(),
+  options: { allowRollback?: boolean } = {},
+): Promise<void> {
   await appDb.insert(envioChainProgress).values({ chainId, headBlock, indexedFromBlock })
-    .onConflictDoUpdate({ target: envioChainProgress.chainId, set: { headBlock, indexedFromBlock, updatedAt: new Date() } });
+    .onConflictDoUpdate({
+      target: envioChainProgress.chainId,
+      set: {
+        headBlock: options.allowRollback ? headBlock : sql`GREATEST(${envioChainProgress.headBlock}, ${headBlock})`,
+        indexedFromBlock,
+        updatedAt: new Date(),
+      },
+    });
 }
 
 // ENVIO_INDEXED_FROM_BLOCK is set when Envio was started later than the chain's first relevant block (a short test window). Unset means
@@ -41,6 +59,17 @@ export function indexedFromBlockFromEnv(env: NodeJS.ProcessEnv = process.env): b
   if (raw === undefined || raw === '') return null;
   if (!/^\d+$/.test(raw)) throw new Error('ENVIO_INDEXED_FROM_BLOCK must be a block number');
   return BigInt(raw);
+}
+
+// ENVIO_HISTORY_START_BLOCK seeds fresh history-lane cursors at a recent block (e.g. 10M blocks behind head)
+// without withholding pre-window launches discovered on-demand when recent/live swaps touch older active tokens.
+export function historyStartBlockFromEnv(env: NodeJS.ProcessEnv = process.env): bigint | null {
+  const raw = env.ENVIO_HISTORY_START_BLOCK;
+  if (raw !== undefined && raw !== '') {
+    if (!/^\d+$/.test(raw)) throw new Error('ENVIO_HISTORY_START_BLOCK must be a block number');
+    return BigInt(raw);
+  }
+  return indexedFromBlockFromEnv(env);
 }
 
 export interface EnvioRawLaunchDbRow {

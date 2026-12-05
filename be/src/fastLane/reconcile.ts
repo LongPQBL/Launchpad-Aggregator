@@ -1,8 +1,8 @@
-import type { Pool } from 'pg';
 import { and, asc, eq } from 'drizzle-orm';
 import type { Database } from '../db/client.js';
 import { fastLaneRows } from '../db/schema.js';
 import { readRawRowByTxLog } from '../envioSync/incrementalPage.js';
+import { isEnvioGraphqlClient, type EnvioReadSource } from '../envioSync/envioGraphql.js';
 import { applyLiveRows, DEFAULT_STREAM_TABLES, type LiveStream } from '../envioSync/incrementalSync.js';
 import { removeLaneTrade } from './store.js';
 import { applyLivePoolEntries } from './poolStore.js';
@@ -41,7 +41,7 @@ const lower = (value: unknown) => String(value).toLowerCase();
  * - Envio has it under another block hash: the lane's copy is deleted and Envio's row is applied in its place — the app's insert ignores a
  *   conflict, so Envio's own pass could not have replaced it.
  */
-export async function reconcileLaneRows(appDb: Database, envioPool: Pool, options: ReconcileOptions): Promise<ReconcileReport> {
+export async function reconcileLaneRows(appDb: Database, envioPool: EnvioReadSource, options: ReconcileOptions): Promise<ReconcileReport> {
   const tables = { ...DEFAULT_STREAM_TABLES, 'v3-pool-swap': 'envio."RawV3Swap"', 'v2-pool-swap': 'envio."RawV2Swap"', ...options.tables };
   const cutoff = new Date(Date.now() - options.olderThanSeconds * 1000);
   const rows = await appDb.select().from(fastLaneRows).where(eq(fastLaneRows.chainId, options.chainId))
@@ -64,11 +64,25 @@ export async function reconcileLaneRows(appDb: Database, envioPool: Pool, option
       const launchResult = stream === 'v3-pool-swap' || stream === 'v2-pool-swap' ? null : await applyLiveRows(appDb, options.chainId, [{ stream, raw: envio }]);
       let poolRaw = envio;
       if (stream === 'v2-pool-swap') {
-        const sync = await envioPool.query(`SELECT "reserve0", "reserve1" FROM envio."RawV2Sync"
-          WHERE "chainId"=$1 AND "pairAddress"=$2 AND "txHash"=$3 AND "logIndex" < $4
-          ORDER BY "logIndex" DESC LIMIT 1`, [options.chainId, String(envio.pairAddress).toLowerCase(), envio.txHash, envio.logIndex]);
-        const pair = sync.rows[0] as { reserve0: string; reserve1: string } | undefined;
-        const sqrt = pair ? v2SqrtPriceX96(BigInt(pair.reserve0), BigInt(pair.reserve1)) : null;
+        let pair: { reserve0: bigint; reserve1: bigint } | null = null;
+        if (isEnvioGraphqlClient(envioPool)) {
+          const syncMap = await envioPool.readV2SyncsBatch('envio."RawV2Sync"', options.chainId, [
+            { pairAddress: String(envio.pairAddress).toLowerCase(), txHash: String(envio.txHash) },
+          ]);
+          const list = syncMap.get(`${String(envio.pairAddress).toLowerCase()}:${String(envio.txHash).toLowerCase()}`) ?? [];
+          const swapLog = Number(envio.logIndex);
+          for (const point of list) {
+            if (point.logIndex < swapLog) pair = { reserve0: point.reserve0, reserve1: point.reserve1 };
+            else break;
+          }
+        } else {
+          const sync = await envioPool.query(`SELECT "reserve0", "reserve1" FROM envio."RawV2Sync"
+            WHERE "chainId"=$1 AND "pairAddress"=$2 AND "txHash"=$3 AND "logIndex" < $4
+            ORDER BY "logIndex" DESC LIMIT 1`, [options.chainId, String(envio.pairAddress).toLowerCase(), envio.txHash, envio.logIndex]);
+          const row0 = sync.rows[0] as { reserve0: string; reserve1: string } | undefined;
+          if (row0) pair = { reserve0: BigInt(row0.reserve0), reserve1: BigInt(row0.reserve1) };
+        }
+        const sqrt = pair ? v2SqrtPriceX96(pair.reserve0, pair.reserve1) : null;
         if (sqrt) poolRaw = { ...envio, sqrtPriceX96: sqrt.toString() };
       }
       const poolResult = (stream === 'v3-pool-swap' || stream === 'v2-pool-swap' || stream === 'v1-swap' || stream === 'v4-swap')

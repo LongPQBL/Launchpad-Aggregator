@@ -4,6 +4,9 @@ import { parseAbi, type Address } from 'viem';
 import { and, eq } from 'drizzle-orm';
 import type { DbOrTx } from '../db/client.js';
 import { launchCurveReserves } from '../db/schema.js';
+import { isEnvioGraphqlClient, type EnvioReadSource } from '../envioSync/envioGraphql.js';
+import { historyStartBlockFromEnv, indexedFromBlockFromEnv } from '../envioSync/envioDb.js';
+import { readRawRowsByTxLogBatch } from '../envioSync/incrementalPage.js';
 import { v2FactoryStateAbi } from '../launchpads/pons/v2/abi.js';
 import { replayCurveEvent, replayCurveBuyback, rewindCurveEvent, rewindCurveBuyback, type CurveReserves } from '../launchpads/pons/v2/curve.js';
 import type { UsdPriceClient } from './usdPricing.js';
@@ -32,8 +35,10 @@ const DEFAULT_TABLES: CurvePricingTables = {
 // A launch whose replay keeps failing (e.g. its Envio raw row is missing) must not occupy a batch
 // slot every tick: with `limit` of them the worker would never reach any other launch. Back off
 // per launch, process-locally (a restart simply retries everything once), doubling up to an hour.
+// During an active v2-curve history backfill gap, use a short 5s retry so newly-bridged curves price immediately.
 const FAILURE_BACKOFF_BASE_MS = 60_000;
 const FAILURE_BACKOFF_MAX_MS = 60 * 60_000;
+const BACKFILL_GAP_RETRY_MS = 5_000;
 const failures = new Map<string, { count: number; retryAt: number }>();
 
 export function __resetCurvePricingBackoffForTests(): void {
@@ -45,7 +50,11 @@ function launchKeyOf(chainId: number, tokenAddress: string): string {
   return `${chainId}:${tokenAddress}`;
 }
 
-function recordFailure(key: string, nowMs: number): void {
+function recordFailure(key: string, nowMs: number, shortRetry = false): void {
+  if (shortRetry) {
+    failures.set(key, { count: 0, retryAt: nowMs + BACKFILL_GAP_RETRY_MS });
+    return;
+  }
   const count = (failures.get(key)?.count ?? 0) + 1;
   failures.set(key, { count, retryAt: nowMs + Math.min(FAILURE_BACKOFF_MAX_MS, FAILURE_BACKOFF_BASE_MS * 2 ** (count - 1)) });
 }
@@ -75,7 +84,7 @@ const RECENT_LAUNCH_BLOCKS = 400_000n; // about 14 hours on a chain with ~8 bloc
 
 // The pass over every launch reads the whole launches and venues tables (seconds of disk on a big database), so once it has found nothing it is
 // not repeated for BACKLOG_RECHECK_MS: a launch that falls behind in the meantime is found by the cheap pass over the newest trades instead.
-const BACKLOG_RECHECK_MS = 5 * 60_000;
+const BACKLOG_RECHECK_MS = 30_000;
 const NEWEST_TRADES_WINDOW = 5_000;
 let backlogEmptyAt: number | null = null;
 
@@ -168,18 +177,25 @@ async function readDueTrades(pool: Pool, chainId: number, tokenAddress: string,
  * Fee and tax of many curve trades in one round trip per database (Envio's raw rows, then the fast lane's copy for any Envio does not have yet).
  * Keys are `txHash:logIndex`, lowercase. A trade missing from both is simply absent from the map.
  */
-async function readFeeTaxBatch(pool: Pool, envioPool: Pool, table: string, chainId: number,
+async function readFeeTaxBatch(pool: Pool, envioPool: EnvioReadSource, table: string, chainId: number,
   trades: readonly { txHash: string; logIndex: number }[]): Promise<Map<string, { feeRaw: bigint; taxRaw: bigint }>> {
   const found = new Map<string, { feeRaw: bigint; taxRaw: bigint }>();
   if (trades.length === 0) return found;
-  const hashes = trades.map((trade) => trade.txHash);
-  const indexes = trades.map((trade) => trade.logIndex);
-  const envio = await envioPool.query(
-    `SELECT "txHash", "logIndex", "feeRaw", "taxRaw" FROM ${table}
-     WHERE "chainId" = $1 AND ("txHash", "logIndex") IN (SELECT * FROM unnest($2::text[], $3::int[]))`,
-    [chainId, hashes, indexes]);
-  for (const row of envio.rows as Record<string, unknown>[]) {
-    found.set(`${String(row.txHash).toLowerCase()}:${Number(row.logIndex)}`, { feeRaw: BigInt(String(row.feeRaw)), taxRaw: BigInt(String(row.taxRaw)) });
+  if (isEnvioGraphqlClient(envioPool)) {
+    const batch = await readRawRowsByTxLogBatch(envioPool, table, chainId, trades);
+    for (const [key, row] of batch) {
+      found.set(key, { feeRaw: BigInt(String(row.feeRaw)), taxRaw: BigInt(String(row.taxRaw)) });
+    }
+  } else {
+    const hashes = trades.map((trade) => trade.txHash);
+    const indexes = trades.map((trade) => trade.logIndex);
+    const envio = await envioPool.query(
+      `SELECT "txHash", "logIndex", "feeRaw", "taxRaw" FROM ${table}
+       WHERE "chainId" = $1 AND ("txHash", "logIndex") IN (SELECT * FROM unnest($2::text[], $3::int[]))`,
+      [chainId, hashes, indexes]);
+    for (const row of envio.rows as Record<string, unknown>[]) {
+      found.set(`${String(row.txHash).toLowerCase()}:${Number(row.logIndex)}`, { feeRaw: BigInt(String(row.feeRaw)), taxRaw: BigInt(String(row.taxRaw)) });
+    }
   }
   const missing = trades.filter((trade) => !found.has(`${trade.txHash.toLowerCase()}:${trade.logIndex}`));
   if (missing.length === 0) return found;
@@ -263,47 +279,94 @@ async function readCurvePhaseAtBlock(client: UsdPriceClient, factoryAddress: str
  *   4. 0-wei match against `virtualQuote` (and `expectedInitialTokenReserve` when known) at t=0.
  * Any violation fails closed so missing or trailing trades never corrupt prices or checkpoints.
  */
+const MIN_PREWINDOW_NONDUST_RAW = 10_000n;
+
+function assertExactCurveStep(
+  before: CurveReserves,
+  trade: DueTrade,
+  feeTax?: { feeRaw: bigint; taxRaw: bigint },
+): void {
+  if (trade.sourceEvent === 'BuybackLocked') {
+    const expectedTokens = (trade.quoteAmountRaw * before.token) / (before.quote + trade.quoteAmountRaw);
+    if (expectedTokens !== trade.tokenAmountRaw) {
+      throw new Error(`Rewound buyback equation mismatch (expected ${expectedTokens}, got ${trade.tokenAmountRaw}) at ${trade.txHash}:${trade.logIndex}`);
+    }
+    return;
+  }
+  if (!feeTax) throw new Error(`Missing raw curve trade row for ${trade.txHash}:${trade.logIndex}`);
+  if (trade.side === 'buy') {
+    const netQuote = trade.quoteAmountRaw - feeTax.feeRaw - feeTax.taxRaw;
+    const expectedTokens = (netQuote * before.token) / (before.quote + netQuote);
+    if (expectedTokens !== trade.tokenAmountRaw) {
+      throw new Error(`Rewound buy equation mismatch (expected ${expectedTokens}, got ${trade.tokenAmountRaw}) at ${trade.txHash}:${trade.logIndex}`);
+    }
+    return;
+  }
+  const grossQuote = trade.quoteAmountRaw + feeTax.feeRaw + feeTax.taxRaw;
+  const expectedGrossQuote = (trade.tokenAmountRaw * before.quote) / (before.token + trade.tokenAmountRaw);
+  if (expectedGrossQuote !== grossQuote) {
+    throw new Error(`Rewound sell equation mismatch (expected ${expectedGrossQuote}, got ${grossQuote}) at ${trade.txHash}:${trade.logIndex}`);
+  }
+}
+
 export async function priceActiveCurveFromLatestReserves(
   client: UsdPriceClient,
   launch: Pick<DueLaunch, 'curveAddress' | 'tokenDecimals' | 'quoteAssetDecimals'> & Partial<Pick<DueLaunch, 'factoryAddress' | 'tokenAddress'>>,
   dueTrades: readonly DueTrade[],
   feeTaxByTrade: ReadonlyMap<string, { feeRaw: bigint; taxRaw: bigint }>,
   expectedInitialTokenReserve?: bigint,
+  options: { preWindow?: boolean } = {},
 ): Promise<{ anchorBlock: bigint; reserves: CurveReserves; updates: { txHash: string; logIndex: number; priceNumeratorRaw: string; priceDenominatorRaw: string }[] }> {
   if (dueTrades.length === 0) throw new Error('Cannot rewind empty trade list');
   if (!client.getBlockNumber) throw new Error('Historical state unavailable and RPC client lacks getBlockNumber()');
-  const currentBlock = await client.getBlockNumber();
   const last = dueTrades[dueTrades.length - 1]!;
-  if (last.blockNumber > currentBlock) {
-    throw new Error(`Latest trade block ${last.blockNumber} is ahead of RPC head ${currentBlock}`);
-  }
-  const [quoteReserve, tokenReserve, realQuoteReserve, phase] = await Promise.all([
-    readCurveState(client, launch.curveAddress, 'quoteReserve', currentBlock),
-    readCurveState(client, launch.curveAddress, 'tokenReserve', currentBlock),
-    readCurveState(client, launch.curveAddress, 'realQuoteReserve', currentBlock),
+  // Anchor at last.blockNumber FIRST when RPC state is still retained (zero trailing-trade race against newer blocks);
+  // fall back to RPC head `currentBlock` only if `last.blockNumber` was pruned.
+  const readAnchor = async (blockNumber: bigint) => Promise.all([
+    readCurveState(client, launch.curveAddress, 'quoteReserve', blockNumber),
+    readCurveState(client, launch.curveAddress, 'tokenReserve', blockNumber),
+    readCurveState(client, launch.curveAddress, 'realQuoteReserve', blockNumber),
     launch.factoryAddress && launch.tokenAddress
-      ? readCurvePhaseAtBlock(client, launch.factoryAddress, launch.tokenAddress, currentBlock)
+      ? readCurvePhaseAtBlock(client, launch.factoryAddress, launch.tokenAddress, blockNumber)
       : Promise.resolve(null),
   ]);
+  let anchorBlock = last.blockNumber;
+  let quoteReserve: bigint | null;
+  let tokenReserve: bigint | null;
+  let realQuoteReserve: bigint | null;
+  let phase: number | null;
+  try {
+    [quoteReserve, tokenReserve, realQuoteReserve, phase] = await readAnchor(anchorBlock);
+  } catch (error) {
+    if (!isHistoricalStateUnavailable(error)) throw error;
+    const currentBlock = await client.getBlockNumber();
+    if (last.blockNumber > currentBlock) {
+      throw new Error(`Latest trade block ${last.blockNumber} is ahead of RPC head ${currentBlock}`, { cause: error });
+    }
+    anchorBlock = currentBlock;
+    [quoteReserve, tokenReserve, realQuoteReserve, phase] = await readAnchor(anchorBlock);
+  }
   if (phase !== null && phase !== 0) {
-    throw new Error(`Curve phase ${phase} at block ${currentBlock} is no longer active`);
+    throw new Error(`Curve phase ${phase} at block ${anchorBlock} is no longer active`);
   }
   if (quoteReserve === null || tokenReserve === null || realQuoteReserve === null
     || quoteReserve <= 0n || quoteReserve < realQuoteReserve || tokenReserve <= 0n) {
-    throw new Error(`Current curve reserves unavailable at block ${currentBlock}`);
+    throw new Error(`Current curve reserves unavailable at block ${anchorBlock}`);
   }
   const virtualQuote = quoteReserve - realQuoteReserve;
   const finalReserves: CurveReserves = { quote: quoteReserve, token: tokenReserve };
   const updates = new Array<{ txHash: string; logIndex: number; priceNumeratorRaw: string; priceDenominatorRaw: string }>(dueTrades.length);
   let cursor: CurveReserves = finalReserves;
+  let hasNonDustTrade = false;
   for (let i = dueTrades.length - 1; i >= 0; i -= 1) {
     const trade = dueTrades[i]!;
     const afterReserves = cursor;
     updates[i] = { txHash: trade.txHash, logIndex: trade.logIndex, ...priceFromReserves(afterReserves, launch.tokenDecimals, launch.quoteAssetDecimals) };
+    let feeTax: { feeRaw: bigint; taxRaw: bigint } | undefined;
     if (trade.sourceEvent === 'BuybackLocked') {
       cursor = rewindCurveBuyback(afterReserves, { quoteSpentRaw: trade.quoteAmountRaw, tokensLockedRaw: trade.tokenAmountRaw });
     } else {
-      const feeTax = feeTaxByTrade.get(`${trade.txHash.toLowerCase()}:${trade.logIndex}`);
+      feeTax = feeTaxByTrade.get(`${trade.txHash.toLowerCase()}:${trade.logIndex}`);
       if (!feeTax) throw new Error(`Missing raw curve trade row for ${trade.txHash}:${trade.logIndex}`);
       cursor = rewindCurveEvent(afterReserves, {
         side: trade.side as 'buy' | 'sell',
@@ -316,14 +379,29 @@ export async function priceActiveCurveFromLatestReserves(
     if (afterReserves.quote * afterReserves.token < cursor.quote * cursor.token) {
       throw new Error(`Rewound invariant k increased (${cursor.quote * cursor.token} > ${afterReserves.quote * afterReserves.token}) at trade ${trade.txHash}:${trade.logIndex}`);
     }
+    if (options.preWindow) {
+      assertExactCurveStep(cursor, trade, feeTax);
+      if (trade.quoteAmountRaw >= MIN_PREWINDOW_NONDUST_RAW && trade.tokenAmountRaw >= MIN_PREWINDOW_NONDUST_RAW) {
+        hasNonDustTrade = true;
+      }
+    }
   }
-  if (cursor.quote !== virtualQuote) {
-    throw new Error(`Rewound initial quote reserve ${cursor.quote} differs from virtual quote ${virtualQuote} at block ${currentBlock}: a trade is missing`);
+  if (options.preWindow) {
+    if (!hasNonDustTrade) {
+      throw new Error(`Pre-window curve rewind lacks a non-dust trade to verify reserves at block ${anchorBlock}`);
+    }
+    if (cursor.quote < virtualQuote || cursor.token <= 0n) {
+      throw new Error(`Pre-window rewound reserves invalid (${cursor.quote}, ${cursor.token}) at block ${anchorBlock}`);
+    }
+  } else {
+    if (cursor.quote !== virtualQuote) {
+      throw new Error(`Rewound initial quote reserve ${cursor.quote} differs from virtual quote ${virtualQuote} at block ${anchorBlock}: a trade is missing`);
+    }
+    if (expectedInitialTokenReserve !== undefined && cursor.token !== expectedInitialTokenReserve) {
+      throw new Error(`Rewound initial token reserve ${cursor.token} differs from launch supply ${expectedInitialTokenReserve} at block ${anchorBlock}: a trade is missing`);
+    }
   }
-  if (expectedInitialTokenReserve !== undefined && cursor.token !== expectedInitialTokenReserve) {
-    throw new Error(`Rewound initial token reserve ${cursor.token} differs from launch supply ${expectedInitialTokenReserve} at block ${currentBlock}: a trade is missing`);
-  }
-  return { anchorBlock: currentBlock, reserves: finalReserves, updates };
+  return { anchorBlock, reserves: finalReserves, updates };
 }
 
 async function readCurveState(client: UsdPriceClient, curve: string, functionName: 'quoteReserve' | 'tokenReserve' | 'realQuoteReserve',
@@ -377,9 +455,23 @@ function priceFromReserves(reserves: CurveReserves, tokenDecimals: number, quote
 // to price them — no per-trade RPC call. The only RPC call is totalSupply() when a launch's
 // checkpoint doesn't exist yet, because every V2 curve starts with the full supply and 0 quote
 // (verified live against an active and a graduated launch; see the 2026-10-06 plan).
-export async function applyCurvePricingOnce(pool: Pool, envioPool: Pool, client: UsdPriceClient, limit: number,
+export async function applyCurvePricingOnce(pool: Pool, envioPool: EnvioReadSource, client: UsdPriceClient, limit: number,
   now: Date, tables: CurvePricingTables = DEFAULT_TABLES, concurrency = 1): Promise<{ processed: number; pricedTrades: number; failed: number }> {
   const due = await findDueLaunches(pool, limit, backedOffKeys(now.getTime()));
+  // Detect whether `v2-curve` history backfill still lags behind `tail` so temporary gap failures get a 5s retry instead of 60m backoff.
+  const backfillGapChains = new Set<number>();
+  if (due.length > 0) {
+    try {
+      const gapRows = await pool.query(`
+        SELECT h.chain_id
+        FROM envio_sync_cursors h
+        JOIN envio_sync_cursors t ON t.chain_id = h.chain_id AND t.stream = h.stream AND t.lane = 'tail'
+        WHERE h.stream = 'v2-curve' AND h.lane = 'history'
+          AND coalesce(h.processed_watermark, -1) < coalesce(t.processed_watermark, 0) - 500
+      `);
+      for (const r of gapRows.rows) backfillGapChains.add(Number(r.chain_id));
+    } catch { /* table may not exist in isolated unit tests; fall back to normal backoff */ }
+  }
   let pricedTrades = 0;
   let failed = 0;
   // Launches are independent (own trades, own checkpoint) and each one waits on several archive RPC reads, so they run side by side.
@@ -393,9 +485,15 @@ export async function applyCurvePricingOnce(pool: Pool, envioPool: Pool, client:
       let useLatestAnchor = false;
       let anchorBlock: bigint | null = null;
       let launchInitialSupply: bigint | undefined;
+      const historyStart = historyStartBlockFromEnv();
+      const isPreWindow = historyStart !== null && indexedFromBlockFromEnv() === null && launch.launchBlock < historyStart;
       const sweepBlock = checkpoint ? null : await readSweepBlock(pool, launch.chainId, launch.tokenAddress);
       if (checkpoint) {
         reserves = checkpoint.reserves; afterBlock = checkpoint.lastBlockNumber; afterLogIndex = checkpoint.lastLogIndex;
+      } else if (isPreWindow && sweepBlock === null && client.getBlockNumber) {
+        afterBlock = 0n; afterLogIndex = -1; fromScratch = true;
+        useLatestAnchor = true;
+        reserves = { quote: 0n, token: 0n };
       } else {
         afterBlock = 0n; afterLogIndex = -1; fromScratch = true;
         try {
@@ -424,7 +522,7 @@ export async function applyCurvePricingOnce(pool: Pool, envioPool: Pool, client:
       let updates: { txHash: string; logIndex: number; priceNumeratorRaw: string; priceDenominatorRaw: string }[] = [];
       const last = dueTrades[dueTrades.length - 1]!;
       if (useLatestAnchor) {
-        const anchored = await priceActiveCurveFromLatestReserves(client, launch, dueTrades, feeTaxByTrade);
+        const anchored = await priceActiveCurveFromLatestReserves(client, launch, dueTrades, feeTaxByTrade, undefined, { preWindow: isPreWindow });
         anchorBlock = anchored.anchorBlock;
         reserves = anchored.reserves;
         updates = anchored.updates;
@@ -489,8 +587,9 @@ export async function applyCurvePricingOnce(pool: Pool, envioPool: Pool, client:
              AND (t.block_number, t.log_index) <= ($3, $4) AND t.price_numerator_raw IS NULL LIMIT 1`,
           [launch.chainId, launch.tokenAddress, missedCheckBlock.toString(), missedCheckLogIndex]);
         if (missed.rows.length > 0) {
+          // Roll back stale trade prices BEFORE dropping the checkpoint so wrong prices are never committed.
+          await dbClient.query('ROLLBACK');
           await dbClient.query(`DELETE FROM launch_curve_reserves WHERE chain_id = $1 AND token_address = $2`, [launch.chainId, launch.tokenAddress]);
-          await dbClient.query('COMMIT');
           return;
         }
         await dbClient.query(
@@ -519,7 +618,7 @@ export async function applyCurvePricingOnce(pool: Pool, envioPool: Pool, client:
       // One launch's bad data (or a transient RPC failure for its first totalSupply read) must not
       // block the rest of the batch: back it off and retry later.
       failed += 1;
-      recordFailure(launchKeyOf(launch.chainId, launch.tokenAddress), now.getTime());
+      recordFailure(launchKeyOf(launch.chainId, launch.tokenAddress), now.getTime(), backfillGapChains.has(launch.chainId));
       console.error(`Curve pricing failed for ${launch.chainId}:${launch.tokenAddress}:`, error instanceof Error ? error.message : error);
     }
   });

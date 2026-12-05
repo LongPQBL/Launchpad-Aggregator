@@ -40,10 +40,16 @@ export function LaunchDetail({ detail, transactions, candles, pools, v4Pool = nu
   const explorerBase = chainExplorerBase(detail.chainId);
 
   const v4Venue = detail.officialVenues.find((venue) => venue.kind === 'v4_pool');
-  // be/src/api/store.ts's listTransactions orders newest-first; take the earliest V4 trade in the
-  // loaded page (the one closest to the curve→V4 transition), not the first array element.
-  const v4TradeTimestamps = v4Venue
-    ? transactions?.items.filter((row) => row.source === 'official' && row.venueId === v4Venue.id).map((row) => row.timestamp)
+  const curveVenue = detail.officialVenues.find((venue) => venue.kind === 'curve');
+  // be/src/api/store.ts's listTransactions orders newest-first. Only when all trades fit on page 1
+  // (nextCursor === null) OR a curve trade is also present on this page is the earliest V4 trade on
+  // the page genuinely the first V4 trade — otherwise for busy tokens (e.g. 26k+ trades) it would
+  // wrongly point at the 50th-newest trade from minutes ago as "First V4 trade".
+  const pageReachesV4Start = transactions !== null
+    && (transactions.nextCursor === null
+      || (curveVenue !== undefined && transactions.items.some((row) => row.source === 'official' && row.venueId === curveVenue.id)));
+  const v4TradeTimestamps = v4Venue && pageReachesV4Start
+    ? transactions.items.filter((row) => row.source === 'official' && row.venueId === v4Venue.id).map((row) => row.timestamp)
     : undefined;
   const graduationTime = v4TradeTimestamps && v4TradeTimestamps.length > 0 ? Math.min(...v4TradeTimestamps) : null;
 

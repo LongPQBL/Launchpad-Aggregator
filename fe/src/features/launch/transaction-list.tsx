@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { displaySymbol, formatActivityKind, formatAmount, formatSide, formatUsdAmount } from '@/api/format';
 import { getLaunchTransactions, type OfficialVenue, type Transaction } from '@/api/client';
+import { knownQuoteAsset } from '@/api/quote-logo';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { TokenLogo } from '@/features/launches/token-logo';
 import { SIDE_OPTIONS, TypeFilter, type SideFilter } from '@/features/transactions/type-filter';
@@ -40,8 +41,6 @@ function TransactionRowsSkeleton({ count }: { count: number }) {
   ));
 }
 
-const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
-
 function shortAddress(address: string): string {
   return `${address.slice(0, 6)}…${address.slice(-4)}`;
 }
@@ -50,14 +49,26 @@ function shortAddress(address: string): string {
 // convention fe/src/features/pools/pool-list.tsx already uses: ETH for the zero address, otherwise
 // a truncated address. The official venue's own quote asset DOES have a real resolved symbol
 // (quoteAsset.symbol, from core-metadata enrichment), so that row type stays more precise.
-function quoteLabel(row: Transaction, launchQuoteAsset: { address: string; symbol: string | null }): string {
+function quoteLabel(row: Transaction, launchQuoteAsset: { address: string; symbol: string | null }, chainId?: number): string {
   if (row.quoteAssetAddress === launchQuoteAsset.address) return displaySymbol(launchQuoteAsset.symbol);
-  if (row.quoteAssetAddress === ZERO_ADDRESS) return 'ETH';
-  return row.quoteAssetAddress ? shortAddress(row.quoteAssetAddress) : '—';
+  if (row.quoteAssetAddress) {
+    const known = knownQuoteAsset(chainId, row.quoteAssetAddress);
+    if (known) return known.symbol;
+    return shortAddress(row.quoteAssetAddress);
+  }
+  return '—';
 }
 
-function quoteLabelIsAddress(row: Transaction, launchQuoteAsset: { address: string; symbol: string | null }): boolean {
-  return Boolean(row.quoteAssetAddress && row.quoteAssetAddress !== launchQuoteAsset.address && row.quoteAssetAddress !== ZERO_ADDRESS);
+function quoteLogo(row: Transaction, chainId?: number): string | null {
+  return row.quoteAssetAddress ? (knownQuoteAsset(chainId, row.quoteAssetAddress)?.logoUri ?? null) : null;
+}
+
+function quoteLabelIsAddress(row: Transaction, launchQuoteAsset: { address: string; symbol: string | null }, chainId?: number): boolean {
+  return Boolean(
+    row.quoteAssetAddress
+    && row.quoteAssetAddress !== launchQuoteAsset.address
+    && !knownQuoteAsset(chainId, row.quoteAssetAddress),
+  );
 }
 
 export function TransactionList({ transactions, tokenSymbol, quoteAsset, explorerBase, chainId, tokenAddress, nextCursor: initialCursor, venue }: TransactionListProps) {
@@ -162,8 +173,8 @@ export function TransactionList({ transactions, tokenSymbol, quoteAsset, explore
               <TableCell className="text-right text-base tabular-nums">{formatAmount(row.tokenAmount)}</TableCell>
               <TableCell className="text-right text-base tabular-nums">
                 <span className="inline-flex items-center justify-end gap-1">
-                  {formatAmount(row.quoteAmount)} <span className={quoteLabelIsAddress(row, quoteAsset) ? 'cursor-pointer' : undefined}>{quoteLabel(row, quoteAsset)}</span>
-                  <TokenLogo logoUri={null} symbol={quoteLabel(row, quoteAsset)} chainId={chainId} size="transaction" />
+                  {formatAmount(row.quoteAmount)} <span className={quoteLabelIsAddress(row, quoteAsset, chainId) ? 'cursor-pointer' : undefined}>{quoteLabel(row, quoteAsset, chainId)}</span>
+                  <TokenLogo logoUri={quoteLogo(row, chainId)} symbol={quoteLabel(row, quoteAsset, chainId)} chainId={chainId} size="transaction" />
                 </span>
               </TableCell>
               <TableCell

@@ -8,6 +8,7 @@ import { installConsoleRedaction, installFatalErrorHandlers, redactError, redact
 import { reconcileLaneRows } from '../fastLane/reconcile.js';
 import { socketWatchdogVerdict } from '../fastLane/watchdog.js';
 import { readEnvioProgress } from '../envioSync/envioDb.js';
+import { EnvioGraphqlClient, type EnvioReadSource } from '../envioSync/envioGraphql.js';
 import { createGovernor, readEnvioLagBlocks } from '../fastLane/governor.js';
 import { createOracleRounds } from '../fastLane/oracleRounds.js';
 
@@ -42,7 +43,7 @@ function redactFields(fields: Record<string, unknown>): Record<string, unknown> 
 }
 let pool: ReturnType<typeof createDatabase>['pool'];
 let lane: ReturnType<typeof createFastLane>;
-let envioPool: Pool | null = null;
+let envioPool: EnvioReadSource | null = null;
 let running = false;
 let stopOracle: () => void = () => {};
 const timers: ReturnType<typeof setInterval>[] = [];
@@ -145,11 +146,14 @@ try {
   }, WATCHDOG_EVERY_MS));
 
   // Removes lane trades from blocks Envio no longer has, which a dropped `removed` notice and the repair window can both miss.
+  const envioGraphqlUrl = process.env.ENVIO_GRAPHQL_URL;
   const envioDatabaseUrl = process.env.ENVIO_DATABASE_URL;
-  if (!envioDatabaseUrl) {
-    console.warn(stamp(), 'ENVIO_DATABASE_URL is not set: fast lane reconcile is off');
+  if (!envioGraphqlUrl && !envioDatabaseUrl) {
+    console.warn(stamp(), 'ENVIO_GRAPHQL_URL / ENVIO_DATABASE_URL is not set: fast lane reconcile is off');
   } else {
-    const envio = new Pool({ connectionString: envioDatabaseUrl });
+    const envio: EnvioReadSource = envioGraphqlUrl
+      ? new EnvioGraphqlClient({ endpoint: envioGraphqlUrl, token: process.env.ENVIO_GRAPHQL_TOKEN || undefined })
+      : new Pool({ connectionString: envioDatabaseUrl });
     envioPool = envio;
     const olderThanSeconds = Number(process.env.FAST_LANE_RECONCILE_MIN_AGE_SECONDS ?? 300);
     let reconciling = false;

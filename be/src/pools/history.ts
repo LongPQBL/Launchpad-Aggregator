@@ -1,7 +1,7 @@
 import type { Pool } from 'pg';
 import { resolveVerifiedFeed } from '../market/quotePricing/feedRegistry.js';
 import type { UsdPriceClient } from '../market/usdPricing.js';
-import { assetDecimals, type PoolKey } from './stats.js';
+import { assetDecimals, readIndexedFromTimestamp, type PoolKey } from './stats.js';
 import { isRollupBackfilled } from '../charts/rollupState.js';
 import { TVL_BUCKET_INTERVALS } from './tvlSnapshots.js';
 import { readCurrentPoolTvl, type CatalogRow } from './tvlCapture.js';
@@ -58,15 +58,22 @@ export async function readPoolHistory(pool: Pool, key: PoolKey, options: { inter
   if (!Number.isSafeInteger(options.buckets) || options.buckets < 1 || options.buckets > MAX_HISTORY_BUCKETS) throw new Error('Invalid pool history window');
   if (!Number.isSafeInteger(options.asOf) || options.asOf < 0) throw new Error('Invalid pool history time');
   const poolId = key.poolId.toLowerCase();
-  const found = await pool.query('SELECT chain_id, protocol, pool_id, currency0, currency1, fee, tick_spacing, hooks, coverage_status FROM pool_catalog WHERE chain_id=$1 AND protocol=$2 AND pool_id=$3 AND verified=true',
+  const found = await pool.query('SELECT chain_id, protocol, pool_id, currency0, currency1, fee, tick_spacing, hooks, block_number, coverage_status FROM pool_catalog WHERE chain_id=$1 AND protocol=$2 AND pool_id=$3 AND verified=true',
     [key.chainId, key.protocol, poolId]);
-  const catalog = found.rows[0] as (CatalogRow & { coverage_status: string }) | undefined;
+  const catalog = found.rows[0] as (CatalogRow & { block_number: string | number; coverage_status: string }) | undefined;
   if (!catalog) throw new Error('Pool not found');
   // Until the backfill has covered history, a bucket without a row may just be unprocessed — not a real zero.
-  const complete = catalog.coverage_status === 'caught_up' && await isRollupBackfilled(pool, 'pool_volume');
+  const baseComplete = catalog.coverage_status === 'caught_up' && await isRollupBackfilled(pool, 'pool_volume');
+  const indexedFrom = (await pool.query('SELECT indexed_from_block FROM envio_chain_progress WHERE chain_id=$1', [key.chainId])).rows[0]?.indexed_from_block;
+  const isPreWindowPool = indexedFrom !== null && indexedFrom !== undefined
+    && BigInt(String(catalog.block_number)) < BigInt(String(indexedFrom));
+  const indexedFromTs = isPreWindowPool
+    ? await readIndexedFromTimestamp(key.chainId, BigInt(String(indexedFrom)), options.rpcClient)
+    : null;
 
   const lastDay = Math.floor(options.asOf / step) * step;
   const firstDay = lastDay - (options.buckets - 1) * step;
+  const complete = baseComplete && (!isPreWindowPool || (indexedFromTs !== null && firstDay > indexedFromTs));
 
   const priced = await pickPricedSide(pool, key.chainId, catalog, options.rpcClient);
 
@@ -144,11 +151,15 @@ export async function readPoolHistory(pool: Pool, key: PoolKey, options: { inter
   const items: PoolDayHistory[] = [];
   for (let day = firstDay; day <= lastDay; day += step) {
     const volume = volumeByDay.get(day);
+    // For a pre-window pool, any bucket starting at or before `indexedFromTs` overlaps unindexed history
+    // (including the bucket straddling `indexedFromTs`), so its volume must be withheld rather than truncated or zeroed.
+    const bucketPreWindow = isPreWindowPool && (indexedFromTs === null || day <= indexedFromTs);
+    const bucketComplete = baseComplete && !bucketPreWindow;
     items.push({
       day,
       tradeCount: volume?.tradeCount ?? 0,
-      // A day with no swaps is a real $0 only when the pool is fully indexed; otherwise it is just unknown.
-      volumeUsd: volume ? volume.volumeUsd : complete ? '0' : null,
+      // A day with no swaps is a real $0 only when that bucket is fully indexed; otherwise it is just unknown.
+      volumeUsd: bucketPreWindow ? null : volume ? volume.volumeUsd : bucketComplete ? '0' : null,
       tvlUsd: tvlByDay.get(day) ?? null,
     });
   }

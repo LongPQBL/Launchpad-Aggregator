@@ -1,6 +1,7 @@
-import type { Pool } from 'pg';
 import type { Address } from 'viem';
 import type { Database } from '../../db/client.js';
+import type { EnvioReadSource } from '../../envioSync/envioGraphql.js';
+import { mapWithConcurrency } from '../../indexer/concurrency.js';
 import { readV1CoreMetadataOutcomes, readV2CoreMetadataOutcomes } from './coreMetadata.js';
 import { readExtendedTokenMetadataOutcomes, readLaunchTimestamp,
   type BlockReadClient, type ExtendedMetadataReadClient, type ReadOutcome } from './extendedMetadata.js';
@@ -25,7 +26,7 @@ interface MetadataEnrichmentReport {
 }
 
 export async function enrichMetadataOnce(
-  db: Database, envioPool: Pool, client: ExtendedMetadataReadClient & BlockReadClient & V1ReadClient & V2QuoteClient,
+  db: Database, envioPool: EnvioReadSource, client: ExtendedMetadataReadClient & BlockReadClient & V1ReadClient & V2QuoteClient,
   now: Date, limit = 10,
 ): Promise<MetadataEnrichmentReport> {
   const claims = await claimDueMetadataLaunches(db, now, limit, 600_000);
@@ -33,7 +34,8 @@ export async function enrichMetadataOnce(
   let pending = 0;
   let transportFailures = 0;
   let unknownFailures = 0;
-  for (const claim of claims) {
+  const concurrency = Math.max(1, Math.min(8, Number(process.env.METADATA_ENRICHMENT_CONCURRENCY ?? 6)));
+  await mapWithConcurrency(claims, concurrency, async (claim) => {
     // Core metadata (name/symbol/decimals; V1 graduation; V2 unknown quote asset) is read and saved
     // FIRST, before extended fields — see finishCoreMetadataLaunch's own comment for why the order
     // matters (it never clears the shared lease; finishMetadataLaunch below always does).
@@ -83,12 +85,12 @@ export async function enrichMetadataOnce(
       || (claim.timestampReadState === 'pending' && results.timestamp.state === 'pending');
     if (stillPending) pending++;
     else completed++;
-  }
+  });
   return { claimed: claims.length, completed, pending, transportFailures, unknownFailures };
 }
 
 export async function enrichMetadataSafely(
-  db: Database, envioPool: Pool, client: ExtendedMetadataReadClient & BlockReadClient, now: Date,
+  db: Database, envioPool: EnvioReadSource, client: ExtendedMetadataReadClient & BlockReadClient, now: Date,
   log: (event: { kind: string; claimed?: number; completed?: number; pending?: number;
     transportFailures?: number; unknownFailures?: number }) => void,
   limit = 10,
@@ -102,17 +104,27 @@ export async function enrichMetadataSafely(
   }
 }
 
-export function startMetadataEnrichmentLoop(run: () => Promise<void>): { stop(): Promise<void> } {
+export function startMetadataEnrichmentLoop(run: () => Promise<void>): { trigger(): void; stop(): Promise<void> } {
   let stopped = false;
   let active: Promise<void> | null = null;
-  const tick = () => {
-    if (stopped || active) return;
+  let pendingTrigger = false;
+  const tick = (queueIfBusy = false) => {
+    if (stopped) return;
+    if (active) {
+      if (queueIfBusy) pendingTrigger = true;
+      return;
+    }
+    pendingTrigger = false;
     active = Promise.resolve().then(run).catch(() => { /* caller uses enrichMetadataSafely */ })
-      .finally(() => { active = null; });
+      .finally(() => {
+        active = null;
+        if (pendingTrigger && !stopped) tick(false);
+      });
   };
-  const interval = setInterval(tick, Number(process.env.METADATA_ENRICHMENT_TICK_MS ?? 60_000));
-  tick();
+  const interval = setInterval(() => tick(false), Number(process.env.METADATA_ENRICHMENT_TICK_MS ?? 60_000));
+  tick(false);
   return {
+    trigger: () => tick(true),
     async stop() {
       stopped = true;
       clearInterval(interval);

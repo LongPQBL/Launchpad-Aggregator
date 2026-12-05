@@ -1,6 +1,7 @@
 import type { Pool } from 'pg';
 import { and, eq, inArray, isNull, gte, lte, sql } from 'drizzle-orm';
 import type { Database, DbOrTx } from '../db/client.js';
+import type { EnvioReadSource } from './envioGraphql.js';
 import { launches, venues, trades, lifecycleTransitions, envioRepairState } from '../db/schema.js';
 import { getPonsFactorySources } from '../launchpads/pons/sourceRegistry.js';
 import { readRawWindowKeys, type CanonicalEventKey } from './incrementalPage.js';
@@ -141,7 +142,7 @@ async function rewindStreamCursors(tx: DbOrTx, chainId: number, stream: Stream, 
  * Old-indexer rows (non-null sourceLogId) are never touched. Runs as one transaction across all
  * streams in dependency order.
  */
-export async function repairEnvioWindow(envioPool: Pool, appDb: Database, input: RepairInput): Promise<RepairReport> {
+export async function repairEnvioWindow(envioPool: EnvioReadSource, appDb: Database, input: RepairInput): Promise<RepairReport> {
   const tables = { ...DEFAULT_STREAM_TABLES, ...input.tables };
   const windowStart = input.fence > input.depth ? input.fence - input.depth : 0n;
   const changed = new Map<string, { chainId: number; tokenAddress: string }>();
@@ -152,32 +153,41 @@ export async function repairEnvioWindow(envioPool: Pool, appDb: Database, input:
   // re-read or re-applied — a permanent loss, not a delay (final review, Important 7).
   const cascadeRewind = new Set<Stream>();
 
+  // Prefetch all 7 canonical Envio key windows BEFORE opening the app-DB transaction so WAN
+  // GraphQL pagination and 429 retries never hold Postgres row locks.
+  const [v1LaunchKeys, v1SwapKeys, v2LaunchKeys, v2CurveKeys, v2BuybackKeys, v2LifecycleKeys, v4SwapKeys] = await Promise.all([
+    readRawWindowKeys(envioPool, tables['v1-launch'], input.chainId, windowStart, input.fence),
+    readRawWindowKeys(envioPool, tables['v1-swap'], input.chainId, windowStart, input.fence),
+    readRawWindowKeys(envioPool, tables['v2-launch'], input.chainId, windowStart, input.fence),
+    readRawWindowKeys(envioPool, tables['v2-curve'], input.chainId, windowStart, input.fence),
+    readRawWindowKeys(envioPool, tables['v2-buyback'], input.chainId, windowStart, input.fence),
+    readRawWindowKeys(envioPool, tables['v2-lifecycle'], input.chainId, windowStart, input.fence),
+    readRawWindowKeys(envioPool, tables['v4-swap'], input.chainId, windowStart, input.fence),
+  ]);
+
   await appDb.transaction(async (tx) => {
     let removedLifecycleTokens: string[] = [];
     for (const stream of STREAM_ORDER) {
       let staleTokens: string[] = [];
       switch (stream) {
         case 'v1-launch': {
-          const envioKeys = await readRawWindowKeys(envioPool, tables['v1-launch'], input.chainId, windowStart, input.fence);
           const appRows = await appLaunchWindow(tx, input.chainId, v1SourceIds, windowStart);
-          const stale = staleAppRows(envioKeys, appRows);
+          const stale = staleAppRows(v1LaunchKeys, appRows);
           await deleteLaunches(tx, input.chainId, stale.map((row) => row.tokenAddress));
           staleTokens = stale.map((row) => row.tokenAddress);
           if (staleTokens.length > 0) cascadeRewind.add('v1-swap');
           break;
         }
         case 'v1-swap': {
-          const envioKeys = await readRawWindowKeys(envioPool, tables['v1-swap'], input.chainId, windowStart, input.fence);
           const appRows = await appTradeWindow(tx, input.chainId, ['v3_pool'], ['Swap'], windowStart, input.fence);
-          const stale = staleAppRows(envioKeys, appRows);
+          const stale = staleAppRows(v1SwapKeys, appRows);
           await deleteTrades(tx, input.chainId, stale);
           staleTokens = stale.map((row) => row.tokenAddress);
           break;
         }
         case 'v2-launch': {
-          const envioKeys = await readRawWindowKeys(envioPool, tables['v2-launch'], input.chainId, windowStart, input.fence);
           const appRows = await appLaunchWindow(tx, input.chainId, [v2Factory.id], windowStart);
-          const stale = staleAppRows(envioKeys, appRows);
+          const stale = staleAppRows(v2LaunchKeys, appRows);
           await deleteLaunches(tx, input.chainId, stale.map((row) => row.tokenAddress));
           staleTokens = stale.map((row) => row.tokenAddress);
           if (staleTokens.length > 0) {
@@ -188,7 +198,7 @@ export async function repairEnvioWindow(envioPool: Pool, appDb: Database, input:
         case 'v2-curve':
         case 'v2-buyback': {
           const sourceEvents = stream === 'v2-curve' ? ['CurveBuy', 'CurveSell'] : ['BuybackLocked'];
-          const envioKeys = await readRawWindowKeys(envioPool, tables[stream], input.chainId, windowStart, input.fence);
+          const envioKeys = stream === 'v2-curve' ? v2CurveKeys : v2BuybackKeys;
           const appRows = await appTradeWindow(tx, input.chainId, ['curve'], sourceEvents, windowStart, input.fence);
           const stale = staleAppRows(envioKeys, appRows);
           await deleteTrades(tx, input.chainId, stale);
@@ -196,9 +206,8 @@ export async function repairEnvioWindow(envioPool: Pool, appDb: Database, input:
           break;
         }
         case 'v2-lifecycle': {
-          const envioKeys = await readRawWindowKeys(envioPool, tables['v2-lifecycle'], input.chainId, windowStart, input.fence);
           const appRows = await appLifecycleWindow(tx, input.chainId, windowStart);
-          const stale = staleAppRows(envioKeys, appRows);
+          const stale = staleAppRows(v2LifecycleKeys, appRows);
           await deleteLifecycleTransitions(tx, input.chainId, stale);
           staleTokens = stale.map((row) => row.tokenAddress);
           removedLifecycleTokens = staleTokens;
@@ -210,9 +219,8 @@ export async function repairEnvioWindow(envioPool: Pool, appDb: Database, input:
           break;
         }
         case 'v4-swap': {
-          const envioKeys = await readRawWindowKeys(envioPool, tables['v4-swap'], input.chainId, windowStart, input.fence);
           const appRows = await appTradeWindow(tx, input.chainId, ['v4_pool'], ['Swap'], windowStart, input.fence);
-          const stale = staleAppRows(envioKeys, appRows);
+          const stale = staleAppRows(v4SwapKeys, appRows);
           await deleteTrades(tx, input.chainId, stale);
           staleTokens = stale.map((row) => row.tokenAddress);
           break;

@@ -55,16 +55,21 @@ export function OfficialPriceChart({
 }) {
   const [hover, setHover] = useState<OfficialChartHoverPoint | null>(null);
   const [visibleRange, setVisibleRange] = useState<OfficialChartRange | null>(null);
+  const [liveClose, setLiveClose] = useState<{ close: string; currency: 'quote' | 'usd'; forPriceText: string } | null>(null);
   const change = visibleRange === null ? null : rangeChangePercent(visibleRange.startClose, hover?.close ?? visibleRange.latestClose);
   const hoverText = hover === null
     ? null
     : hover.currency === 'usd' ? formatUsdPrice(String(hover.close)) : formatPrice(String(hover.close), quoteSymbol);
+  const activeLiveClose = liveClose && liveClose.forPriceText === priceText && liveClose.currency === currency ? liveClose : null;
+  const liveText = activeLiveClose === null
+    ? null
+    : activeLiveClose.currency === 'usd' ? formatUsdPrice(activeLiveClose.close) : formatPrice(activeLiveClose.close, quoteSymbol);
 
   return (
     <div>
       <p data-testid="official-price" className="mb-2 text-2xl tabular-nums">
-        <RollingText text={hoverText ?? priceText} value={hover?.close ?? priceValue} />
-        {hover === null && priceStale && <span className="ml-2 text-xs text-muted-foreground">(stale price)</span>}
+        <RollingText text={hoverText ?? liveText ?? priceText} value={hover?.close ?? activeLiveClose?.close ?? priceValue} />
+        {hover === null && priceStale && activeLiveClose === null && <span className="ml-2 text-xs text-muted-foreground">(stale price)</span>}
         {change !== null && <span data-testid="official-price-change" className="ml-2 text-sm"><PercentChange value={change} /></span>}
         {hover !== null && <span className="ml-2 text-xs text-muted-foreground"><RollingText text={new Date(hover.time * 1000).toLocaleString('en-US')} /></span>}
       </p>
@@ -83,6 +88,7 @@ export function OfficialPriceChart({
           showCurrencyToggle={showCurrencyToggle}
           onHoverPoint={setHover}
           onRangeChange={setVisibleRange}
+          onLiveClose={(point) => setLiveClose(point ? { ...point, forPriceText: priceText } : null)}
           trailing={trailing}
           chartStyle={chartStyle}
         />

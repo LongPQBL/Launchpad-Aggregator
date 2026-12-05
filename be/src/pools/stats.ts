@@ -51,6 +51,30 @@ interface TradeRow {
 
 interface TradePageRow extends TradeRow { tx_hash: string; trader_address: string }
 
+const indexedBlockTimeCache = new Map<string, number>();
+
+export async function readIndexedFromTimestamp(
+  chainId: number,
+  indexedFromBlock: bigint,
+  rpcClient?: UsdPriceClient,
+): Promise<number | null> {
+  const cacheKey = `${chainId}:${indexedFromBlock.toString()}`;
+  const cached = indexedBlockTimeCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const reader = rpcClient as (UsdPriceClient & { getBlock?: (args: { blockNumber: bigint }) => Promise<{ timestamp: bigint }> }) | undefined;
+  if (!reader?.getBlock) return null;
+  try {
+    const block = await reader.getBlock({ blockNumber: indexedFromBlock });
+    const ts = Number(block.timestamp);
+    if (Number.isSafeInteger(ts) && ts > 0) {
+      if (indexedBlockTimeCache.size >= 64) indexedBlockTimeCache.clear();
+      indexedBlockTimeCache.set(cacheKey, ts);
+      return ts;
+    }
+  } catch { /* fail closed: return null so partial pre-window ranges stay withheld */ }
+  return null;
+}
+
 /** Exact rolling USD volume from complete hourly rollups plus directly valued trades at the window edges. */
 export async function readPoolRollingVolume(pool: Pool, key: PoolKey,
   window: { seconds: number; end: number; rpcClient?: UsdPriceClient; createdTimestamp?: number | null }): Promise<string | null> {
@@ -64,13 +88,17 @@ export async function readPoolRollingVolume(pool: Pool, key: PoolKey,
   const catalog = found.rows[0] as (Pick<PoolRow, 'currency0' | 'currency1' | 'coverage_status' | 'block_number'>) | undefined;
   if (!catalog || catalog.coverage_status !== 'caught_up') return null;
   const indexedFrom = (await pool.query('SELECT indexed_from_block FROM envio_chain_progress WHERE chain_id=$1', [key.chainId])).rows[0]?.indexed_from_block;
-  // A pool created inside the requested window has no pre-creation volume to miss, even when its
-  // factory event predates this indexer's start block. This keeps lifetime volume visible for new
-  // pools while still withholding windows that overlap unindexed pool history.
-  const createdInsideWindow = window.createdTimestamp !== null && window.createdTimestamp !== undefined
-    && window.createdTimestamp >= start;
+  // For a pre-window pool (`catalog.block_number < indexedFrom`), swaps in `[createdTimestamp, indexedFromTs]`
+  // were never indexed. The requested window `[start, window.end)` is disjoint from that missing interval only
+  // when the pool did not exist yet during the window (`createdTimestamp >= window.end`) or when `start` sits
+  // strictly after `indexedFromBlock`'s 1-second timestamp (multiple blocks can share `indexedFromTs`).
+  const createdAfterWindow = window.createdTimestamp !== null && window.createdTimestamp !== undefined
+    && window.createdTimestamp >= window.end;
   if (indexedFrom !== null && indexedFrom !== undefined && BigInt(String(catalog.block_number)) < BigInt(String(indexedFrom))
-    && !createdInsideWindow) return null;
+    && !createdAfterWindow) {
+    const indexedFromTs = await readIndexedFromTimestamp(key.chainId, BigInt(String(indexedFrom)), window.rpcClient);
+    if (indexedFromTs === null || start <= indexedFromTs) return null;
+  }
   if (!await isRollupBackfilled(pool, 'pool_volume')) return null;
 
   const [decimals0, decimals1] = await Promise.all([

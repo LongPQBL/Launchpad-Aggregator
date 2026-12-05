@@ -78,14 +78,23 @@ export async function maintainRollingWindows(pool: Pool, chainId: number, now: D
   return result.rows.length;
 }
 
-export function startPriceEnrichmentLoop(run: () => Promise<void>): { stop(): Promise<void> } {
+export function startPriceEnrichmentLoop(run: () => Promise<void>): { trigger(): void; stop(): Promise<void> } {
   let stopped = false;
   let active: Promise<void> | null = null;
-  const tick = () => {
-    if (stopped || active) return;
-    active = Promise.resolve().then(run).catch(() => { /* caller wraps run() in its own try/catch */ }).finally(() => { active = null; });
+  let pendingTrigger = false;
+  const tick = (queueIfBusy = false) => {
+    if (stopped) return;
+    if (active) {
+      if (queueIfBusy) pendingTrigger = true;
+      return;
+    }
+    pendingTrigger = false;
+    active = Promise.resolve().then(run).catch(() => { /* caller wraps run() in its own try/catch */ }).finally(() => {
+      active = null;
+      if (pendingTrigger && !stopped) tick(false);
+    });
   };
-  const interval = setInterval(tick, 60_000);
-  tick();
-  return { async stop() { stopped = true; clearInterval(interval); if (active) await active; } };
+  const interval = setInterval(() => tick(false), Number(process.env.PRICE_ENRICHMENT_TICK_MS ?? 60_000));
+  tick(false);
+  return { trigger: () => tick(true), async stop() { stopped = true; clearInterval(interval); if (active) await active; } };
 }

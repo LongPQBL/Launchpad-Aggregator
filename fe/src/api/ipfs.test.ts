@@ -7,13 +7,16 @@ describe('resolveLogoUrl', () => {
       .toBe('/api/logo?c=bafkreigp5feyxvdwyrzlzw3i3rcfrzgtxriswboc34j26tsf6wkvmeoqcu');
   });
 
-  it('treats a stored Pinata gateway link as the same image as its CID', () => {
+  it('treats stored public IPFS gateway links as the same image as their CID', () => {
     expect(resolveLogoUrl('https://gateway.pinata.cloud/ipfs/Qmb8rr5dz47bBRWq3QfPtnonnzYu6Bn7hJpqBCqg8jj9gs'))
       .toBe('/api/logo?c=Qmb8rr5dz47bBRWq3QfPtnonnzYu6Bn7hJpqBCqg8jj9gs');
+    expect(resolveLogoUrl('https://ipfs.io/ipfs/bafkreieze2bpf4nioez3zpnwxeccbtmz62leeiw5dgotksrl7j7umja5xi'))
+      .toBe('/api/logo?c=bafkreieze2bpf4nioez3zpnwxeccbtmz62leeiw5dgotksrl7j7umja5xi');
   });
 
-  it('passes a non-ipfs:// URL through unchanged', () => {
+  it('passes an https non-ipfs URL through unchanged and rejects plain http URLs blocked by CSP', () => {
     expect(resolveLogoUrl('https://example.com/logo.png')).toBe('https://example.com/logo.png');
+    expect(resolveLogoUrl('http://49.51.138.78/uploads_images/logo.webp')).toBeNull();
   });
 
   it('returns null for a null input', () => {

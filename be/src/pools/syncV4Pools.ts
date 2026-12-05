@@ -1,8 +1,9 @@
-import type { Pool } from 'pg';
 import { and, asc, eq, gte, inArray, isNotNull, lte, or, sql } from 'drizzle-orm';
 import type { Database, DbOrTx } from '../db/client.js';
 import { poolCatalog, poolPendingSwaps, poolSyncCursors, poolTrades } from '../db/schema.js';
-import { readRawPage, readRawRowsByIds, readRawWindowKeys } from '../envioSync/incrementalPage.js';
+import { readRawPage, readRawRowsByFieldValues, readRawRowsByIds, readRawWindowKeys, type RawPage } from '../envioSync/incrementalPage.js';
+import { historyStartBlockFromEnv, indexedFromBlockFromEnv } from '../envioSync/envioDb.js';
+import type { EnvioReadSource } from '../envioSync/envioGraphql.js';
 import type { CursorPosition } from '../envioSync/incrementalCursor.js';
 import { upsertVerifiedPool } from './catalog.js';
 import { verifyV4Initialize } from './identity.js';
@@ -19,6 +20,7 @@ export interface PoolSyncInput {
   fence: bigint;
   limit: number;
   tables?: Partial<Record<PoolStream, string>>;
+  prefetchedPage?: RawPage;
 }
 export interface PoolSyncPageResult { applied: number; pending: number; cursor: CursorPosition; processedWatermark: bigint }
 export interface PoolRepairInput { chainId: number; fence: bigint; depth: bigint; tables?: Partial<Record<PoolStream, string>> }
@@ -184,7 +186,7 @@ interface PrefetchedPendingSwaps {
  * never holds DB locks and uncreated pools never starve resolvable swaps.
  */
 async function prefetchPendingSwaps(
-  envioPool: Pool,
+  envioPool: EnvioReadSource,
   appDb: Database,
   chainId: number,
   swapTable: string,
@@ -222,27 +224,81 @@ async function prefetchPendingSwaps(
 }
 
 /** True when any V4 pool sync cursor sits ahead of Envio's current processed fence (reorg rollback). */
-export async function detectV4PoolRollback(appDb: Database, chainId: number, fence: bigint): Promise<boolean> {
+export async function detectV4PoolRollback(
+  appDb: Database,
+  chainId: number,
+  fence: bigint,
+  lanes?: readonly ('tail' | 'history')[],
+): Promise<boolean> {
   const cursors = await appDb.select().from(poolSyncCursors).where(and(
     eq(poolSyncCursors.chainId, chainId),
     inArray(poolSyncCursors.stream, ['initialize', 'swap']),
+    ...(lanes?.length ? [inArray(poolSyncCursors.lane, [...lanes])] : []),
   ));
   return cursors.some((row) => row.blockNumber > fence || (row.processedWatermark ?? 0n) > fence);
 }
 
-/** Apply one bounded raw page and its cursor in the same app-DB transaction. */
-export async function syncV4PoolPage(envioPool: Pool, appDb: Database, input: PoolSyncInput): Promise<PoolSyncPageResult> {
-  if (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 10_000) throw new Error('Invalid pool page limit');
-  const tables = { ...DEFAULT_POOL_TABLES, ...input.tables };
+/** Compute the next starting cursor for a V4 pool stream/lane (used for GraphQL batch prefetching). */
+export async function resolveV4PoolCursorState(
+  appDb: Database,
+  input: Pick<PoolSyncInput, 'chainId' | 'stream' | 'lane' | 'fence'>,
+): Promise<{ after: CursorPosition; processedWatermark: bigint | null; beforeHistoryStart: boolean }> {
   const cursor = await claimCursor(appDb, input);
-  const after = cursor.processedWatermark === null && input.lane === 'tail'
-    ? { blockNumber: input.fence > 500n ? input.fence - 500n : 0n, logIndex: -1, rawId: '' }
-    : position(cursor);
-  if (after.blockNumber > input.fence) {
+  let after: CursorPosition;
+  let beforeHistoryStart = false;
+  if (cursor.processedWatermark !== null) {
+    after = position(cursor);
+  } else if (input.lane === 'tail') {
+    after = { blockNumber: input.fence > 500n ? input.fence - 500n : 0n, logIndex: -1, rawId: '' };
+  } else {
+    const historyStart = historyStartBlockFromEnv();
+    if (historyStart !== null && historyStart > 0n) {
+      if (historyStart - 1n > input.fence) {
+        beforeHistoryStart = true;
+        after = position(cursor);
+      } else {
+        after = { blockNumber: historyStart - 1n, logIndex: 2_147_483_647, rawId: '' };
+      }
+    } else {
+      after = position(cursor);
+    }
+  }
+  if (!beforeHistoryStart && after.blockNumber > input.fence) {
     throw new Error(`V4 pool cursor (${input.stream}/${input.lane}) at block ${after.blockNumber} exceeds fence ${input.fence}; run repairPoolWindow first`);
   }
-  const page = await readRawPage(envioPool, { table: tables[input.stream], chainId: input.chainId,
+  return { after, processedWatermark: cursor.processedWatermark, beforeHistoryStart };
+}
+
+/** Apply one bounded raw page and its cursor in the same app-DB transaction. */
+export async function syncV4PoolPage(envioPool: EnvioReadSource, appDb: Database, input: PoolSyncInput): Promise<PoolSyncPageResult> {
+  if (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 10_000) throw new Error('Invalid pool page limit');
+  const tables = { ...DEFAULT_POOL_TABLES, ...input.tables };
+  const { after, processedWatermark: existingWatermark, beforeHistoryStart } = await resolveV4PoolCursorState(appDb, input);
+  if (beforeHistoryStart) {
+    return { applied: 0, pending: 0, cursor: after, processedWatermark: existingWatermark ?? input.fence };
+  }
+  if (existingWatermark !== null && existingWatermark >= input.fence) {
+    return { applied: 0, pending: 0, cursor: after, processedWatermark: existingWatermark };
+  }
+  const page = input.prefetchedPage ?? await readRawPage(envioPool, { table: tables[input.stream], chainId: input.chainId,
     after, fence: input.fence, limit: input.limit });
+  // When windowed history skips pre-window Initialize rows, hydrate any active V4 pool on-demand before applying swaps.
+  let onDemandInitializes: Record<string, unknown>[] = [];
+  if (input.stream === 'swap' && page.rows.length > 0 && historyStartBlockFromEnv() !== null && indexedFromBlockFromEnv() === null) {
+    const distinctPoolIds = [...new Set(page.rows.map((raw) => String(raw.poolId).toLowerCase()))];
+    const known = new Set<string>();
+    for (let i = 0; i < distinctPoolIds.length; i += BULK_CHUNK) {
+      const found = await appDb.select({ poolId: poolCatalog.poolId }).from(poolCatalog).where(and(
+        eq(poolCatalog.chainId, input.chainId), eq(poolCatalog.protocol, 'uniswap_v4'),
+        inArray(poolCatalog.poolId, distinctPoolIds.slice(i, i + BULK_CHUNK)),
+      ));
+      for (const row of found) known.add(row.poolId);
+    }
+    const missing = distinctPoolIds.filter((id) => !known.has(id));
+    if (missing.length > 0) {
+      onDemandInitializes = await readRawRowsByFieldValues(envioPool, tables.initialize, input.chainId, 'poolId', missing);
+    }
+  }
   const prefetchedPending = input.stream === 'initialize'
     ? await prefetchPendingSwaps(
       envioPool,
@@ -277,6 +333,7 @@ export async function syncV4PoolPage(envioPool: Pool, appDb: Database, input: Po
         }
       }
     } else {
+      for (const raw of onDemandInitializes) await applyInitialize(tx, input.chainId, raw);
       const outcome = await applySwapBatch(tx, input.chainId, page.rows, input.lane === 'tail' ? changes : undefined);
       applied += outcome.applied;
       pending += outcome.pending;
@@ -289,7 +346,7 @@ export async function syncV4PoolPage(envioPool: Pool, appDb: Database, input: Po
 }
 
 /** Compare only the provisional window, deleting stale pool rows/swaps and rewinding affected cursors. */
-export async function repairPoolWindow(envioPool: Pool, appDb: Database, input: PoolRepairInput): Promise<PoolRepairReport> {
+export async function repairPoolWindow(envioPool: EnvioReadSource, appDb: Database, input: PoolRepairInput): Promise<PoolRepairReport> {
   const tables = { ...DEFAULT_POOL_TABLES, ...input.tables };
   const start = input.fence > input.depth ? input.fence - input.depth : 0n;
   const [initializeKeys, swapKeys] = await Promise.all([

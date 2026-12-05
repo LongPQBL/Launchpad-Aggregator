@@ -62,21 +62,26 @@ This repository uses single-source-of-truth registries across backend, frontend,
 
 ## 3. Envio Cloud Sync Tuning & Environment Variables
 
-`be/src/cli/syncEnvioStagingLoop.ts` is tuned for WAN Envio Cloud Postgres connections and fast backfill draining:
+`be/src/cli/syncEnvioStagingLoop.ts` supports both **Envio Cloud GraphQL (`ENVIO_GRAPHQL_URL`)** and direct Envio Postgres (`ENVIO_DATABASE_URL`) with decoupled realtime `tail` and `history` backfill loops:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `ENVIO_DATABASE_URL` | *(required)* | Envio Cloud (or self-hosted) Postgres connection string |
+| `ENVIO_GRAPHQL_URL` | *(optional)* | Envio Cloud Hasura GraphQL endpoint (`https://...`); preferred when set (automatically caps page size to `1000`, batches multi-stream pages into 1 HTTP request, and applies adaptive 429 AIMD pacing) |
+| `ENVIO_GRAPHQL_TOKEN` | *(optional)* | Bearer auth token for protected Envio Cloud GraphQL endpoints |
+| `ENVIO_GRAPHQL_MIN_INTERVAL_MS` | `200` | Base minimum request spacing (ms) for Envio Cloud GraphQL (auto-scales up to `450ms` on HTTP 429 and decays back on clean streaks) |
+| `ENVIO_DATABASE_URL` | *(optional)* | Direct Envio Postgres connection string (required if `ENVIO_GRAPHQL_URL` is unset) |
 | `DATABASE_URL` | *(required)* | App Postgres connection string |
 | `ENVIO_CHAIN_ID` | `4663` | Chain ID synced by this loop process (must exist in `be/src/chains/registry.ts`) |
-| `ENVIO_SYNC_TARGET` | `staging` | Set to `real` for incremental live/backfill ingestion |
+| `ENVIO_SYNC_TARGET` | `staging` | Set to `real` for incremental live/backfill ingestion (`ENVIO_GRAPHQL_URL` requires `real`) |
+| `ENVIO_HISTORY_START_BLOCK` | *(unset)* | Optional block to seed fresh `history` cursors (e.g. last 24h–10M blocks) while hydrating active pre-window launches & pools on-demand whenever recent/live swaps touch them |
+| `ENVIO_INDEXED_FROM_BLOCK` | *(unset)* | Optional strict lower bound block (hides launches created before this block) |
 | `ENVIO_POOL_MAX` | `8` (min `4`) | Max concurrent connections to Envio Postgres (supports parallel V4 + V3/V2 pool syncs) |
-| `ENVIO_STATEMENT_TIMEOUT_MS` | `60000` | Per-query timeout (ms) on Envio Postgres to prevent hung WAN sockets |
-| `ENVIO_INCREMENTAL_PAGE_LIMIT` | `5000` | Max rows ingested per stream per tick (loop drains immediately with 0 ms sleep whenever any page hits `limit`) |
-| `ENVIO_TAIL_PASS_INTERVAL_MS` | `250` | Idle polling interval (ms) when caught up to chain head |
-| `ENVIO_REPAIR_EVERY_TICKS` | `30` | Reorg window reconciliation cadence |
-| `ENVIO_INDEXED_FROM_BLOCK` | *(unset)* | Optional lower bound block if Envio started mid-chain |
+| `ENVIO_STATEMENT_TIMEOUT_MS` | `30000` / `60000` | Per-query timeout (ms) to prevent hung WAN sockets |
+| `ENVIO_INCREMENTAL_PAGE_LIMIT` | `1000` (GQL) / `5000` (PG) | Max rows ingested per stream per tick (loop drains immediately with 0 ms sleep whenever any page hits `limit`) |
+| `ENVIO_TAIL_PASS_INTERVAL_MS` | `300` (GQL) / `250` (PG) | Idle polling interval (ms) for the decoupled realtime `tail` loop (skips all queries when `_meta.progressBlock` has not moved) |
+| `ENVIO_REPAIR_EVERY_TICKS` | `30` | Reorg window reconciliation cadence (coordinated via exclusive reader/writer lock across lanes) |
 | `ENABLE_ADDITIONAL_POOL_SOURCES` | `true` | Set to `false` to disable V3/V2 additional DEX pool ingestion |
+| `CANDLE_WORKER_IDLE_MS` / `POOL_CANDLE_WORKER_IDLE_MS` / `LAUNCH_VOLUME_IDLE_MS` | `250` | Idle polling interval (ms) for candle and 24h volume rollup workers |
 
 ### Verification Checklist After Adding a Chain or Launchpad
 ```bash

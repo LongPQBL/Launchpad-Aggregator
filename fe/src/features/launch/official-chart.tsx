@@ -20,7 +20,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { getLaunchCandles, getPoolCandles, type PoolSummary } from '@/api/client';
 import { computeChartPrecision, displaySymbol, isPlottableValue, toChartValue } from '@/api/format';
-import { formatTimeAxisTick } from '@/features/chart/time-axis';
+import { formatCrosshairTime, formatTimeAxisTick } from '@/features/chart/time-axis';
 import { DEFAULT_CHART_RANGE, parseChartRange, rangesForStyle, rangeShowsTime, withWhitespace, type ChartRangeId } from '@/features/chart/ranges';
 import { ChartDimAfter, ChartLeftFade, ChartLiveDot, ChartOhlcTooltip, DOTTED_BACKGROUND_STYLE, type OhlcHover } from '@/components/chart-decor';
 import { LAUNCH_CHANGED_EVENT, POOL_CHANGED_EVENT, TRADE_CREATED_EVENT } from '@/hooks/live-events';
@@ -72,13 +72,15 @@ export interface OfficialChartProps {
   showCurrencyToggle?: boolean;
   onHoverPoint?: (point: OfficialChartHoverPoint | null) => void;
   onRangeChange?: (range: OfficialChartRange | null) => void;
+  /** Fired only after a live SSE candle reload so the headline price moves immediately instead of waiting for router.refresh(). */
+  onLiveClose?: (point: { close: string; currency: 'quote' | 'usd' } | null) => void;
   /** Rendered on the right of the range-tabs row (e.g. a Price / Volume / TVL switcher). */
   trailing?: ReactNode;
   /** Candles (default) or a line through the closes; switching keeps the zoom and data. */
   chartStyle?: PriceChartStyle;
 }
 
-export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageStatus, currency = 'quote', range = DEFAULT_CHART_RANGE, candlesRange, onSelectRange, tokenSymbol, source, showCurrencyToggle = true, onHoverPoint, onRangeChange, trailing, chartStyle = 'candles' }: OfficialChartProps) {
+export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageStatus, currency = 'quote', range = DEFAULT_CHART_RANGE, candlesRange, onSelectRange, tokenSymbol, source, showCurrencyToggle = true, onHoverPoint, onRangeChange, onLiveClose, trailing, chartStyle = 'candles' }: OfficialChartProps) {
   const effectiveCandlesRange = candlesRange ?? range;
   const sourceKey = source?.launch
     ? `launch:${source.launch.chainId}:${source.launch.tokenAddress.toLowerCase()}:${source.launch.venue ?? ''}`
@@ -114,6 +116,8 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
   useEffect(() => { onHoverPointRef.current = onHoverPoint; }, [onHoverPoint]);
   const onRangeChangeRef = useRef(onRangeChange);
   useEffect(() => { onRangeChangeRef.current = onRangeChange; }, [onRangeChange]);
+  const onLiveCloseRef = useRef(onLiveClose);
+  useEffect(() => { onLiveCloseRef.current = onLiveClose; }, [onLiveClose]);
   const onSelectRangeRef = useRef(onSelectRange);
   useEffect(() => { onSelectRangeRef.current = onSelectRange; }, [onSelectRange]);
   const activeCurrencyRef = useRef(activeCurrency);
@@ -144,7 +148,12 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
 
   useEffect(() => {
     const first = ascendingCandles[0];
-    onRangeChangeRef.current?.(first && latestCandle ? { startClose: Number(first.close), latestClose: Number(latestCandle.close) } : null);
+    // For a single-candle range (e.g. a brand-new launch on 1H), measure change from that candle's open
+    // instead of close-to-close (which would otherwise always display a misleading 0.00%).
+    const startBaseline = first && latestCandle
+      ? (ascendingCandles.length === 1 ? Number(first.open) : Number(first.close))
+      : null;
+    onRangeChangeRef.current?.(startBaseline !== null && latestCandle ? { startClose: startBaseline, latestClose: Number(latestCandle.close) } : null);
   }, [ascendingCandles, latestCandle]);
 
   const selectChart = useCallback((nextCurrency: 'quote' | 'usd', nextRange: ChartRangeId, updateHistory = true) => {
@@ -240,6 +249,11 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
     loadedKeyRef.current = key;
     candleCacheRef.current = new Map([[key, page.items]]);
     setChartCandles(page.items);
+    let newest: OfficialChartCandle | null = null;
+    for (const item of page.items) {
+      if (isPlottableValue(item.close) && (newest === null || item.bucketStart > newest.bucketStart)) newest = item;
+    }
+    onLiveCloseRef.current?.(newest ? { close: newest.close, currency: wantedCurrency } : null);
   }, []);
   const launchSource = source?.launch;
   const poolSource = source?.pool;
@@ -284,8 +298,9 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
       },
       grid: { vertLines: { visible: false }, horzLines: { visible: false } },
       rightPriceScale: { borderColor: '#27272a' },
-      // Evenly spaced time labels (a gap in trading no longer leaves a long stretch of the axis unlabelled).
+      // Evenly spaced time labels in local timezone (matching Pons and the top hover timestamp).
       timeScale: { borderColor: '#27272a', uniformDistribution: true, tickMarkFormatter: formatTimeAxisTick },
+      localization: { timeFormatter: formatCrosshairTime },
     });
     chartRef.current = chart;
     setChartApi(chart);

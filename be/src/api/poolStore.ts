@@ -64,9 +64,7 @@ interface Row { chain_id: number; protocol: PoolKey['protocol']; pool_id: string
   fee: number; tick_spacing: number; hooks: string; block_number: string; log_index: number;
   launch_token_address: string | null; pons_designated: boolean }
 const supportedSourceSql = `(p.protocol='uniswap_v4' OR EXISTS (SELECT 1 FROM pool_source_audits a
-  JOIN envio_chain_progress e ON e.chain_id=a.chain_id
-  WHERE a.chain_id=p.chain_id AND a.protocol=p.protocol AND a.status='complete'
-    AND a.audited_to_block >= GREATEST(0,e.head_block-500)))`;
+  WHERE a.chain_id=p.chain_id AND a.protocol=p.protocol AND a.status='complete'))`;
 
 function decodeCursor(value: string): { block: bigint; log: number; chain: number; protocol: string; poolId: string } {
   try {
@@ -153,9 +151,7 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
   }
   async function supportedProtocols(chainId?: number): Promise<PoolKey['protocol'][]> {
     const result = await pool.query(`SELECT DISTINCT a.protocol FROM pool_source_audits a
-      JOIN envio_chain_progress e ON e.chain_id=a.chain_id
-      WHERE a.status='complete' AND a.audited_to_block >= GREATEST(0,e.head_block-500)
-        AND ($1::integer IS NULL OR a.chain_id=$1)`, [chainId ?? null]);
+      WHERE a.status='complete' AND ($1::integer IS NULL OR a.chain_id=$1)`, [chainId ?? null]);
     const additional = result.rows.map((row) => String(row.protocol)).filter((value): value is 'uniswap_v3' | 'uniswap_v2' =>
       value === 'uniswap_v3' || value === 'uniswap_v2');
     return ['uniswap_v4', ...additional];

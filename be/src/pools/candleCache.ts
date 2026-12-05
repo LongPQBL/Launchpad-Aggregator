@@ -2,7 +2,7 @@ import type { Pool, PoolClient } from 'pg';
 import type { UsdPriceClient } from '../market/usdPricing.js';
 import { rebuildPoolVolume } from '../charts/volumeRollup.js';
 import { poolPriceInQuote } from './valuation.js';
-import { assetDecimals, type PoolKey } from './stats.js';
+import { assetDecimals, readIndexedFromTimestamp, type PoolKey } from './stats.js';
 
 export const POOL_CANDLE_INTERVALS = [60, 300, 900, 3600, 14400, 86400] as const;
 
@@ -178,9 +178,9 @@ export async function readPoolHighLow(pool: Pool, key: PoolKey, displayedToken: 
   options: { rpcClient?: UsdPriceClient } = {},
 ): Promise<{ high: string | null; low: string | null; complete: boolean }> {
   if (!Number.isSafeInteger(asOf) || asOf < 1) throw new Error('Invalid pool high/low time');
-  const found = await pool.query('SELECT currency0,currency1,coverage_status FROM pool_catalog WHERE chain_id=$1 AND protocol=$2 AND pool_id=$3 AND verified=true',
+  const found = await pool.query('SELECT currency0,currency1,block_number,coverage_status FROM pool_catalog WHERE chain_id=$1 AND protocol=$2 AND pool_id=$3 AND verified=true',
     [key.chainId, key.protocol, key.poolId.toLowerCase()]);
-  const catalog = found.rows[0] as { currency0: string; currency1: string; coverage_status: string } | undefined;
+  const catalog = found.rows[0] as { currency0: string; currency1: string; block_number: string | number; coverage_status: string } | undefined;
   if (!catalog) throw new Error('Pool not found');
   const displayed = displayedToken.toLowerCase();
   if (displayed !== catalog.currency0 && displayed !== catalog.currency1) throw new Error('Token is not in pool');
@@ -195,6 +195,13 @@ export async function readPoolHighLow(pool: Pool, key: PoolKey, displayedToken: 
   }
   const day = 86400;
   const since = asOf - 52 * 7 * day;
+  const indexedFrom = (await pool.query('SELECT indexed_from_block FROM envio_chain_progress WHERE chain_id=$1', [key.chainId])).rows[0]?.indexed_from_block;
+  if (indexedFrom !== null && indexedFrom !== undefined && BigInt(String(catalog.block_number)) < BigInt(String(indexedFrom))) {
+    const indexedFromTs = await readIndexedFromTimestamp(key.chainId, BigInt(String(indexedFrom)), options.rpcClient);
+    if (indexedFromTs === null || since <= indexedFromTs) {
+      return { high: null, low: null, complete: false };
+    }
+  }
   const firstFullDay = Math.ceil(since / day) * day;
   const lastFullDay = Math.floor(asOf / day) * day;
   const firstMinute = Math.floor(since / 60) * 60;

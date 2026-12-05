@@ -70,7 +70,7 @@ function AssetSide({ symbol, logoUri, chainId, address }: { symbol: string; logo
   return (
     <span className="inline-flex items-center gap-1.5">
       <span className="text-foreground">{symbol}</span>
-      <TokenLogo logoUri={address ? quoteLogoUri(address, logoUri) : logoUri} symbol={symbol} chainId={chainId} size="transaction" />
+      <TokenLogo logoUri={address ? quoteLogoUri(address, logoUri, chainId) : logoUri} symbol={symbol} chainId={chainId} size="transaction" />
     </span>
   );
 }

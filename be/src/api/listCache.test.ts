@@ -65,17 +65,31 @@ describe('withLaunchListCache', () => {
     expect(listLaunches).toHaveBeenCalledTimes(2);
   });
 
-  it('shares a token\'s first page of transactions for two seconds, but never a paged request', async () => {
+  it('shares a token\'s first page of transactions for two seconds, invalidates immediately on trade.created or pool.changed, and never caches paged requests', async () => {
     let time = 0;
+    const events = new ApiEventBus();
     const listTransactions = vi.fn(async () => ({ items: [], nextCursor: null }));
-    const cached = withLaunchListCache({ listTransactions } as never, new ApiEventBus(), 1_000, () => time);
+    const cached = withLaunchListCache({ listTransactions } as never, events, 1_000, () => time);
     const token = '0xAbC0000000000000000000000000000000000001';
     await Promise.all([cached.listTransactions(4663, token, { limit: 50 }), cached.listTransactions(4663, token.toLowerCase(), { limit: 50 })]);
     expect(listTransactions).toHaveBeenCalledTimes(1);
     await cached.listTransactions(4663, token, { limit: 50, cursor: 'next' });
     expect(listTransactions).toHaveBeenCalledTimes(2);
-    time += 2_500;
+    // An announced trade immediately invalidates the cached first page so SSE-triggered refetches never see stale data.
+    events.publish({ type: 'trade.created', chainId: 4663, tokenAddress: token.toLowerCase() });
     await cached.listTransactions(4663, token, { limit: 50 });
     expect(listTransactions).toHaveBeenCalledTimes(3);
+    events.publish({ type: 'pool.changed', chainId: 4663, poolId: `0x${'ab'.repeat(32)}`, poolTokens: [token.toLowerCase()] });
+    await cached.listTransactions(4663, token, { limit: 50 });
+    expect(listTransactions).toHaveBeenCalledTimes(4);
+    events.publish({ type: 'launch.changed', chainId: 4663, tokenAddress: token.toLowerCase() });
+    await cached.listTransactions(4663, token, { limit: 50 });
+    expect(listTransactions).toHaveBeenCalledTimes(5);
+    events.publish({ type: 'coverage.changed', chainId: 4663 });
+    await cached.listTransactions(4663, token, { limit: 50 });
+    expect(listTransactions).toHaveBeenCalledTimes(6);
+    time += 2_500;
+    await cached.listTransactions(4663, token, { limit: 50 });
+    expect(listTransactions).toHaveBeenCalledTimes(7);
   });
 });

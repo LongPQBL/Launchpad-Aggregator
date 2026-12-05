@@ -36,6 +36,7 @@ vi.mock('./envioDb.js', () => ({
   recordEnvioChainProgress: vi.fn(async () => undefined),
 }));
 vi.mock('./incrementalSync.js', () => ({
+  clearNonPonsCaches: vi.fn(),
   runTailPass: vi.fn(async () => ({ lane: 'tail', fence: 100n, results: {} })),
   runHistoryPass: vi.fn(async () => ({ lane: 'history', fence: 100n, results: {} })),
   retryUnresolvedEvents: vi.fn(async () => 0),
@@ -117,10 +118,21 @@ describe('runIncrementalCycle proactive repair on a detected Envio rollback (fin
     const { runTailPass } = await import('./incrementalSync.js');
     vi.mocked(runTailPass).mockClear();
     await runIncrementalCycle({} as never, {} as never, 4663);
-    expect(detectEnvioRollback).toHaveBeenCalledWith({}, 4663, 100n);
+    expect(detectEnvioRollback).toHaveBeenCalledWith({}, 4663, 100n, ['tail', 'history']);
     expect(repairEnvioWindow).toHaveBeenCalledWith({}, {}, expect.objectContaining({ chainId: 4663, fence: 100n }));
     const repairOrder = vi.mocked(repairEnvioWindow).mock.invocationCallOrder[0]!;
     const tailOrder = vi.mocked(runTailPass).mock.invocationCallOrder[0]!;
     expect(repairOrder).toBeLessThan(tailOrder);
+  });
+
+  it('scopes rollback detection to active lanes and delegates repair when onRollbackDetected is provided', async () => {
+    vi.mocked(detectEnvioRollback).mockClear();
+    vi.mocked(detectEnvioRollback).mockResolvedValueOnce(true);
+    vi.mocked(repairEnvioWindow).mockClear();
+    const onRollbackDetected = vi.fn();
+    await runIncrementalCycle({} as never, {} as never, 4663, { lanes: ['history'], onRollbackDetected });
+    expect(detectEnvioRollback).toHaveBeenCalledWith({}, 4663, 100n, ['history']);
+    expect(onRollbackDetected).toHaveBeenCalledTimes(1);
+    expect(repairEnvioWindow).not.toHaveBeenCalled();
   });
 });

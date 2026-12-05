@@ -470,6 +470,27 @@ describe('LaunchDetail', () => {
     expect(markers).toEqual([expect.objectContaining({ time: 1_700_000_200 })]);
   });
 
+  it('omits the First V4 trade marker when page 1 is paginated and does not reach the curve transition', () => {
+    const v4VenueId = 'pons-v2-v4:0xpool';
+    render(
+      <LaunchDetail
+        detail={detail({ officialVenues: [venue({ kind: 'curve' }), venue({ id: v4VenueId, kind: 'v4_pool' })] })}
+        transactions={{
+          items: [
+            transaction({ venueId: v4VenueId, timestamp: 1_700_000_300, txHash: '0xtx3' }),
+            transaction({ venueId: v4VenueId, timestamp: 1_700_000_200, txHash: '0xtx2' }),
+          ],
+          nextCursor: 'more-trades-exist',
+        }}
+        candles={{ items: [candle()], complete: true }}
+      />,
+    );
+
+    expect(setMarkersMock).toHaveBeenCalled();
+    const [markers] = setMarkersMock.mock.calls.at(-1)!;
+    expect(markers).toEqual([]);
+  });
+
   it('shows the big headline price in USD above the chart when priceUsd is available', () => {
     render(
       <LaunchDetail

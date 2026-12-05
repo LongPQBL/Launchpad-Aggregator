@@ -118,4 +118,39 @@ describe('priceActiveCurveFromLatestReserves', () => {
     )).rejects.toThrow(/phase 1.*no longer active/);
     expect(seenPhaseAbi).toBe(v2FactoryStateAbi);
   });
+
+  it('prices pre-window active curves with exact 0-wei per-step AMM equation verification and rejects shifted reserves', async () => {
+    // Only trade 1 is inside the history window (trade 0 occurred before ENVIO_HISTORY_START_BLOCK).
+    const preWindowResult = await priceActiveCurveFromLatestReserves(
+      mockClient,
+      { curveAddress: '0x8c2a69b08d30a05ff4dfd4ee1796cb681b26ae8e', tokenDecimals: 18, quoteAssetDecimals: 18 },
+      [trades[1]!],
+      feeTax,
+      undefined,
+      { preWindow: true },
+    );
+    expect(preWindowResult.anchorBlock).toBe(trades[1]!.blockNumber);
+    expect(preWindowResult.updates).toHaveLength(1);
+    expect(preWindowResult.updates[0]!.priceNumeratorRaw).toBe((finalQuote * 10n ** 18n).toString());
+    expect(preWindowResult.updates[0]!.priceDenominatorRaw).toBe((finalToken * 10n ** 18n).toString());
+
+    // Simulate an unindexed trailing buy that shifted reserves after trade 1: must fail closed!
+    const shiftedClient = {
+      getBlockNumber: async () => 130_640_300n,
+      readContract: async ({ functionName }: { functionName: string }) => {
+        if (functionName === 'quoteReserve') return finalQuote + 10_000_000_000_000_000n;
+        if (functionName === 'tokenReserve') return finalToken - 5_000_000_000_000_000_000_000_000n;
+        if (functionName === 'realQuoteReserve') return finalRealQuote + 10_000_000_000_000_000n;
+        throw new Error(`unexpected ${functionName}`);
+      },
+    };
+    await expect(priceActiveCurveFromLatestReserves(
+      shiftedClient,
+      { curveAddress: '0x8c2a69b08d30a05ff4dfd4ee1796cb681b26ae8e', tokenDecimals: 18, quoteAssetDecimals: 18 },
+      [trades[1]!],
+      feeTax,
+      undefined,
+      { preWindow: true },
+    )).rejects.toThrow(/invariant k increased|equation mismatch/);
+  });
 });

@@ -1,4 +1,4 @@
-import { and, eq, gt, or } from 'drizzle-orm';
+import { and, eq, gt, inArray, or } from 'drizzle-orm';
 import type { DbOrTx } from '../db/client.js';
 import { envioSyncCursors } from '../db/schema.js';
 
@@ -87,9 +87,18 @@ export async function advanceSyncCursor(
  * the loop is stuck failing (final review, Important 8). Callers should run a repair pass immediately
  * on a true result, before resuming normal append ingestion.
  */
-export async function detectEnvioRollback(appDb: DbOrTx, chainId: number, fence: bigint): Promise<boolean> {
+export async function detectEnvioRollback(
+  appDb: DbOrTx,
+  chainId: number,
+  fence: bigint,
+  lanes?: readonly Lane[],
+): Promise<boolean> {
   const [row] = await appDb.select({ blockNumber: envioSyncCursors.blockNumber }).from(envioSyncCursors)
-    .where(and(eq(envioSyncCursors.chainId, chainId), or(gt(envioSyncCursors.blockNumber, fence), gt(envioSyncCursors.processedWatermark, fence))))
+    .where(and(
+      eq(envioSyncCursors.chainId, chainId),
+      ...(lanes?.length ? [inArray(envioSyncCursors.lane, [...lanes])] : []),
+      or(gt(envioSyncCursors.blockNumber, fence), gt(envioSyncCursors.processedWatermark, fence)),
+    ))
     .limit(1);
   return row !== undefined;
 }

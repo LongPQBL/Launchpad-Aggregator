@@ -297,4 +297,38 @@ describe('readPoolStats', () => {
         VALUES ($1,$2,$3,$4,8,$5,$5,$6,0) ON CONFLICT DO NOTHING`, [chainId, feed, round, price, updatedAt, block]);
     }
   });
+
+  it('withholds partial pre-window rolling volume even when createdTimestamp >= start, and allows strictly post-window ranges', async () => {
+    // Pool was created at block 99 (< indexedFromBlock = 150, whose block timestamp is 1500).
+    // Trades before block 150 (at timestamp 1000) represent pre-window history; trades after (2000) are inside the window.
+    await pool.query(`INSERT INTO envio_chain_progress (chain_id, head_block, indexed_from_block, updated_at)
+      VALUES ($1, 300, 150, now())
+      ON CONFLICT (chain_id) DO UPDATE SET head_block = EXCLUDED.head_block, indexed_from_block = EXCLUDED.indexed_from_block`, [chainId]);
+    const clientWithBlock = {
+      ...rpcClient,
+      async getBlock({ blockNumber }: { blockNumber: bigint }) {
+        if (blockNumber === 150n) return { timestamp: 1500n };
+        throw new Error(`Unexpected block ${blockNumber}`);
+      },
+    };
+    try {
+      // 30d window: start = 4000 - 30d << createdTimestamp (900) < indexedFromTs (1500) -> MUST return null (never partial!).
+      const vol30d = await readPoolRollingVolume(pool, key, {
+        seconds: 30 * 86_400, end: 4000, rpcClient: clientWithBlock, createdTimestamp: 900,
+      });
+      expect(vol30d).toBeNull();
+      // Window whose start === indexedFromTs (1500) can still miss earlier same-second blocks -> MUST return null.
+      const boundaryEq = await readPoolRollingVolume(pool, key, {
+        seconds: 2500, end: 4000, rpcClient: clientWithBlock, createdTimestamp: 900,
+      });
+      expect(boundaryEq).toBeNull();
+      // Window starting strictly after indexedFromTs (start = 1501 > 1500) is 100% covered -> returns exact USD volume ($4 from trade at ts=2000).
+      const strictlyAfter = await readPoolRollingVolume(pool, key, {
+        seconds: 2499, end: 4000, rpcClient: clientWithBlock, createdTimestamp: 900,
+      });
+      expect(strictlyAfter).toBe('4');
+    } finally {
+      await pool.query('DELETE FROM envio_chain_progress WHERE chain_id=$1', [chainId]);
+    }
+  });
 });

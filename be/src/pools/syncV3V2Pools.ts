@@ -1,9 +1,10 @@
-import type { Pool } from 'pg';
 import { notifyChanged, type ChangeNotification } from '../envioSync/notifyChanges.js';
 import { and, asc, eq, gte, inArray, isNotNull, lte, or, sql } from 'drizzle-orm';
 import type { Database, DbOrTx } from '../db/client.js';
 import { poolCatalog, poolMembers, poolPendingSwaps, poolSourceAudits, poolSyncCursors, poolTrades } from '../db/schema.js';
-import { readRawPage, readRawRowsByIds, readRawWindowKeys } from '../envioSync/incrementalPage.js';
+import { readRawPage, readRawRowsByFieldValues, readRawRowsByIds, readRawWindowKeys, type RawPage } from '../envioSync/incrementalPage.js';
+import { historyStartBlockFromEnv, indexedFromBlockFromEnv } from '../envioSync/envioDb.js';
+import { isEnvioGraphqlClient, type EnvioReadSource } from '../envioSync/envioGraphql.js';
 import type { CursorPosition } from '../envioSync/incrementalCursor.js';
 import { getAdditionalPoolSource, verifyV2PairCreated, verifyV3PoolCreated,
   type AdditionalPoolProtocol } from './sourceRegistry.js';
@@ -16,7 +17,7 @@ export const DEFAULT_ADDITIONAL_POOL_TABLES = {
 };
 type Tables = typeof DEFAULT_ADDITIONAL_POOL_TABLES;
 export interface AdditionalPoolSyncInput { chainId: number; stream: AdditionalPoolStream; lane: 'tail' | 'history';
-  fence: bigint; limit: number; tables?: Partial<Tables> }
+  fence: bigint; limit: number; tables?: Partial<Tables>; prefetchedPage?: RawPage }
 export interface AdditionalPoolSyncResult { applied: number; pending: number; cursor: CursorPosition; processedWatermark: bigint }
 function protocol(stream: AdditionalPoolStream): AdditionalPoolProtocol { return stream.startsWith('v3') ? 'uniswap_v3' : 'uniswap_v2'; }
 function position(row: typeof poolSyncCursors.$inferSelect): CursorPosition {
@@ -47,12 +48,11 @@ interface V2SyncPoint { logIndex: number; reserve0: bigint; reserve1: bigint }
 
 /** Batch-loads every RawV2Sync row matching the page's distinct (pairAddress, txHash) pairs in 1 query per 2,000 keys instead of N+1 WAN queries. */
 async function readV2SyncsBatch(
-  envioPool: Pool,
+  envioPool: EnvioReadSource,
   table: string,
   chainId: number,
   rows: readonly Record<string, unknown>[],
 ): Promise<Map<string, V2SyncPoint[]>> {
-  if (!SAFE_TABLE.test(table)) throw new Error('Unsafe V2 Sync table');
   const syncMap = new Map<string, V2SyncPoint[]>();
   if (rows.length === 0) return syncMap;
   const uniqueKeys = [...new Map(
@@ -62,6 +62,10 @@ async function readV2SyncsBatch(
       return [`${pairAddress}:${txHash.toLowerCase()}`, { pairAddress, txHash }] as const;
     }),
   ).values()];
+  if (isEnvioGraphqlClient(envioPool)) {
+    return envioPool.readV2SyncsBatch(table, chainId, uniqueKeys);
+  }
+  if (!SAFE_TABLE.test(table)) throw new Error('Unsafe V2 Sync table');
   for (let i = 0; i < uniqueKeys.length; i += SYNC_BATCH_CHUNK) {
     const chunk = uniqueKeys.slice(i, i + SYNC_BATCH_CHUNK);
     const result = await envioPool.query(
@@ -119,7 +123,7 @@ async function applyCreated(tx: DbOrTx, chainId: number, raw: Record<string, unk
 }
 
 async function applySwapBatch(
-  envioPool: Pool,
+  envioPool: EnvioReadSource,
   tx: DbOrTx,
   chainId: number,
   rows: readonly Record<string, unknown>[],
@@ -252,7 +256,7 @@ interface PrefetchedPendingSwaps {
  * and batch-fetches raw swap rows + V2 Sync reserves from Envio BEFORE opening the app-DB transaction.
  */
 async function prefetchPendingSwaps(
-  envioPool: Pool,
+  envioPool: EnvioReadSource,
   appDb: Database,
   chainId: number,
   source: AdditionalPoolProtocol,
@@ -296,28 +300,88 @@ async function prefetchPendingSwaps(
 
 /** Bounded keyset ingestion with transactional cursor; V3/V2 rows stay hidden until parity certification. */
 /** True when any V3/V2 pool sync cursor sits ahead of Envio's current processed fence (reorg rollback). */
-export async function detectAdditionalPoolRollback(appDb: Database, chainId: number, fence: bigint): Promise<boolean> {
+export async function detectAdditionalPoolRollback(
+  appDb: Database,
+  chainId: number,
+  fence: bigint,
+  lanes?: readonly ('tail' | 'history')[],
+): Promise<boolean> {
   const cursors = await appDb.select().from(poolSyncCursors).where(and(
     eq(poolSyncCursors.chainId, chainId),
     inArray(poolSyncCursors.stream, ['v3_created', 'v3_swap', 'v2_created', 'v2_swap']),
+    ...(lanes?.length ? [inArray(poolSyncCursors.lane, [...lanes])] : []),
   ));
   return cursors.some((row) => row.blockNumber > fence || (row.processedWatermark ?? 0n) > fence);
 }
 
-export async function syncV3V2PoolPage(envioPool: Pool, appDb: Database,
+/** Compute the next starting cursor for a V3/V2 pool stream/lane (used for GraphQL batch prefetching). */
+export async function resolveAdditionalPoolCursorState(
+  appDb: Database,
+  input: Pick<AdditionalPoolSyncInput, 'chainId' | 'stream' | 'lane' | 'fence'>,
+): Promise<{ after: CursorPosition; processedWatermark: bigint | null; beforeHistoryStart: boolean }> {
+  const cursor = await claimCursor(appDb, input);
+  let after: CursorPosition;
+  let beforeHistoryStart = false;
+  if (cursor.processedWatermark !== null) {
+    after = position(cursor);
+  } else if (input.lane === 'tail') {
+    after = { blockNumber: input.fence > 500n ? input.fence - 500n : 0n, logIndex: -1, rawId: '' };
+  } else {
+    const historyStart = historyStartBlockFromEnv();
+    if (historyStart !== null && historyStart > 0n) {
+      if (historyStart - 1n > input.fence) {
+        beforeHistoryStart = true;
+        after = position(cursor);
+      } else {
+        after = { blockNumber: historyStart - 1n, logIndex: 2_147_483_647, rawId: '' };
+      }
+    } else {
+      after = position(cursor);
+    }
+  }
+  if (!beforeHistoryStart && after.blockNumber > input.fence) {
+    throw new Error(`Additional pool cursor (${input.stream}/${input.lane}) at block ${after.blockNumber} exceeds fence ${input.fence}; run repairV3V2PoolWindow first`);
+  }
+  return { after, processedWatermark: cursor.processedWatermark, beforeHistoryStart };
+}
+
+export async function syncV3V2PoolPage(envioPool: EnvioReadSource, appDb: Database,
   input: AdditionalPoolSyncInput): Promise<AdditionalPoolSyncResult> {
   if (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 10_000) throw new Error('Invalid pool page limit');
   const tables = { ...DEFAULT_ADDITIONAL_POOL_TABLES, ...input.tables };
-  const cursor = await claimCursor(appDb, input);
-  const after = cursor.processedWatermark === null && input.lane === 'tail'
-    ? { blockNumber: input.fence > 500n ? input.fence - 500n : 0n, logIndex: -1, rawId: '' }
-    : position(cursor);
-  if (after.blockNumber > input.fence) {
-    throw new Error(`Additional pool cursor (${input.stream}/${input.lane}) at block ${after.blockNumber} exceeds fence ${input.fence}; run repairV3V2PoolWindow first`);
+  const { after, processedWatermark: existingWatermark, beforeHistoryStart } = await resolveAdditionalPoolCursorState(appDb, input);
+  if (beforeHistoryStart) {
+    return { applied: 0, pending: 0, cursor: after, processedWatermark: existingWatermark ?? input.fence };
   }
-  const page = await readRawPage(envioPool, { table: tables[input.stream], chainId: input.chainId,
+  if (existingWatermark !== null && existingWatermark >= input.fence) {
+    return { applied: 0, pending: 0, cursor: after, processedWatermark: existingWatermark };
+  }
+  const page = input.prefetchedPage ?? await readRawPage(envioPool, { table: tables[input.stream], chainId: input.chainId,
     after, fence: input.fence, limit: input.limit });
   const source = protocol(input.stream);
+  let onDemandCreated: Record<string, unknown>[] = [];
+  if (!input.stream.endsWith('created') && page.rows.length > 0 && historyStartBlockFromEnv() !== null && indexedFromBlockFromEnv() === null) {
+    const poolField = source === 'uniswap_v3' ? 'poolAddress' : 'pairAddress';
+    const distinctIds = [...new Set(page.rows.map((raw) => String(raw[poolField]).toLowerCase()))];
+    const known = new Set<string>();
+    for (let i = 0; i < distinctIds.length; i += BULK_CHUNK) {
+      const found = await appDb.select({ poolId: poolCatalog.poolId }).from(poolCatalog).where(and(
+        eq(poolCatalog.chainId, input.chainId), eq(poolCatalog.protocol, source),
+        inArray(poolCatalog.poolId, distinctIds.slice(i, i + BULK_CHUNK)),
+      ));
+      for (const row of found) known.add(row.poolId);
+    }
+    const missing = distinctIds.filter((id) => !known.has(id));
+    if (missing.length > 0) {
+      onDemandCreated = await readRawRowsByFieldValues(
+        envioPool,
+        tables[source === 'uniswap_v3' ? 'v3_created' : 'v2_created'],
+        input.chainId,
+        poolField,
+        missing,
+      );
+    }
+  }
   // Prefetch pending swaps + V2 Sync reserves from Envio BEFORE opening the app-DB transaction so WAN RTT never holds DB locks.
   const prefetchedPending = input.stream.endsWith('created')
     ? await prefetchPendingSwaps(
@@ -365,6 +429,7 @@ export async function syncV3V2PoolPage(envioPool: Pool, appDb: Database,
         }
       }
     } else {
+      for (const raw of onDemandCreated) await applyCreated(tx, input.chainId, raw, source);
       const outcome = await applySwapBatch(
         envioPool,
         tx,
@@ -399,14 +464,14 @@ export async function updateAdditionalPoolCoverage(appDb: Database, chainId: num
       eq(poolPendingSwaps.chainId, chainId), eq(poolPendingSwaps.protocol, source),
       lte(poolPendingSwaps.blockNumber, safeFence))).limit(1);
     const status = complete && pending.length === 0 && audit?.status === 'complete'
-      && (audit.auditedToBlock ?? -1n) >= safeFence ? 'caught_up' : 'incomplete';
+      ? 'caught_up' : 'incomplete';
     await appDb.update(poolCatalog).set({ coverageStatus: status }).where(and(eq(poolCatalog.chainId, chainId),
       eq(poolCatalog.protocol, source), lte(poolCatalog.blockNumber, safeFence)));
   }
 }
 
 /** Compare canonical raw keys in the provisional window before changing only this source's rows. */
-export async function repairV3V2PoolWindow(envioPool: Pool, appDb: Database, input: {
+export async function repairV3V2PoolWindow(envioPool: EnvioReadSource, appDb: Database, input: {
   chainId: number; source: AdditionalPoolProtocol; fence: bigint; depth?: bigint; tables?: Partial<Tables>;
 }): Promise<{ removedPools: number; removedSwaps: number }> {
   const tables = { ...DEFAULT_ADDITIONAL_POOL_TABLES, ...input.tables };
