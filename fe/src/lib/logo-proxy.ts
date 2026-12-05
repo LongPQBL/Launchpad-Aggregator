@@ -12,6 +12,11 @@ const FETCH_TIMEOUT_MS = 15_000;
 const SIZE = 128;
 const FAILURE_TTL_MS = 60_000;
 const MEMORY_ENTRIES = 500;
+const MAX_FAILURE_ENTRIES = 2_000;
+const RATE_WINDOW_MS = 60_000;
+const MAX_LOGO_REQUESTS_PER_WINDOW = 600;
+const MAX_TRACKED_CLIENTS = 10_000;
+const MAX_CLIENT_KEY_LENGTH = 128;
 const CID_PATH_PATTERN = /^[A-Za-z0-9]{20,100}(\/[A-Za-z0-9._-]{1,100}){0,2}$/;
 
 export function parseLogoCid(raw: string | null): string | null {
@@ -71,6 +76,15 @@ export async function getLogo(cid: string, fetchImpl: typeof fetch = fetch, now 
       failures.delete(cid);
       return image;
     } catch {
+      if (failures.size >= MAX_FAILURE_ENTRIES) {
+        for (const [k, failedTime] of failures) if (now - failedTime >= FAILURE_TTL_MS) failures.delete(k);
+      }
+      while (failures.size >= MAX_FAILURE_ENTRIES) {
+        const oldest = failures.keys().next().value;
+        if (oldest === undefined) break;
+        failures.delete(oldest);
+      }
+      failures.delete(cid);
       failures.set(cid, now);
       return null;
     } finally { inFlight.delete(cid); }
@@ -79,13 +93,26 @@ export async function getLogo(cid: string, fetchImpl: typeof fetch = fetch, now 
   return work;
 }
 
-export function resetLogoCachesForTests(): void { memory.clear(); failures.clear(); inFlight.clear(); }
+export function resetLogoCachesForTests(): void { memory.clear(); failures.clear(); inFlight.clear(); hits.clear(); }
 
 const hits = new Map<string, { count: number; resetAt: number }>();
 /** At most 600 logo requests a minute per client (a list page asks for about fifty). */
 export function allowLogoRequest(client: string, now = Date.now()): boolean {
-  const entry = hits.get(client);
-  if (!entry || entry.resetAt <= now) { hits.set(client, { count: 1, resetAt: now + 60_000 }); return true; }
+  const key = client.slice(0, MAX_CLIENT_KEY_LENGTH);
+  const entry = hits.get(key);
+  if (!entry || entry.resetAt <= now) {
+    hits.delete(key);
+    if (hits.size >= MAX_TRACKED_CLIENTS) {
+      for (const [k, value] of hits) if (value.resetAt <= now) hits.delete(k);
+    }
+    while (hits.size >= MAX_TRACKED_CLIENTS) {
+      const oldest = hits.keys().next().value;
+      if (oldest === undefined) break;
+      hits.delete(oldest);
+    }
+    hits.set(key, { count: 1, resetAt: now + RATE_WINDOW_MS });
+    return true;
+  }
   entry.count += 1;
-  return entry.count <= 600;
+  return entry.count <= MAX_LOGO_REQUESTS_PER_WINDOW;
 }

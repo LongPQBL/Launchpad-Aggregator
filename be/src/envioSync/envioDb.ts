@@ -1,13 +1,25 @@
 import type { Pool } from 'pg';
+import { DEFAULT_CHAIN_ID } from '../chains/registry.js';
 import type { Database } from '../db/client.js';
 import { envioChainProgress } from '../db/schema.js';
 
-export async function readEnvioProgress(envioPool: Pool, tableName = 'envio.chain_metadata'):
-Promise<{ processedBlock: bigint; headBlock: bigint }> {
-  const result = await envioPool.query(`SELECT latest_processed_block, block_height FROM ${tableName} WHERE chain_id = $1`, [4663]);
+const SAFE_TABLE_PATTERN = /^(?:[A-Za-z_][A-Za-z0-9_]*|"[A-Za-z_][A-Za-z0-9_]*")\.(?:[A-Za-z_][A-Za-z0-9_]*|"[A-Za-z_][A-Za-z0-9_]*")$/;
+function assertSafeTable(tableName: string): void {
+  if (!SAFE_TABLE_PATTERN.test(tableName)) {
+    throw new Error(`Unsafe or unrecognized Envio table identifier: ${tableName}`);
+  }
+}
+
+export async function readEnvioProgress(
+  envioPool: Pool,
+  tableName = 'envio.chain_metadata',
+  chainId: number = DEFAULT_CHAIN_ID,
+): Promise<{ processedBlock: bigint; headBlock: bigint }> {
+  assertSafeTable(tableName);
+  const result = await envioPool.query(`SELECT latest_processed_block, block_height FROM ${tableName} WHERE chain_id = $1`, [chainId]);
   const row = result.rows[0] as { latest_processed_block: number | string | null; block_height: number | string | null } | undefined;
   if (!row || row.latest_processed_block === null || row.block_height === null) {
-    throw new Error('Envio chain progress is unavailable for chain 4663');
+    throw new Error(`Envio chain progress is unavailable for chain ${chainId}`);
   }
   return { processedBlock: BigInt(row.latest_processed_block), headBlock: BigInt(row.block_height) };
 }
@@ -67,11 +79,13 @@ export interface EnvioRawSwapDbRow {
 // Ordered by (blockNumber, logIndex) so a mid-run failure always fails on the same row deterministically
 // (be/src/envioSync/runSync.ts's error messages name the failing row) instead of a random insertion order.
 export async function readAllRawLaunches(envioPool: Pool, tableName: string): Promise<EnvioRawLaunchDbRow[]> {
+  assertSafeTable(tableName);
   const result = await envioPool.query(`SELECT * FROM ${tableName} ORDER BY "blockNumber", "logIndex"`);
   return result.rows as EnvioRawLaunchDbRow[];
 }
 
 export async function readAllRawSwaps(envioPool: Pool, tableName: string): Promise<EnvioRawSwapDbRow[]> {
+  assertSafeTable(tableName);
   const result = await envioPool.query(`SELECT * FROM ${tableName} ORDER BY "blockNumber", "logIndex"`);
   return result.rows as EnvioRawSwapDbRow[];
 }

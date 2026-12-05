@@ -414,10 +414,12 @@ export const launchUsdCandleBuckets = pgTable('launch_usd_candle_buckets', {
   tokenAddress: text('token_address').notNull(),
   intervalSeconds: integer('interval_seconds').notNull(),
   bucketStart: bigint('bucket_start', { mode: 'number' }).notNull(),
-  open: numeric('open', { precision: 40, scale: 20 }),
-  high: numeric('high', { precision: 40, scale: 20 }),
-  low: numeric('low', { precision: 40, scale: 20 }),
-  close: numeric('close', { precision: 40, scale: 20 }),
+  // Unbounded numeric: extreme Uniswap V3/V4 edge ticks exceed numeric(40,20) (>1e20) while tiny
+  // early-curve tokens sit below 1e-20; unbounded numeric prevents both overflow errors and silent 0 truncation.
+  open: numeric('open'),
+  high: numeric('high'),
+  low: numeric('low'),
+  close: numeric('close'),
   volumeUsd: numeric('volume_usd', { precision: 40, scale: 6 }).notNull(),
   tradeCount: integer('trade_count').notNull(),
   unpricedCount: integer('unpriced_count').notNull(),

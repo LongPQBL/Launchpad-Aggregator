@@ -225,7 +225,7 @@ export interface PoolTradePage { items: readonly PoolTrade[]; nextCursor: string
 type PoolCandlesBody = paths['/v1/pools/{chainId}/{protocol}/{poolId}/candles']['get']['responses'][200]['content']['application/json'];
 export type PoolCandle = Required<NonNullable<PoolCandlesBody['items']>[number]>;
 export interface PoolCandlePage { items: readonly PoolCandle[]; complete: boolean }
-export async function getPoolTrades(pool: PoolSummary, cursor?: string): Promise<PoolTradePage> {
+export async function getPoolTrades(pool: Pick<PoolSummary, 'chainId' | 'protocol' | 'poolId' | 'displayedToken'>, cursor?: string): Promise<PoolTradePage> {
   return request<PoolTradePage>(`/v1/pools/${pool.chainId}/${pool.protocol}/${encodeURIComponent(pool.poolId)}/trades`,
     { displayedToken: pool.displayedToken, cursor });
 }

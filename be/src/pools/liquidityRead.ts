@@ -1,7 +1,7 @@
 import { encodeAbiParameters, hexToBigInt, keccak256, numberToHex, parseAbi, type Address, type Hex } from 'viem';
+import { DEFAULT_CHAIN_ID, getChainContracts } from '../chains/registry.js';
 import type { UsdPriceClient } from '../market/usdPricing.js';
 
-const POOL_MANAGER = '0x8366a39cc670b4001a1121b8f6a443a643e40951' as Address;
 const MIN_TICK = -887_272;
 const MAX_TICK = 887_272;
 // More words than this means a very fine tick spacing; the read stops instead of returning a partial tick set.
@@ -17,7 +17,7 @@ const v3Abi = parseAbi([
 const managerAbi = parseAbi(['function extsload(bytes32 slot) view returns (bytes32)']);
 
 export type LiquidityClient = UsdPriceClient & { getBlockNumber(): Promise<bigint> };
-export interface LiquidityPool { protocol: 'uniswap_v3' | 'uniswap_v4'; poolId: string; tickSpacing: number }
+export interface LiquidityPool { chainId?: number; protocol: 'uniswap_v3' | 'uniswap_v4'; poolId: string; tickSpacing: number }
 export interface TickLiquidity { tick: number; liquidityNet: bigint }
 export type PoolLiquidityRead =
   | { ok: true; blockNumber: bigint; tick: number; sqrtPriceX96: bigint; liquidity: bigint; ticks: TickLiquidity[] }
@@ -68,6 +68,8 @@ export async function readPoolLiquidity(client: LiquidityClient, pool: Liquidity
   if (maxWord - minWord + 1 > (options.maxWords ?? DEFAULT_MAX_WORDS)) return { ok: false, reason: 'too_many_ticks' };
   const words = Array.from({ length: maxWord - minWord + 1 }, (_, index) => minWord + index);
   try {
+    const chainId = pool.chainId ?? client.chain?.id ?? DEFAULT_CHAIN_ID;
+    if (client.chain !== undefined && client.chain.id !== chainId) return { ok: false, reason: 'read_failed' };
     const blockNumber = await client.getBlockNumber();
     if (pool.protocol === 'uniswap_v3') {
       const address = pool.poolId as Address;
@@ -84,8 +86,10 @@ export async function readPoolLiquidity(client: LiquidityClient, pool: Liquidity
       });
       return { ok: true, blockNumber, tick: Number(slot0[1]), sqrtPriceX96: slot0[0], liquidity, ticks };
     }
+    const poolManager = getChainContracts(chainId)?.v4PoolManager;
+    if (!poolManager) return { ok: false, reason: 'read_failed' };
     const stateSlot = v4StateSlot(pool.poolId);
-    const read = async (slot: bigint): Promise<bigint> => hexToBigInt(await client.readContract({ address: POOL_MANAGER, abi: managerAbi, functionName: 'extsload', args: [numberToHex(slot, { size: 32 })], blockNumber }) as Hex);
+    const read = async (slot: bigint): Promise<bigint> => hexToBigInt(await client.readContract({ address: poolManager, abi: managerAbi, functionName: 'extsload', args: [numberToHex(slot, { size: 32 })], blockNumber }) as Hex);
     const [slot0, liquidityWord] = await Promise.all([read(stateSlot), read(stateSlot + 3n)]);
     const sqrtPriceX96 = slot0 & ((1n << 160n) - 1n);
     if (sqrtPriceX96 === 0n) return { ok: false, reason: 'read_failed' }; // an uninitialized pool

@@ -48,8 +48,9 @@ describe('readVenueAmounts', () => {
     const readContract = vi.fn(async ({ functionName, args }: { functionName: string; args?: readonly unknown[] }) => {
       expect(functionName).toBe('getPoolTVL');
       expect((args?.[1] as { hooks: string }).hooks.toLowerCase()).toBe('0xe5e702641ea86f4ae6cc3cdaed2b886f976be044');
-      return { coreAmount0: 809_000n, coreAmount1: 10_000n, sqrtPriceX96: 2n ** 96n,
-        hasCustomAccounting: true, statsStatus: 1 };
+      return { coreAmount0: 809_000n, coreAmount1: 10_000n, hookReserves0: 0n, hookReserves1: 0n,
+        hookEffective0: 0n, hookEffective1: 0n, sqrtPriceX96: 2n ** 96n,
+        hookPermissions: 0b10000001000100, hasCustomAccounting: true, statsStatus: 1 };
     });
     expect(await readVenueAmounts({ readContract }, { kind: 'v4_pool',
       ref: '0x6eb457f0729bd458608099505990f03d8a6af91202f936124f72ad76c96f6fe1',

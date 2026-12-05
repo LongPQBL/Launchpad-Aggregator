@@ -66,6 +66,47 @@ export async function findRoundAtOrBefore(pool: Pool, chainId: number, feedAddre
   };
 }
 
+const BATCH_ROUND_CHUNK = 2_000;
+
+/**
+ * Batch lookup of the latest oracle round at or before each `(blockNumber, logIndex)` position
+ * in a single LATERAL SQL query per chunk, eliminating N+1 per-trade DB round trips.
+ */
+export async function findRoundsAtOrBeforeBatch(
+  pool: Pool, chainId: number, feedAddress: string,
+  positions: readonly { blockNumber: bigint; logIndex: number }[],
+): Promise<(PriceRound | null)[]> {
+  if (positions.length === 0) return [];
+  const feed = feedAddress.toLowerCase();
+  const results = new Array<PriceRound | null>(positions.length).fill(null);
+  for (let offset = 0; offset < positions.length; offset += BATCH_ROUND_CHUNK) {
+    const chunk = positions.slice(offset, offset + BATCH_ROUND_CHUNK);
+    const indexes = chunk.map((_, idx) => offset + idx);
+    const blocks = chunk.map((pos) => pos.blockNumber.toString());
+    const logIndexes = chunk.map((pos) => pos.logIndex);
+    const queried = await pool.query(
+      `SELECT p.idx, r.round_id, r.answer_raw, r.decimals, r.started_at, r.updated_at, r.block_number, r.log_index
+       FROM unnest($3::int[], $4::bigint[], $5::int[]) AS p(idx, block_number, log_index)
+       LEFT JOIN LATERAL (
+         SELECT round_id, answer_raw, decimals, started_at, updated_at, block_number, log_index
+         FROM quote_usd_price_rounds
+         WHERE chain_id = $1 AND feed_address = $2 AND (block_number, log_index) <= (p.block_number, p.log_index)
+         ORDER BY block_number DESC, log_index DESC LIMIT 1
+       ) r ON true`,
+      [chainId, feed, indexes, blocks, logIndexes],
+    );
+    for (const row of queried.rows as Record<string, unknown>[]) {
+      if (row.round_id === null || row.round_id === undefined) continue;
+      results[Number(row.idx)] = {
+        roundId: BigInt(String(row.round_id)), answerRaw: BigInt(String(row.answer_raw)), decimals: Number(row.decimals),
+        startedAt: Number(row.started_at), updatedAt: Number(row.updated_at),
+        blockNumber: BigInt(String(row.block_number)), logIndex: Number(row.log_index),
+      };
+    }
+  }
+  return results;
+}
+
 export async function findLatestRound(pool: Pool, chainId: number, feedAddress: string): Promise<PriceRound | null> {
   const result = await pool.query(
     `SELECT round_id, answer_raw, decimals, started_at, updated_at, block_number, log_index FROM quote_usd_price_rounds

@@ -1,3 +1,5 @@
+import { launchpadActivityLabel } from './launchpads';
+
 export function formatQuote(value: string | null, symbol: string | null): string {
   if (value === null) return '—';
   return `${value} ${symbol ?? '—'}`;
@@ -7,22 +9,27 @@ export function formatQuote(value: string | null, symbol: string | null): string
 // a per-token price far below $1) away to "0" — add enough extra digits to keep it meaningful.
 // At or above 1 unit, every caller's stated baseDecimals applies unchanged.
 function dynamicDecimals(numeric: number, baseDecimals: number): number {
-  if (!Number.isFinite(numeric) || numeric <= 0 || numeric >= 1) return baseDecimals;
-  return -Math.floor(Math.log10(numeric)) + baseDecimals - 1;
+  const abs = Math.abs(numeric);
+  if (!Number.isFinite(abs) || abs <= 0 || abs >= 1) return Math.min(100, baseDecimals);
+  return Math.min(100, -Math.floor(Math.log10(abs)) + baseDecimals - 1);
 }
 
 // For a per-token unit price, not a token/quote amount — formatQuote above keeps those exact,
 // unrounded.
 export function formatPrice(value: string | null, symbol: string | null): string {
-  if (value === null) return '—';
+  if (value === null || value.trim() === '') return '—';
   const numeric = Number(value);
+  if (!Number.isFinite(numeric)) return '—';
   // Below 1 unit, show exactly 3 significant (non-zero-leading) digits instead of a fixed decimal
   // count — a fixed 2-decimal count would round every Pons-scale price (far below $1) to 0.00.
   // At or above 1 unit, 2 decimals is always enough and this intentionally does NOT scale up to 3.
-  const decimals = Number.isFinite(numeric) && numeric > 0 && numeric < 1
-    ? -Math.floor(Math.log10(numeric)) + 2
+  const abs = Math.abs(numeric);
+  const decimals = abs > 0 && abs < 1
+    ? Math.min(100, -Math.floor(Math.log10(abs)) + 2)
     : 2;
-  return `${numeric.toFixed(decimals)} ${symbol ?? '—'}`;
+  const formatted = abs.toFixed(decimals);
+  const sign = numeric < 0 && Number(formatted) !== 0 ? '-' : '';
+  return `${sign}${formatted} ${symbol ?? '—'}`;
 }
 
 // Transaction-row amounts (token/quote/USD columns): 2 decimals, but never silently round a real
@@ -32,14 +39,32 @@ export function formatPrice(value: string | null, symbol: string | null): string
 const COMPACT_AMOUNT = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 2 });
 
 export function formatAmount(value: string | null, decimals = 2): string {
-  if (value === null) return '—';
+  if (value === null || value.trim() === '') return '—';
   const numeric = Number(value);
+  if (!Number.isFinite(numeric)) return '—';
   if (numeric === 0) return (0).toFixed(0);
-  if (Math.abs(numeric) < 0.01) return '<0.01';
+  const abs = Math.abs(numeric);
+  if (abs < 0.01) return numeric < 0 ? '-<0.01' : '<0.01';
   // From 1,000 up, abbreviate the way Uniswap's transaction table does ("12.3M") instead of a long digit string.
-  if (decimals === 2 && Math.abs(numeric) >= 1_000) return COMPACT_AMOUNT.format(numeric);
-  const fixed = numeric.toFixed(decimals);
-  return decimals === 2 ? fixed.replace(/(\.\d*?[1-9])0+$|\.0+$/, '$1') : fixed;
+  if (decimals === 2 && abs >= 1_000) return COMPACT_AMOUNT.format(numeric);
+  const fixed = abs.toFixed(Math.min(100, decimals));
+  const sign = numeric < 0 && Number(fixed) !== 0 ? '-' : '';
+  const trimmed = decimals === 2 ? fixed.replace(/(\.\d*?[1-9])0+$|\.0+$/, '$1') : fixed;
+  return `${sign}${trimmed}`;
+}
+
+// Transaction-row USD amounts: places sign and sub-cent comparator outside `$` (`<$0.01`, `-<$0.01`, `-$100.00`).
+export function formatUsdAmount(value: string | null): string {
+  if (value === null || value.trim() === '') return '—';
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) return '—';
+  if (numeric === 0) return '$0';
+  const abs = Math.abs(numeric);
+  if (abs < 0.01) return numeric < 0 ? '-<$0.01' : '<$0.01';
+  if (abs >= 1_000) return `${numeric < 0 ? '-' : ''}$${COMPACT_AMOUNT.format(abs)}`;
+  const fixed = abs.toFixed(2);
+  const sign = numeric < 0 && Number(fixed) !== 0 ? '-' : '';
+  return `${sign}$${fixed.replace(/(\.\d*?[1-9])0+$|\.0+$/, '$1')}`;
 }
 
 // decimals is required, not defaulted: callers state their own context explicitly (1 for list/detail
@@ -47,19 +72,49 @@ export function formatAmount(value: string | null, decimals = 2): string {
 // silently inheriting whatever a shared default happens to be. Only applies once the value reaches
 // 1 unit — see dynamicDecimals.
 export function formatUsd(value: string | null, decimals: number): string {
-  if (value === null) return '—';
+  if (value === null || value.trim() === '') return '—';
   const numeric = Number(value);
-  return `$${numeric.toFixed(dynamicDecimals(numeric, decimals))}`;
+  if (!Number.isFinite(numeric)) return '—';
+  const abs = Math.abs(numeric);
+  const formatted = abs.toFixed(dynamicDecimals(abs, decimals));
+  const sign = numeric < 0 && Number(formatted) !== 0 ? '-' : '';
+  return `${sign}$${formatted}`;
+}
+
+// For per-token USD prices (headline price, hover readout, pool header, search, portfolio, 52W):
+// 2 fixed decimals at or above $1; below $1, 3 significant (non-zero-leading) digits with trailing
+// fractional zeros beyond 2 decimal places trimmed — matching Pons and chart-axis precision so
+// sub-cent tokens like $0.00000273 or $0.0777 are never truncated to $0.000003 or $0.078.
+export function formatUsdPrice(value: string | null): string {
+  if (value === null || value.trim() === '') return '—';
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) return '—';
+  const abs = Math.abs(numeric);
+  if (abs === 0) return '$0.00';
+  if (abs >= 1) {
+    const sign = numeric < 0 ? '-' : '';
+    return `${sign}$${abs.toFixed(2)}`;
+  }
+  const decimals = Math.min(100, -Math.floor(Math.log10(abs)) + 2);
+  const fixed = abs.toFixed(decimals);
+  const dot = fixed.indexOf('.');
+  let end = fixed.length;
+  while (dot !== -1 && end > dot + 3 && fixed[end - 1] === '0') end -= 1;
+  const trimmed = fixed.slice(0, end);
+  const sign = numeric < 0 && Number(trimmed) !== 0 ? '-' : '';
+  return `${sign}$${trimmed}`;
 }
 
 // For list/detail headline figures (FDV, TVL, market cap, volume): from $1,000 up, abbreviates the
 // way Uniswap does ("$1.2M") instead of printing a long digit string. Below that it is exactly
 // formatUsd. Not for amounts a user acts on (trade inputs, transaction rows) — those stay exact.
 export function formatUsdCompact(value: string | null, decimals: number): string {
-  if (value === null) return '—';
+  if (value === null || value.trim() === '') return '—';
   const numeric = Number(value);
   if (!Number.isFinite(numeric) || Math.abs(numeric) < 1_000) return formatUsd(value, decimals);
-  return `$${new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: decimals }).format(numeric)}`;
+  const formatted = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: decimals }).format(Math.abs(numeric));
+  const sign = numeric < 0 ? '-' : '';
+  return `${sign}$${formatted}`;
 }
 
 export type PercentDirection = 'up' | 'down' | 'flat';
@@ -67,10 +122,12 @@ export type PercentDirection = 'up' | 'down' | 'flat';
 // text is unsigned — the caller renders a ▲/▼ for direction (see PercentChange in launch-list.tsx)
 // instead of a +/- sign, matching the reference UI, so direction is reported separately.
 export function formatPercent(value: string | null): { text: string; className: string; direction: PercentDirection } {
-  if (value === null) return { text: '—', className: 'text-muted-foreground', direction: 'flat' };
+  if (value === null || value.trim() === '') return { text: '—', className: 'text-muted-foreground', direction: 'flat' };
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return { text: '—', className: 'text-muted-foreground', direction: 'flat' };
   // Direction follows the rounded figure: -0.001 displays as 0.00%, so it must not render as a red down arrow.
-  const rounded = Math.abs(Number(value)).toFixed(2);
-  const numeric = Number(rounded) === 0 ? 0 : Number(value);
+  const rounded = Math.abs(parsed).toFixed(2);
+  const numeric = Number(rounded) === 0 ? 0 : parsed;
   // A move of thousands of percent (a new token's first day) is shown compact (1.59K%) so it never overflows its column.
   const shown = Math.abs(numeric) >= 1000
     ? new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 2 }).format(Math.abs(numeric)) : rounded;
@@ -112,16 +169,10 @@ export function formatSide(side: string): string {
   return side;
 }
 
-const ACTIVITY_KIND_LABELS: Record<string, string> = {
-  protocol_buyback: 'Buyback by Pons',
-  protocol_fee_conversion: 'Fee conversion by Pons',
-  protocol_internal: 'Internal Pons transaction',
-};
-
 // Returns null for an ordinary user trade: callers fall back to formatSide instead of
 // implying the trade was placed by the user's own wallet.
-export function formatActivityKind(activityKind: string): string | null {
-  return ACTIVITY_KIND_LABELS[activityKind] ?? null;
+export function formatActivityKind(activityKind: string, platform = 'pons'): string | null {
+  return launchpadActivityLabel(activityKind, platform);
 }
 
 const LIFECYCLE_STATUS_LABELS: Record<string, string> = {
@@ -180,6 +231,6 @@ export function computeChartPrecision(values: readonly string[]): { precision: n
   const min = Math.min(...numbers);
   if (min >= 1) return DEFAULT_CHART_PRICE_FORMAT;
   const magnitude = Math.floor(Math.log10(min));
-  const precision = Math.max(2, -magnitude + 2);
+  const precision = Math.min(20, Math.max(2, -magnitude + 2));
   return { precision, minMove: 10 ** -precision };
 }

@@ -58,11 +58,11 @@ describe('PoolTransactionList', () => {
     expect(screen.getByText(/^Buy /)).toBeInTheDocument();
   });
 
-  it('flips Buy to Sell (and vice versa) when the flip link makes currency1 the displayed token', () => {
-    render(<PoolTransactionList trades={[trade({ side: 'buy' })]} displayedSymbol="ETH" otherSymbol="MOCK1"
+  it('preserves the API side when currency1 is displayed, because GET /pools/.../trades already computes side relative to displayedToken', () => {
+    render(<PoolTransactionList trades={[trade({ side: 'buy' })]} displayedSymbol="MOCK1" otherSymbol="ETH"
       displayedDecimals={18} otherDecimals={18} displayedIsCurrency0={false} explorerBase={null} />);
-    expect(screen.getByText(/^Sell /)).toBeInTheDocument();
-    expect(screen.queryByText(/^Buy /)).not.toBeInTheDocument();
+    expect(screen.getByText(/^Buy MOCK1$/)).toBeInTheDocument();
+    expect(screen.queryByText(/^Sell /)).not.toBeInTheDocument();
   });
 
   it('links the wallet and tx hash to the explorer when one is known', () => {

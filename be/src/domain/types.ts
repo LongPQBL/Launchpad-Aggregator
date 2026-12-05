@@ -2,7 +2,8 @@ import type { Address, Hash } from 'viem';
 
 export type VenueKind = 'v3_pool' | 'curve' | 'v4_pool';
 export type LifecycleStatus = 'trading' | 'swept' | 'graduated' | 'rescued';
-export type ProtocolVersion = 'v1' | 'v2';
+export type LaunchpadPlatform = string;
+export type ProtocolVersion = string;
 export type TradeSide = 'buy' | 'sell';
 export type TradeActivityKind = 'user_trade' | 'protocol_buyback' | 'protocol_fee_conversion' | 'protocol_internal';
 export type CoverageStatus = 'backfilling' | 'caught_up' | 'degraded';
@@ -26,7 +27,7 @@ export interface Launch {
   name: string | null;
   symbol: string | null;
   tokenDecimals: number | null;
-  platform: 'pons';
+  platform: LaunchpadPlatform;
   protocolVersion: ProtocolVersion;
   sourceId: string;
   sourceLogId: string;

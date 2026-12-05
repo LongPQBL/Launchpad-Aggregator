@@ -11,7 +11,8 @@ import { LAUNCH_CHANGED_EVENT } from '@/hooks/live-events';
 import { useLiveFirstPage } from '@/hooks/use-live-first-page';
 import { refreshRowsInPlace } from '@/lib/merge-refreshed-page';
 import { cn } from '@/lib/utils';
-import { launchpadName, launchpadIconSrc, LaunchpadIcon } from './launchpad-icon';
+import { launchpadName, launchpadIconSrc, ROADMAP_PLATFORMS } from '@/api/launchpads';
+import { LaunchpadIcon } from './launchpad-icon';
 import { TokenCell } from './token-cell';
 
 export interface LaunchListProps {
@@ -34,7 +35,6 @@ const TABS = [
   { value: 'all', label: 'All' },
   { value: 'recent', label: 'Recently launched' },
 ] as const;
-const ROADMAP_PLATFORMS = ['pons', 'full.fun', 'bow', 'noxa', 'bankr', 'pools.xyz', 'letscash.fun', 'long', 'varo'] as const;
 
 interface CurrentFilters {
   chainId?: number | readonly number[];
@@ -438,8 +438,8 @@ export function LaunchList({ page, sources, error, rankingUnavailable = false, c
               return (
                 <div key={sort} role="columnheader" style={{ width: launchColumnWidth(index + 3) }} aria-sort={active ? sortDirection === 'asc' ? 'ascending' : 'descending' : undefined}
                   className={cn('text-muted-foreground md:table-cell md:h-10 md:px-2 md:text-right md:align-middle md:text-sm md: lg:px-4',
-                    active && 'text-white')}>
-                  <button type="button" className={cn('ml-auto flex items-center gap-1 text-inherit focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring', active ? 'hover:text-white' : 'hover:text-foreground')}
+                    active && 'text-foreground dark:text-white')}>
+                  <button type="button" className={cn('ml-auto flex items-center gap-1 text-inherit focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring', active ? 'hover:text-foreground dark:hover:text-white' : 'hover:text-foreground')}
                     onClick={() => {
                       const direction = active ? sortDirection === 'asc' ? 'desc' : 'asc' : defaultDirection(sort);
                       void refreshFilters({ ...current, tab: sort === 'recent' ? 'recent' : 'all', sort, direction });

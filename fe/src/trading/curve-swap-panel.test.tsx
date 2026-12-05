@@ -649,7 +649,7 @@ describe('two-way amounts', () => {
     render(panel(nativeQuote));
     fireEvent.change(screen.getByLabelText('Buy amount'), { target: { value: '10' } });
     await act(async () => { await vi.advanceTimersByTimeAsync(400); });
-    expect(reverse.makeCurve).toHaveBeenCalledWith({}, { curveAddress: curve, direction: 'buy', tokenAddress: token, quoteAssetAddress: nativeQuote.address, isNativeQuote: true });
+    expect(reverse.makeCurve).toHaveBeenCalledWith({}, { curveAddress: curve, direction: 'buy', tokenAddress: token, quoteAssetAddress: nativeQuote.address, isNativeQuote: true, chainId: 4663 });
     expect(reverse.solve).toHaveBeenCalledWith(10_000_000_000_000_000_000n, expect.anything());
     expect(screen.getByLabelText('Sell amount')).toHaveValue('1');
     vi.useRealTimers();
@@ -661,7 +661,7 @@ describe('two-way amounts', () => {
     flip();
     fireEvent.change(screen.getByLabelText('Buy amount'), { target: { value: '1' } });
     await act(async () => { await vi.advanceTimersByTimeAsync(400); });
-    expect(reverse.makeCurve).toHaveBeenLastCalledWith({}, { curveAddress: curve, direction: 'sell', tokenAddress: token, quoteAssetAddress: erc20Quote.address, isNativeQuote: false });
+    expect(reverse.makeCurve).toHaveBeenLastCalledWith({}, { curveAddress: curve, direction: 'sell', tokenAddress: token, quoteAssetAddress: erc20Quote.address, isNativeQuote: false, chainId: 4663 });
     vi.useRealTimers();
   });
 

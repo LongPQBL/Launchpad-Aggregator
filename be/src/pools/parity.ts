@@ -4,7 +4,7 @@ import type { Database } from '../db/client.js';
 import { poolPendingSwaps, poolSourceAudits, poolSyncCursors } from '../db/schema.js';
 import { and, eq, lte } from 'drizzle-orm';
 import { DEFAULT_ADDITIONAL_POOL_TABLES } from './syncV3V2Pools.js';
-import { SOURCE_DEPLOYMENT_BLOCK, V2_FACTORY, V3_FACTORY, type AdditionalPoolProtocol } from './sourceRegistry.js';
+import { getAdditionalPoolSource, type AdditionalPoolProtocol } from './sourceRegistry.js';
 
 export interface SourceLog { blockNumber: string; blockHash: string; transactionHash: string; logIndex: string }
 export interface SourceLogReader { getLogs(input: { address: string; topic: string; fromBlock: bigint; toBlock: bigint }): Promise<SourceLog[]> }
@@ -32,14 +32,15 @@ function differences(rpc: SourceLog[], raw: { blockHash: string; txHash: string;
 /** Compare bounded canonical factory and one verified pool's Swap logs against Envio raw rows. */
 export async function comparePoolSourceWindow(envioPool: Pool, rpc: SourceLogReader,
   input: PoolParityInput): Promise<PoolParityReport> {
-  if (input.chainId !== 4663 || input.fromBlock < SOURCE_DEPLOYMENT_BLOCK[input.protocol]
+  const poolSource = getAdditionalPoolSource(input.chainId, input.protocol);
+  if (!poolSource || input.fromBlock < poolSource.deploymentBlock
     || input.toBlock < input.fromBlock || input.toBlock - input.fromBlock > 10_000n) throw new Error('Invalid parity window');
   const tables = { ...DEFAULT_ADDITIONAL_POOL_TABLES, ...input.tables };
   const prefix = input.protocol === 'uniswap_v3' ? 'v3' : 'v2';
   const factoryTable = tables[`${prefix}_created`];
   const swapTable = tables[`${prefix}_swap`];
   if (!SAFE_TABLE.test(factoryTable) || !SAFE_TABLE.test(swapTable)) throw new Error('Unsafe parity table');
-  const factoryAddress = input.protocol === 'uniswap_v3' ? V3_FACTORY : V2_FACTORY;
+  const factoryAddress = poolSource.factory;
   const [factoryLogs, poolLogs, rawFactory, rawSwaps] = await Promise.all([
     rpc.getLogs({ address: factoryAddress, topic: keccak256(toHex(signatures[input.protocol].factory)),
       fromBlock: input.fromBlock, toBlock: input.toBlock }),
@@ -75,9 +76,11 @@ export async function recordPoolSourceParity(appDb: Database, report: PoolParity
   const status = report.mismatches.length > 0 ? 'mismatch'
     : report.complete && sampledToBlock >= safeHead && caughtUp && pending.length === 0
     ? 'complete' : 'pending';
+  const poolSource = getAdditionalPoolSource(chainId, source);
+  if (!poolSource) throw new Error(`Unsupported pool source ${source} for chain ${chainId}`);
   await appDb.insert(poolSourceAudits).values({ chainId, protocol: source,
-    factoryAddress: source === 'uniswap_v3' ? V3_FACTORY : V2_FACTORY,
-    deploymentBlock: SOURCE_DEPLOYMENT_BLOCK[source], auditedToBlock: sampledToBlock, status, checkedAt: new Date() })
+    factoryAddress: poolSource.factory,
+    deploymentBlock: poolSource.deploymentBlock, auditedToBlock: sampledToBlock, status, checkedAt: new Date() })
     .onConflictDoUpdate({ target: [poolSourceAudits.chainId, poolSourceAudits.protocol],
       set: { auditedToBlock: sampledToBlock, status, checkedAt: new Date() } });
   return status;

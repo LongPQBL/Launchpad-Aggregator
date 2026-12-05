@@ -9,7 +9,9 @@ import {
   formatQuote,
   formatSide,
   formatUsd,
+  formatUsdAmount,
   formatUsdCompact,
+  formatUsdPrice,
   formatVenueKind,
   toChartValue,
 } from './format';
@@ -27,9 +29,41 @@ describe('formatUsd', () => {
     expect(formatUsd('45.875', 2)).toBe('$45.88');
   });
 
+  it('places the minus sign before the dollar sign for negative values', () => {
+    expect(formatUsd('-100', 2)).toBe('-$100.00');
+    expect(formatUsd('-0.0042', 2)).toBe('-$0.0042');
+  });
+
   it('keeps enough decimal digits for a sub-$1 FDV that the fixed decimal count alone would round away to $0.0', () => {
     // A freshly launched curve's first trade: see be/src/market/tokenStats.test.ts for the same figure.
     expect(formatUsd('0.00000000000002437968643389', 1)).toBe('$0.00000000000002');
+  });
+});
+
+describe('formatUsdPrice', () => {
+  it('shows "—" for null, empty, or non-finite values and $0.00 for zero', () => {
+    expect(formatUsdPrice(null)).toBe('—');
+    expect(formatUsdPrice('')).toBe('—');
+    expect(formatUsdPrice('   ')).toBe('—');
+    expect(formatUsdPrice('NaN')).toBe('—');
+    expect(formatUsdPrice('0')).toBe('$0.00');
+  });
+
+  it('shows 2 fixed decimals at or above $1 with proper negative sign placement', () => {
+    expect(formatUsdPrice('2')).toBe('$2.00');
+    expect(formatUsdPrice('12.5')).toBe('$12.50');
+    expect(formatUsdPrice('-100')).toBe('-$100.00');
+  });
+
+  it('keeps 3 significant digits for sub-$1 prices while trimming trailing zeros past 2 decimal places', () => {
+    expect(formatUsdPrice('0.00000273')).toBe('$0.00000273');
+    expect(formatUsdPrice('0.077719')).toBe('$0.0777');
+    expect(formatUsdPrice('0.00043721')).toBe('$0.000437');
+    expect(formatUsdPrice('0.113')).toBe('$0.113');
+    expect(formatUsdPrice('0.0000042')).toBe('$0.0000042');
+    expect(formatUsdPrice('0.05')).toBe('$0.05');
+    expect(formatUsdPrice('0.5')).toBe('$0.50');
+    expect(formatUsdPrice('-0.113')).toBe('-$0.113');
   });
 });
 
@@ -41,10 +75,25 @@ describe('formatAmount', () => {
   });
 });
 
+describe('formatUsdAmount', () => {
+  it('formats sub-cent, negative, compact, and unavailable USD amounts with proper sign placement', () => {
+    expect(formatUsdAmount(null)).toBe('—');
+    expect(formatUsdAmount('')).toBe('—');
+    expect(formatUsdAmount('NaN')).toBe('—');
+    expect(formatUsdAmount('0')).toBe('$0');
+    expect(formatUsdAmount('0.004')).toBe('<$0.01');
+    expect(formatUsdAmount('-0.004')).toBe('-<$0.01');
+    expect(formatUsdAmount('-100')).toBe('-$100');
+    expect(formatUsdAmount('12.50')).toBe('$12.5');
+    expect(formatUsdAmount('1500')).toBe('$1.5K');
+  });
+});
+
 describe('formatUsdCompact', () => {
   it('abbreviates from $1,000 up and leaves smaller values exactly as formatUsd does', () => {
     expect(formatUsdCompact('1234567.8', 1)).toBe('$1.2M');
     expect(formatUsdCompact('45200', 1)).toBe('$45.2K');
+    expect(formatUsdCompact('-1250000', 1)).toBe('-$1.3M');
     expect(formatUsdCompact('269.17', 1)).toBe('$269.2');
     expect(formatUsdCompact(null, 1)).toBe('—');
   });

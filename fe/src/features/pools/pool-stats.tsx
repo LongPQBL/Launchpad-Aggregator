@@ -6,6 +6,7 @@ import { formatPoolUsd, isYoungerThan24h, poolAge } from './pool-format';
 import { PoolBalances } from './pool-balances';
 
 export interface PoolStatsProps {
+  chainId?: number;
   protocol: string;
   poolAddress: Address;
   fee: number;
@@ -30,15 +31,17 @@ export interface PoolStatsProps {
 // No Total APR: annualizing one day of fees over TVL is a real metric some
 // dashboards show, but it was dropped from this page's scope rather than shipped as an estimate.
 const NO_HOOK = '0x0000000000000000000000000000000000000000';
+const DYNAMIC_FEE_FLAG = 0x800000;
 function feesUsd(volume24hUsd: string | null, fee: number, hooks: string | null | undefined): string | null {
   if (volume24hUsd === null) return null;
+  if ((fee & DYNAMIC_FEE_FLAG) !== 0) return null;
   if (hooks && hooks.toLowerCase() !== NO_HOOK) return null;
   const volume = Number(volume24hUsd);
   if (!Number.isFinite(volume)) return null;
   return String(volume * (fee / 1_000_000));
 }
 
-export function PoolStats({ protocol, poolAddress, fee, hooks = null, tvlUsd, volume24hUsd, volume24hChange = null, tvlChange = null, createdTimestamp, priceInQuote, poolBalances, displayed, other }: PoolStatsProps) {
+export function PoolStats({ chainId, protocol, poolAddress, fee, hooks = null, tvlUsd, volume24hUsd, volume24hChange = null, tvlChange = null, createdTimestamp, priceInQuote, poolBalances, displayed, other }: PoolStatsProps) {
   return (
     <Card className="rounded-[20px] border-0 bg-muted">
       <CardHeader className="p-5 pb-0"><h2 className="text-2xl">Stats</h2></CardHeader>
@@ -46,7 +49,7 @@ export function PoolStats({ protocol, poolAddress, fee, hooks = null, tvlUsd, vo
         <div className="col-span-full">
           <h3 className="text-sm text-muted-foreground">Pool balances</h3>
           <div className="mt-1">
-            <PoolBalances protocol={protocol} poolAddress={poolAddress} displayed={displayed} other={other}
+            <PoolBalances chainId={chainId} protocol={protocol} poolAddress={poolAddress} displayed={displayed} other={other}
               priceInQuote={priceInQuote} poolBalances={poolBalances} />
           </div>
         </div>

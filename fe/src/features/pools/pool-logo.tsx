@@ -1,4 +1,5 @@
 import Image from 'next/image';
+import { chainIcon, chainName } from '@/api/chains';
 import { TokenImage } from '@/features/launches/token-logo';
 
 export interface PoolLogoToken {
@@ -26,6 +27,7 @@ export function PoolLogo({ token0, token1, chainId, size = 'default' }: PoolLogo
   const logoStack = small ? 'h-8 w-12' : detail ? 'h-14 w-[82px] group-data-[compact=true]:h-10 group-data-[compact=true]:w-[60px]' : 'h-12 w-[72px]';
   const secondLogoOffset = small ? 'left-4' : detail ? 'left-7 group-data-[compact=true]:left-5' : 'left-6';
   const badge = small ? 'h-4 w-4' : detail ? 'h-[23px] w-[23px] group-data-[compact=true]:h-[17px] group-data-[compact=true]:w-[17px]' : 'h-4 w-4';
+  const badgeIcon = chainId === undefined ? undefined : chainIcon(chainId);
   return (
     <span className={`relative inline-flex shrink-0 ${logoStack}`}>
       <span className={`absolute ${secondLogoOffset} top-0 ${circle} overflow-hidden rounded-full bg-card`}>
@@ -34,10 +36,10 @@ export function PoolLogo({ token0, token1, chainId, size = 'default' }: PoolLogo
       <span className={`absolute left-0 top-0 ${circle} overflow-hidden rounded-full bg-card`}>
         <TokenImage logoUri={token0.logoUri} symbol={token0.symbol} className={circle} />
       </span>
-      {chainId === 4663 && (
+      {badgeIcon && chainId !== undefined && (
         <Image
-          src="/images/chains/robinhood-chain.png"
-          alt="Robinhood Chain"
+          src={badgeIcon}
+          alt={chainName(chainId)}
           width={16}
           height={16}
           unoptimized

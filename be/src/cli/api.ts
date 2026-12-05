@@ -8,21 +8,20 @@ import { createPoolApiStore } from '../api/poolStore.js';
 import { createSearchStore } from '../api/searchStore.js';
 import { createWalletStore } from '../api/walletStore.js';
 import { createDatabase } from '../db/client.js';
-import { createRobinhoodPublicClient } from '../chains/robinhood.js';
-import { startRpcKeepWarm } from '../chains/keepWarm.js';
+import { createChainClientRegistry } from '../chains/clients.js';
 
 const config = readApiConfig(process.env);
 const { pool } = createDatabase(config.databaseUrl);
 const events = new ApiEventBus();
 const stopEvents = await listenForDatabaseEvents(pool, events);
-const rpcClient = createRobinhoodPublicClient(config.rpcUrl);
-const stopKeepWarm = startRpcKeepWarm(rpcClient);
-const data = createApiStore(pool, rpcClient, events);
-const pools = createPoolApiStore(pool, rpcClient, undefined, events);
+const rpcClients = createChainClientRegistry(process.env);
+const stopKeepWarm = rpcClients.startKeepWarm();
+const data = createApiStore(pool, rpcClients.resolve, events);
+const pools = createPoolApiStore(pool, rpcClients.resolve, undefined, events);
 // Production runs this as its own process (`npm run -w be launch-stats:live`) so several API instances do not each recompute; the default keeps
 // a single local API self-sufficient.
-const stopLiveStats = process.env.LIVE_LAUNCH_STATS_IN_API === 'false' ? () => {} : startLiveLaunchStats(pool, rpcClient, events);
-const app = await createApiServer({ feOrigin: config.feOrigin, data, pools, search: createSearchStore(pool, rpcClient), wallets: createWalletStore(pool), events });
+const stopLiveStats = process.env.LIVE_LAUNCH_STATS_IN_API === 'false' ? () => {} : startLiveLaunchStats(pool, rpcClients.resolve, events);
+const app = await createApiServer({ feOrigin: config.feOrigin, data, pools, search: createSearchStore(pool, rpcClients.resolve), wallets: createWalletStore(pool), events });
 
 try {
   await app.listen({ host: config.host, port: config.port });

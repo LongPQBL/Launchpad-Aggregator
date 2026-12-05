@@ -1,14 +1,15 @@
 import type { Pool } from 'pg';
 import { parseAbi, type Address } from 'viem';
 import { computePriceChange } from '../market/aggregate.js';
+import { multiplyRationalByUsd } from '../market/price.js';
 import { computeFdvUsd, readTotalSupply } from '../market/tokenStats.js';
-import { resolveVerifiedFeed } from '../market/quotePricing/feedRegistry.js';
-import { valueTradeUsd } from '../market/quotePricing/tradeValuation.js';
+import { resolveVerifiedFeed, type QuoteFeed } from '../market/quotePricing/feedRegistry.js';
+import { valueTradesUsdBatch } from '../market/quotePricing/tradeValuation.js';
 import { readUsdPrice, type UsdPrice, type UsdPriceClient } from '../market/usdPricing.js';
 import { readPoolAmounts } from './poolAmounts.js';
 import { readTvlChange } from './tvlSnapshots.js';
 import { calculateTvlUsd } from '../market/tvlValue.js';
-import { poolPriceInQuote, poolPriceRational, sumUsdValues, percentChange } from './valuation.js';
+import { poolPriceInQuote, poolPriceRational, poolTradeSide, sumUsdValues, percentChange } from './valuation.js';
 import { isRollupBackfilled } from '../charts/rollupState.js';
 
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
@@ -79,9 +80,11 @@ export async function readPoolRollingVolume(pool: Pool, key: PoolKey,
     { address: catalog.currency1, decimals: decimals1, amount: 'amount1_raw' as const, side: 1 as const },
     { address: catalog.currency0, decimals: decimals0, amount: 'amount0_raw' as const, side: 0 as const },
   ];
-  let selected: (typeof sides)[number] | null = null;
+  let selected: ((typeof sides)[number] & { feed: QuoteFeed }) | null = null;
   for (const side of sides) {
-    if (side.decimals !== null && await resolveVerifiedFeed(pool, key.chainId, side.address)) { selected = side; break; }
+    if (side.decimals === null) continue;
+    const feed = await resolveVerifiedFeed(pool, key.chainId, side.address);
+    if (feed) { selected = { ...side, feed }; break; }
   }
   if (!selected || selected.decimals === null) return null;
 
@@ -91,6 +94,7 @@ export async function readPoolRollingVolume(pool: Pool, key: PoolKey,
   if (start < Math.min(firstFullHour, window.end)) ranges.push([start, Math.min(firstFullHour, window.end)]);
   if (Math.max(firstFullHour, afterLastFullHour) < window.end) ranges.push([Math.max(firstFullHour, afterLastFullHour), window.end]);
   const directValues: string[] = [];
+  const preloadedFeed = new Map([[`${key.chainId}:${selected.address.toLowerCase()}`, selected.feed]]);
   for (const [from, to] of ranges) {
     const result = await pool.query(`SELECT amount0_raw,amount1_raw,sqrt_price_x96,timestamp,block_number,log_index
       FROM pool_trades WHERE chain_id=$1 AND protocol=$2 AND pool_id=$3 AND timestamp >= $4 AND timestamp < $5
@@ -98,12 +102,17 @@ export async function readPoolRollingVolume(pool: Pool, key: PoolKey,
     [key.chainId, key.protocol, key.poolId.toLowerCase(), from, to, MAX_RECENT_TRADES + 1]);
     const edgeTrades = result.rows as TradeRow[];
     if (edgeTrades.length > MAX_RECENT_TRADES) return null;
-    for (const row of edgeTrades) {
+    const valuations = await valueTradesUsdBatch(pool, edgeTrades.map((row) => {
       const amount = BigInt(row[selected.amount]);
-      const valued = await valueTradeUsd(pool, key.chainId, selected.address, {
-        timestamp: Number(row.timestamp), quoteAmountRaw: amount < 0n ? -amount : amount,
-        quoteAssetDecimals: selected.decimals, blockNumber: BigInt(row.block_number), logIndex: Number(row.log_index),
-      });
+      return {
+        chainId: key.chainId, quoteAssetAddress: selected.address,
+        trade: {
+          timestamp: Number(row.timestamp), quoteAmountRaw: amount < 0n ? -amount : amount,
+          quoteAssetDecimals: selected.decimals, blockNumber: BigInt(row.block_number), logIndex: Number(row.log_index),
+        },
+      };
+    }), preloadedFeed);
+    for (const valued of valuations) {
       if (valued.status !== 'priced') return null;
       directValues.push(valued.usdValue);
     }
@@ -134,7 +143,7 @@ export async function readPoolRollingVolume(pool: Pool, key: PoolKey,
       [scaled, selected.decimals])).rows[0]?.value ?? '0';
     if (dirtyHours.length > 0) {
       const live = await pool.query(`WITH valued AS (
-        SELECT CASE WHEN r.answer_raw IS NULL OR pt.timestamp-r.updated_at < 0 OR pt.timestamp-r.updated_at > 86400 THEN NULL
+        SELECT CASE WHEN r.answer_raw IS NULL OR r.answer_raw <= 0 OR pt.timestamp-r.updated_at < 0 OR pt.timestamp-r.updated_at > 86400 THEN NULL
           ELSE abs(pt.amount${selected.side}_raw::numeric) * r.answer_raw::numeric / power(10::numeric, r.decimals+$5::int) END AS usd
         FROM pool_trades pt
         JOIN unnest($4::bigint[]) AS d(bucket_start) ON pt.timestamp >= d.bucket_start AND pt.timestamp < d.bucket_start+3600
@@ -194,23 +203,32 @@ export async function readPoolTrades(pool: Pool, key: PoolKey, displayedToken: s
     WHERE chain_id=$1 AND protocol=$2 AND pool_id=$3 ${boundary}
     ORDER BY block_number DESC,log_index DESC,tx_hash DESC LIMIT $${params.length}`, params);
   const rows = result.rows as TradePageRow[];
-  const items: PoolTradeResponse[] = [];
-  for (const row of rows.slice(0, query.limit)) {
+  const visible = rows.slice(0, query.limit);
+  const valuations = pricedSide
+    ? await valueTradesUsdBatch(pool, visible.map((row) => {
+      const quoteSigned = BigInt(row[pricedSide.amount]);
+      return {
+        chainId: key.chainId, quoteAssetAddress: pricedSide.address,
+        trade: {
+          timestamp: Number(row.timestamp), quoteAmountRaw: quoteSigned < 0n ? -quoteSigned : quoteSigned,
+          quoteAssetDecimals: pricedSide.decimals, blockNumber: BigInt(row.block_number), logIndex: Number(row.log_index),
+        },
+      };
+    }), new Map([[`${key.chainId}:${pricedSide.address.toLowerCase()}`, pricedSide.feed]]))
+    : visible.map(() => ({ status: 'unavailable' as const }));
+  const items: PoolTradeResponse[] = visible.map((row, index) => {
     const signed = BigInt(displayedIsCurrency0 ? row.amount0_raw : row.amount1_raw);
-    const quoteSigned = pricedSide ? BigInt(row[pricedSide.amount]) : 0n;
-    const valued = pricedSide ? await valueTradeUsd(pool, key.chainId, pricedSide.address, {
-      timestamp: Number(row.timestamp), quoteAmountRaw: quoteSigned < 0n ? -quoteSigned : quoteSigned,
-      quoteAssetDecimals: pricedSide.decimals, blockNumber: BigInt(row.block_number), logIndex: Number(row.log_index),
-    }) : { status: 'unavailable' as const };
-    items.push({ txHash: row.tx_hash, logIndex: Number(row.log_index), blockNumber: String(row.block_number),
-      // Same convention as the official V4 decoder (be/src/launchpads/pons/v2/v4Swaps.ts):
-      // the trader's displayed-token balance increasing (positive) means they received it, a buy.
-      timestamp: Number(row.timestamp), traderAddress: row.trader_address, side: signed > 0n ? 'buy' : 'sell',
+    const valued = valuations[index]!;
+    return {
+      txHash: row.tx_hash, logIndex: Number(row.log_index), blockNumber: String(row.block_number),
+      timestamp: Number(row.timestamp), traderAddress: row.trader_address,
+      side: poolTradeSide(key.protocol, signed),
       amount0Raw: row.amount0_raw, amount1Raw: row.amount1_raw,
       priceInQuote: poolPriceInQuote(BigInt(row.sqrt_price_x96), displayedIsCurrency0 ? decimals0 : decimals1,
         displayedIsCurrency0 ? decimals1 : decimals0, displayedIsCurrency0),
-      usdValue: valued.status === 'priced' ? valued.usdValue : null, usdValueStatus: valued.status });
-  }
+      usdValue: valued.status === 'priced' ? valued.usdValue : null, usdValueStatus: valued.status,
+    };
+  });
   const last = rows.length > query.limit ? rows[query.limit - 1] : null;
   return { items, nextCursor: last ? Buffer.from(JSON.stringify([
     String(last.block_number), Number(last.log_index), String(last.tx_hash),
@@ -242,32 +260,46 @@ export async function assetDecimals(client: UsdPriceClient | undefined, address:
 }
 
 // Both sides' amounts and the spot price of any pool type: the V4 reserves lens (pool principal), a V3 pool's token balances (what it holds,
-// uncollected fees included) or a V2 pair's reserves. `quoteUsd` values the quote side; without it only the balances come back.
+// uncollected fees included) or a V2 pair's reserves. Reads on-chain state ONCE so valuation through either side never triggers a duplicate RPC call.
 async function readPoolSnapshot(client: UsdPriceClient | undefined, key: PoolKey, catalog: PoolRow, displayedIsCurrency0: boolean,
-  displayedDecimals: number | null, quoteDecimals: number | null, quoteUsd: number | null): Promise<{
-    poolBalances: PoolBalanceSnapshot | null; tvlUsd: string | null; sqrtPriceX96: bigint | null; readFailed: boolean;
+  displayedDecimals: number | null, quoteDecimals: number | null, quoteUsd: number | null, displayedUsd: number | null): Promise<{
+    poolBalances: PoolBalanceSnapshot | null; tvlUsd: string | null; tvlQuoteAddress: string | null; sqrtPriceX96: bigint | null; readFailed: boolean;
   }> {
-  if (displayedDecimals === null || quoteDecimals === null || !client) return { poolBalances: null, tvlUsd: null, sqrtPriceX96: null, readFailed: false };
+  if (displayedDecimals === null || quoteDecimals === null || !client) {
+    return { poolBalances: null, tvlUsd: null, tvlQuoteAddress: null, sqrtPriceX96: null, readFailed: false };
+  }
   let readFailed = false;
-  const amounts = await readPoolAmounts(client, { protocol: key.protocol, poolId: key.poolId, currency0: catalog.currency0, currency1: catalog.currency1,
+  const amounts = await readPoolAmounts(client, { chainId: key.chainId, protocol: key.protocol, poolId: key.poolId, currency0: catalog.currency0, currency1: catalog.currency1,
     fee: catalog.fee, tick_spacing: catalog.tick_spacing, hooks: catalog.hooks }, undefined, () => { readFailed = true; });
-  if (!amounts) return { poolBalances: null, tvlUsd: null, sqrtPriceX96: null, readFailed };
+  if (!amounts) return { poolBalances: null, tvlUsd: null, tvlQuoteAddress: null, sqrtPriceX96: null, readFailed };
   try {
     const { blockNumber, amount0, amount1, sqrtPriceX96 } = amounts;
+    const basis = key.protocol === 'uniswap_v4' ? 'pool_principal' : 'pool_custody';
     const priceInQuote = poolPriceInQuote(sqrtPriceX96, displayedDecimals, quoteDecimals, displayedIsCurrency0, 100);
     const poolBalances = priceInQuote === null ? null : {
       displayedAmountRaw: (displayedIsCurrency0 ? amount0 : amount1).toString(),
       otherAmountRaw: (displayedIsCurrency0 ? amount1 : amount0).toString(),
       priceInQuote,
     };
-    const tvlUsd = quoteUsd === null ? null : calculateTvlUsd({
-      tokenRaw: displayedIsCurrency0 ? amount0 : amount1,
-      quoteRaw: displayedIsCurrency0 ? amount1 : amount0,
-      blockNumber, basis: key.protocol === 'uniswap_v4' ? 'pool_principal' : 'pool_custody', sqrtPriceX96,
-      tokenIsCurrency0: displayedIsCurrency0,
-    }, quoteDecimals, displayedDecimals, quoteUsd);
-    return { poolBalances, tvlUsd, sqrtPriceX96, readFailed };
-  } catch { return { poolBalances: null, tvlUsd: null, sqrtPriceX96: null, readFailed: false }; }
+    let tvlUsd: string | null = null;
+    let tvlQuoteAddress: string | null = null;
+    if (quoteUsd !== null) {
+      tvlUsd = calculateTvlUsd({
+        tokenRaw: displayedIsCurrency0 ? amount0 : amount1,
+        quoteRaw: displayedIsCurrency0 ? amount1 : amount0,
+        blockNumber, basis, sqrtPriceX96, tokenIsCurrency0: displayedIsCurrency0,
+      }, quoteDecimals, displayedDecimals, quoteUsd);
+      if (tvlUsd !== null) tvlQuoteAddress = displayedIsCurrency0 ? catalog.currency1 : catalog.currency0;
+    } else if (displayedUsd !== null) {
+      tvlUsd = calculateTvlUsd({
+        tokenRaw: displayedIsCurrency0 ? amount1 : amount0,
+        quoteRaw: displayedIsCurrency0 ? amount0 : amount1,
+        blockNumber, basis, sqrtPriceX96, tokenIsCurrency0: !displayedIsCurrency0,
+      }, displayedDecimals, quoteDecimals, displayedUsd);
+      if (tvlUsd !== null) tvlQuoteAddress = displayedIsCurrency0 ? catalog.currency0 : catalog.currency1;
+    }
+    return { poolBalances, tvlUsd, tvlQuoteAddress, sqrtPriceX96, readFailed };
+  } catch { return { poolBalances: null, tvlUsd: null, tvlQuoteAddress: null, sqrtPriceX96: null, readFailed: false }; }
 }
 
 /** Read only this pool's swaps. An unpriced positive trade makes 24h USD volume unavailable. */
@@ -298,47 +330,48 @@ export async function readPoolStats(pool: Pool, key: PoolKey, displayedToken: st
   // A pool created before the first block Envio indexes has no complete swap history: its volume is unknown, not $0.
   const indexedFrom = (await pool.query('SELECT indexed_from_block FROM envio_chain_progress WHERE chain_id = $1', [key.chainId])).rows[0]?.indexed_from_block;
   const swapHistoryComplete = indexedFrom === null || indexedFrom === undefined || BigInt(String(catalog.block_number)) >= BigInt(String(indexedFrom));
-  const quoteFeed = await resolveVerifiedFeed(pool, key.chainId, quoteAddress);
+  const [quoteFeed, displayedFeed] = await Promise.all([
+    resolveVerifiedFeed(pool, key.chainId, quoteAddress),
+    resolveVerifiedFeed(pool, key.chainId, displayed),
+  ]);
   let quotePriceReadFailed = false;
   let currentQuoteUsd: UsdPrice | null = null;
   if (options.rpcClient && quoteFeed) {
     try { currentQuoteUsd = await readUsdPrice(pool, options.rpcClient, key.chainId, quoteAddress, () => asOf * 1000); }
     catch { quotePriceReadFailed = true; }
   }
-  let poolSnapshot = await readPoolSnapshot(options.rpcClient, key, catalog, displayedIsCurrency0, displayedDecimals, quoteDecimals,
-    currentQuoteUsd?.priceUsd ?? null);
-  // TVL only needs one side with a verified USD feed. When the quote has none (a pool of two launched tokens read from the one
-  // without a feed's side, say), value the pool through the other side instead of leaving it unavailable.
   let alternateQuoteReadFailed = false;
-  if (poolSnapshot.tvlUsd === null && poolSnapshot.poolBalances !== null && currentQuoteUsd === null
-    && options.rpcClient && (await resolveVerifiedFeed(pool, key.chainId, displayed))) {
-    let displayedUsd: UsdPrice | null = null;
+  let displayedUsd: UsdPrice | null = null;
+  if (currentQuoteUsd === null && options.rpcClient && displayedFeed) {
     try { displayedUsd = await readUsdPrice(pool, options.rpcClient, key.chainId, displayed, () => asOf * 1000); }
     catch { alternateQuoteReadFailed = true; }
-    if (displayedUsd) {
-      const swapped = await readPoolSnapshot(options.rpcClient, key, catalog, !displayedIsCurrency0, quoteDecimals, displayedDecimals, displayedUsd.priceUsd);
-      poolSnapshot = { poolBalances: poolSnapshot.poolBalances, tvlUsd: swapped.tvlUsd, sqrtPriceX96: poolSnapshot.sqrtPriceX96,
-        readFailed: poolSnapshot.readFailed || swapped.readFailed };
-    }
   }
+  const poolSnapshot = await readPoolSnapshot(options.rpcClient, key, catalog, displayedIsCurrency0, displayedDecimals, quoteDecimals,
+    currentQuoteUsd?.priceUsd ?? null, displayedUsd?.priceUsd ?? null);
 
   // Current price and TVL use one chain read even while Envio is backfilling history. A DB trade is a fallback only when
   // history is complete; otherwise it may be an arbitrary old price from an unfinished backfill.
   const currentSqrt = poolSnapshot.sqrtPriceX96 ?? (complete && last ? BigInt(last.sqrt_price_x96) : null);
   const priceInQuote = currentSqrt !== null ? poolPriceInQuote(currentSqrt, displayedDecimals, quoteDecimals, displayedIsCurrency0, 100) : null;
-  const priceUsd = priceInQuote !== null && currentQuoteUsd
-    ? (Number(priceInQuote) * currentQuoteUsd.priceUsd).toLocaleString('en-US', { useGrouping: false, maximumFractionDigits: 100 })
-    : null;
-  const supply = options.rpcClient && displayed !== ZERO_ADDRESS
-    ? await readTotalSupply(options.rpcClient, displayed as Address) : null;
   const priceRational = currentSqrt !== null ? poolPriceRational(currentSqrt, displayedDecimals, quoteDecimals,
     displayedIsCurrency0) : null;
+  const priceUsd = priceRational !== null && currentQuoteUsd
+    ? multiplyRationalByUsd(priceRational.numerator, priceRational.denominator, currentQuoteUsd.priceUsd)
+    : displayedUsd !== null
+      ? multiplyRationalByUsd(1n, 1n, displayedUsd.priceUsd)
+      : null;
+  const supply = options.rpcClient && displayed !== ZERO_ADDRESS
+    ? await readTotalSupply(options.rpcClient, displayed as Address) : null;
   const fdvUsd = supply !== null && displayedDecimals !== null
-    ? computeFdvUsd(supply, displayedDecimals, priceRational?.numerator ?? null, priceRational?.denominator ?? null,
-      currentQuoteUsd?.priceUsd ?? null) : null;
+    ? (currentQuoteUsd
+      ? computeFdvUsd(supply, displayedDecimals, priceRational?.numerator ?? null, priceRational?.denominator ?? null, currentQuoteUsd.priceUsd)
+      : displayedUsd
+        ? computeFdvUsd(supply, displayedDecimals, 1n, 1n, displayedUsd.priceUsd)
+        : null)
+    : null;
 
-  const tvlChange = complete && key.protocol === 'uniswap_v4'
-    ? await readTvlChange(pool, key, quoteAddress, poolSnapshot.tvlUsd, asOf, { createdTimestamp: options.createdTimestamp }) : null;
+  const tvlChange = complete && poolSnapshot.tvlQuoteAddress !== null
+    ? await readTvlChange(pool, key, poolSnapshot.tvlQuoteAddress, poolSnapshot.tvlUsd, asOf, { createdTimestamp: options.createdTimestamp }) : null;
 
   const volume24hUsd = catalog.coverage_status === 'caught_up'
     ? await readPoolRollingVolume(pool, key, { seconds: 86_400, end: asOf, rpcClient: options.rpcClient,

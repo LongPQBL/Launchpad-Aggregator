@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useTokenAllowance } from './use-token-allowance';
 
 const hooks = vi.hoisted(() => ({
-  account: { address: '0x1111111111111111111111111111111111111111' as `0x${string}` | undefined },
+  account: { address: '0x1111111111111111111111111111111111111111' as `0x${string}` | undefined, chainId: 4663 as number | undefined },
   allowanceData: 0n as bigint | undefined,
   isFetching: false,
   refetch: vi.fn(),
@@ -17,7 +17,7 @@ const hooks = vi.hoisted(() => ({
 
 vi.mock('wagmi', async (importOriginal) => ({
   ...await importOriginal<typeof import('wagmi')>(),
-  useAccount: () => ({ address: hooks.account.address }),
+  useAccount: () => ({ address: hooks.account.address, chainId: hooks.account.chainId }),
   useReadContract: () => ({ data: hooks.allowanceData, isFetching: hooks.isFetching, refetch: hooks.refetch }),
   useWriteContract: () => ({ writeContract: hooks.writeContract, isPending: hooks.writePending, error: hooks.writeError, data: hooks.writeHash }),
   useWaitForTransactionReceipt: () => ({ status: hooks.receiptStatus, error: hooks.receiptError }),
@@ -28,6 +28,7 @@ const spender = '0x3333333333333333333333333333333333333333' as const;
 
 beforeEach(() => {
   hooks.account.address = '0x1111111111111111111111111111111111111111';
+  hooks.account.chainId = 4663;
   hooks.allowanceData = 0n;
   hooks.isFetching = false;
   hooks.writePending = false;
@@ -56,8 +57,15 @@ describe('useTokenAllowance', () => {
     const { result } = renderHook(() => useTokenAllowance(token, spender));
     result.current.approve(1000n);
     expect(hooks.writeContract).toHaveBeenCalledWith(
-      expect.objectContaining({ address: token, functionName: 'approve', args: [spender, 1000n] }),
+      expect.objectContaining({ address: token, functionName: 'approve', args: [spender, 1000n], chainId: 4663 }),
     );
+  });
+
+  it('refuses to broadcast approve when the wallet is connected to a different chain', () => {
+    hooks.account.chainId = 1;
+    const { result } = renderHook(() => useTokenAllowance(token, spender, 4663));
+    result.current.approve(1000n);
+    expect(hooks.writeContract).not.toHaveBeenCalled();
   });
 
   it('surfaces a decoded approval error', () => {

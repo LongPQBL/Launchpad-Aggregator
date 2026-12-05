@@ -3,6 +3,7 @@
 import { useEffect } from 'react';
 import type { Address } from 'viem';
 import { useAccount, useReadContract, useWaitForTransactionReceipt, useWriteContract } from 'wagmi';
+import { DEFAULT_CHAIN_ID } from '@/api/chains';
 import { decodeTradeError } from './decodeTradeError';
 import { erc20Abi } from './erc20Abi';
 
@@ -22,18 +23,21 @@ export interface TokenAllowance {
   refetch: () => void;
 }
 
-export function useTokenAllowance(tokenAddress: Address | undefined, spender: Address | undefined): TokenAllowance {
-  const { address: owner } = useAccount();
+export function useTokenAllowance(tokenAddress: Address | undefined, spender: Address | undefined, chainId?: number): TokenAllowance {
+  const { address: owner, chainId: walletChainId } = useAccount();
+  const effectiveChainId = chainId ?? DEFAULT_CHAIN_ID;
   const { data: allowance, isLoading, isFetching, refetch } = useReadContract({
     address: tokenAddress,
     abi: erc20Abi,
     functionName: 'allowance',
     args: owner && spender ? [owner, spender] : undefined,
+    chainId: effectiveChainId,
     query: { enabled: Boolean(tokenAddress && owner && spender) },
   });
   const { writeContract, isPending, error, data: approveTxHash } = useWriteContract();
   const { status: receiptStatus, error: receiptError } = useWaitForTransactionReceipt({
     hash: approveTxHash,
+    chainId: effectiveChainId,
     query: { enabled: Boolean(approveTxHash) },
   });
 
@@ -44,9 +48,9 @@ export function useTokenAllowance(tokenAddress: Address | undefined, spender: Ad
   }, [receiptStatus, refetch]);
 
   function approve(amount: bigint) {
-    if (!tokenAddress || !spender) return;
+    if (!tokenAddress || !spender || walletChainId !== effectiveChainId) return;
     // Exact amount, never infinite — matches the spec's "Approval flow" default.
-    writeContract({ address: tokenAddress, abi: erc20Abi, functionName: 'approve', args: [spender, amount] });
+    writeContract({ address: tokenAddress, abi: erc20Abi, functionName: 'approve', args: [spender, amount], chainId: effectiveChainId });
   }
 
   // Prefer the receipt error — a mined-but-reverted approval is a later, more specific failure

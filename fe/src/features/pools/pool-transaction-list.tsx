@@ -1,8 +1,8 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { formatUnits } from 'viem';
-import { displaySymbol, formatAmount, formatSide } from '@/api/format';
+import { displaySymbol, formatAmount, formatSide, formatUsdAmount } from '@/api/format';
 import { getPoolTrades, type PoolSummary, type PoolTrade } from '@/api/client';
 import { POOL_CHANGED_EVENT } from '@/hooks/live-events';
 import { useLiveFirstPage } from '@/hooks/use-live-first-page';
@@ -23,19 +23,6 @@ function formatRawAmount(raw: string, decimals: number | null): string {
   return formatAmount(formatUnits(BigInt(raw), decimals));
 }
 
-// The API's side is fixed relative to currency0 ('buy' = currency0 acquired), same convention
-// amount0Raw/amount1Raw already use — but this column always reads "Buy"/"Sell" relative to
-// whichever token is currently displayed first (flips with the header's Flip link). When the
-// other token is displayed, currency0 being bought means the displayed token was sold, so the
-// label must flip too, or the row's own amounts and its Buy/Sell badge would tell contradictory
-// stories about the same trade.
-function displayedSide(side: string, displayedIsCurrency0: boolean): string {
-  if (displayedIsCurrency0) return side;
-  if (side === 'buy') return 'sell';
-  if (side === 'sell') return 'buy';
-  return side;
-}
-
 export interface PoolTransactionListProps {
   trades: readonly PoolTrade[];
   displayedSymbol: string | null;
@@ -50,7 +37,7 @@ export interface PoolTransactionListProps {
 
 const tradeKey = (trade: PoolTrade) => `${trade.blockNumber}-${trade.txHash}-${trade.logIndex}`;
 
-// A pool swap's amounts are signed from the pool's side (negative = paid out to the trader); the row shows the size of each leg, the Type column says which way.
+// Pool swap legs are signed (pool-signed on V2/V3, trader-signed on V4); the row shows the magnitude of each leg while Type says Buy/Sell.
 function unsigned(raw: string): string {
   return raw.startsWith('-') ? raw.slice(1) : raw;
 }
@@ -92,10 +79,13 @@ export function PoolTransactionList({ trades: serverTrades, displayedSymbol, oth
         {trades.map((trade) => {
           const displayedRaw = displayedIsCurrency0 ? trade.amount0Raw : trade.amount1Raw;
           const otherRaw = displayedIsCurrency0 ? trade.amount1Raw : trade.amount0Raw;
-          const side = displayedSide(trade.side, displayedIsCurrency0);
+          // GET /v1/pools/.../trades?displayedToken=... already computes `trade.side` relative
+          // to `displayedToken` (be/src/pools/stats.ts:readPoolTrades); flipping here would double-invert
+          // every swap whenever the displayed token is currency1 (including every ETH-paired V4 pool).
+          const side = trade.side;
           return (
             <TableRow key={`${trade.blockNumber}-${trade.txHash}-${trade.logIndex}`} className="border-0 hover:bg-transparent">
-              <TableCell className="pl-4 text-base text-foreground" title={new Date(trade.timestamp * 1000).toLocaleString('en-US')}>
+              <TableCell className="pl-4 text-base text-foreground tabular-nums" title={new Date(trade.timestamp * 1000).toLocaleString('en-US')}>
                 <RollingText text={formatRelativeTime(trade.timestamp, now)} />
               </TableCell>
               <TableCell className="text-base">
@@ -104,13 +94,13 @@ export function PoolTransactionList({ trades: serverTrades, displayedSymbol, oth
                 </span>
               </TableCell>
               <TableCell
-                className="text-right text-base"
+                className="text-right text-base tabular-nums"
                 title={trade.usdValueStatus === 'priced' ? 'Converted at the historical quote price near this trade\'s own execution time, not the current price' : undefined}
               >
-                {trade.usdValue === null ? '—' : `$${formatAmount(trade.usdValue, 2)}`}
+                {formatUsdAmount(trade.usdValue)}
               </TableCell>
-              <TableCell className="text-right text-base">{formatRawAmount(unsigned(displayedRaw), displayedDecimals)}</TableCell>
-              <TableCell className="text-right text-base">{formatRawAmount(unsigned(otherRaw), otherDecimals)} {displaySymbol(otherSymbol)}</TableCell>
+              <TableCell className="text-right text-base tabular-nums">{formatRawAmount(unsigned(displayedRaw), displayedDecimals)}</TableCell>
+              <TableCell className="text-right text-base tabular-nums">{formatRawAmount(unsigned(otherRaw), otherDecimals)} {displaySymbol(otherSymbol)}</TableCell>
               <TableCell className="text-right text-base">
                 {explorerBase ? (
                   <a href={`${explorerBase}/address/${trade.traderAddress}`} target="_blank" rel="noreferrer noopener">

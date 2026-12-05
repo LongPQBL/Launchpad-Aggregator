@@ -5,7 +5,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { formatUnits, type Address } from 'viem';
 import { useAccount, useReadContracts } from 'wagmi';
 import { getWalletPositions, launchHref, type WalletPosition } from '@/api/client';
-import { displayName, displaySymbol, formatAmount, formatUsdCompact } from '@/api/format';
+import { displayName, displaySymbol, formatAmount, formatUsdCompact, formatUsdPrice } from '@/api/format';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { TokenLogo } from '@/features/launches/token-logo';
 import { erc20Abi } from '@/trading/erc20Abi';
@@ -110,11 +110,11 @@ export function PortfolioView() {
                     <span className="block text-xs text-muted-foreground">{displaySymbol(position.token.symbol)}</span></span>
                 </Link>
               </TableCell>
-              <TableCell className="text-right text-base"><RollingText text={balance === null ? '—' : formatAmount(balance)} value={balance} /></TableCell>
-              <TableCell className="text-right text-base"><RollingText text={position.priceUsd === null ? '—' : formatUsdCompact(position.priceUsd, 2)} value={position.priceUsd} /></TableCell>
-              <TableCell className="text-right text-base"><RollingText text={valueUsd === null ? '—' : formatUsdCompact(String(valueUsd), 2)} value={valueUsd} /></TableCell>
-              <TableCell className="text-right text-base" title={`${position.buyCount} buys, ${position.sellCount} sells`}><RollingText text={String(position.tradeCount)} value={position.tradeCount} /></TableCell>
-              <TableCell className="text-right text-sm">
+              <TableCell className="text-right text-base tabular-nums"><RollingText text={balance === null ? '—' : formatAmount(balance)} value={balance} /></TableCell>
+              <TableCell className="text-right text-base tabular-nums"><RollingText text={formatUsdPrice(position.priceUsd)} value={position.priceUsd} /></TableCell>
+              <TableCell className="text-right text-base tabular-nums"><RollingText text={valueUsd === null ? '—' : formatUsdCompact(String(valueUsd), 2)} value={valueUsd} /></TableCell>
+              <TableCell className="text-right text-base tabular-nums" title={`${position.buyCount} buys, ${position.sellCount} sells`}><RollingText text={String(position.tradeCount)} value={position.tradeCount} /></TableCell>
+              <TableCell className="text-right text-sm tabular-nums">
                 {position.quoteSpent === null || position.quoteReceived === null ? '—'
                   : <><RollingText text={formatAmount(position.quoteSpent)} value={position.quoteSpent} /> / <RollingText text={formatAmount(position.quoteReceived)} value={position.quoteReceived} /> {displaySymbol(position.quoteAsset.symbol)}</>}
               </TableCell>

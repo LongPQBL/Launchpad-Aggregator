@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { ROADMAP_CHAIN_IDS, chainName } from '@/api/chains';
 import { launchHref, poolHref, searchAll, type SearchResults } from '@/api/client';
-import { displayName, displaySymbol } from '@/api/format';
+import { displayName, displaySymbol, formatUsdPrice } from '@/api/format';
 import { ChainFilterIcon, ChevronIcon, SelectedCheck, toggleValue } from '@/components/chain-filter';
 import { demoSearchResults } from '@/components/global-search-demo';
 import { Dialog } from '@/components/ui/dialog';
@@ -79,8 +79,8 @@ function buildOptions(results: SearchResults): { tokens: Option[]; pools: Option
           <span className="block truncate text-[18px] leading-6">{displayName(token.name, token.tokenAddress)}</span>
           <span className="block truncate text-[14px] text-muted-foreground">{displaySymbol(token.symbol)}</span>
         </span>
-        <span className="shrink-0 text-right">
-          <span className="block text-[18px] leading-6">{formatPoolUsd(token.priceUsd ?? null)}</span>
+        <span className="shrink-0 text-right tabular-nums">
+          <span className="block text-[18px] leading-6">{formatUsdPrice(token.priceUsd ?? null)}</span>
           <span className="flex justify-end text-[14px]"><PercentChange value={token.change1d ?? null} /></span>
         </span>
       </>,

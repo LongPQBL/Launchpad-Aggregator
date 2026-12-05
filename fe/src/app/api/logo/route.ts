@@ -10,5 +10,11 @@ export async function GET(request: Request): Promise<Response> {
   const image = await getLogo(cid);
   if (image === null) return new Response('Logo unavailable', { status: 404, headers: { 'cache-control': 'public, max-age=60' } });
   // The CID names the content, so the answer never changes.
-  return new Response(new Uint8Array(image), { headers: { 'content-type': 'image/webp', 'cache-control': 'public, max-age=31536000, immutable' } });
+  return new Response(new Uint8Array(image), {
+    headers: {
+      'content-type': 'image/webp',
+      'cache-control': 'public, max-age=31536000, immutable',
+      'x-content-type-options': 'nosniff',
+    },
+  });
 }

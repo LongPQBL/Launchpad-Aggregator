@@ -54,4 +54,14 @@ describe('forwardRpc', () => {
     expect(allowRequest('1.2.3.4', 1_000 + 61_000)).toBe(true); // a new window
     expect(allowRequest('5.6.7.8', 1_000)).toBe(true); // another client
   });
+  it('sets nosniff and an upstream AbortSignal timeout, and measures UTF-8 byte length', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(new Response('{"jsonrpc":"2.0","id":1,"result":"0x1"}', { status: 200 }));
+    const ok = await forwardRpc(post(call('eth_chainId')), 'https://u.example', fetchImpl as never);
+    expect(ok.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(fetchImpl).toHaveBeenCalledWith('https://u.example', expect.objectContaining({ signal: expect.any(AbortSignal) }));
+
+    // 25,000 4-byte emoji characters = 100,000 UTF-8 bytes (> 64 KiB) even though string length is 50,000 UTF-16 code units.
+    const multiByteBody = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_call', params: ['😀'.repeat(25_000)] });
+    expect((await forwardRpc(post(multiByteBody), 'https://u.example', fetchImpl as never)).status).toBe(413);
+  });
 });

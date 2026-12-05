@@ -4,6 +4,7 @@ export interface DepthResult { asks: DepthRow[]; bids: DepthRow[]; spreadPercent
 
 const Q96 = 2 ** 96;
 const MAX_ROW_TICKS = 100;
+const DYNAMIC_FEE_FLAG = 0x800000;
 
 /** sqrt(1.0001^tick) as a float. */
 export function tickToSqrt(tick: number): number { return 1.0001 ** (tick / 2); }
@@ -93,5 +94,6 @@ export function buildDepth(input: {
     while (rows.length > 0 && rows[rows.length - 1]!.total1 === 0) rows.pop();
     return rows;
   };
-  return { asks: side(1), bids: side(-1), spreadPercent: (2 * input.feePips) / 10_000 };
+  const isDynamicFee = (input.feePips & DYNAMIC_FEE_FLAG) !== 0;
+  return { asks: side(1), bids: side(-1), spreadPercent: isDynamicFee ? null : (2 * input.feePips) / 10_000 };
 }

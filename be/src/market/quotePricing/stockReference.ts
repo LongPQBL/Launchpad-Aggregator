@@ -1,6 +1,7 @@
 import type { Pool } from 'pg';
 import { parseUnits } from 'viem';
 import type { Address } from 'viem';
+import { mapWithConcurrency } from '../../indexer/concurrency.js';
 import { upsertQuoteFeed } from './feedRegistry.js';
 import { upsertPriceRounds, type PriceRound } from './priceRounds.js';
 
@@ -41,17 +42,21 @@ export function parseStockBars(response: unknown): StockBar[] {
  * One round per finished bar newer than `afterSeconds`: priced at the bar's close, dated at its end, located at the last block at or before that
  * moment. A bar that has not closed yet is left for a later pass (its close would still move), and one whose block cannot be found is skipped.
  */
+const BAR_LOCATE_CONCURRENCY = 8;
+
 export async function barsToRounds(bars: readonly StockBar[], barSeconds: number, nowSeconds: number, afterSeconds: number, locate: BlockLocate): Promise<PriceRound[]> {
-  const rounds: PriceRound[] = [];
-  for (const bar of bars) {
-    const end = Math.floor(Date.parse(bar.begins_at) / 1000) + barSeconds;
-    if (end > nowSeconds || end <= afterSeconds) continue;
+  const eligible = bars
+    .map((bar) => ({ bar, end: Math.floor(Date.parse(bar.begins_at) / 1000) + barSeconds }))
+    .filter(({ end }) => end <= nowSeconds && end > afterSeconds);
+  const locatedList = await mapWithConcurrency(eligible, BAR_LOCATE_CONCURRENCY, async ({ bar, end }) => {
     const located = await locate(end);
-    if (!located) continue;
-    rounds.push({ roundId: BigInt(end), answerRaw: parseUnits(bar.close_price, DECIMALS),
-      decimals: DECIMALS, startedAt: end - barSeconds, updatedAt: end, blockNumber: located.block, logIndex: MAX_LOG_INDEX });
-  }
-  return rounds;
+    if (!located) return null;
+    return {
+      roundId: BigInt(end), answerRaw: parseUnits(bar.close_price, DECIMALS),
+      decimals: DECIMALS, startedAt: end - barSeconds, updatedAt: end, blockNumber: located.block, logIndex: MAX_LOG_INDEX,
+    } satisfies PriceRound;
+  });
+  return locatedList.filter((round): round is PriceRound => round !== null);
 }
 
 export interface StockReferenceDeps {

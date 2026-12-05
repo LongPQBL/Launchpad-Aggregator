@@ -231,5 +231,23 @@ describe('OfficialChart live candles', () => {
     await act(async () => { emitPoolChanged({ chainId: 4663, poolId }); });
     expect(getPoolCandlesMock).toHaveBeenCalledTimes(1);
   });
+
+  it('never overwrites fresh server candles with a stale cached tab after switching currencies', async () => {
+    getLaunchCandlesMock.mockReset();
+    getLaunchCandlesMock.mockResolvedValueOnce({
+      items: [{ intervalSeconds: 3600, bucketStart: 1_700_000_000, open: '2', high: '2', low: '2', close: '2', quoteVolume: '1' }],
+      complete: true,
+    });
+    const oldCandles = [{ bucketStart: 1_700_000_000, open: '1', high: '1', low: '1', close: '1' }];
+    const freshCandles = [{ bucketStart: 1_700_000_000, open: '5', high: '5', low: '5', close: '5' }];
+    const source = { launch: { chainId: 4663, tokenAddress: '0xabc' } };
+    const { rerender } = render(<OfficialChart {...props} candles={oldCandles} currency="usd" range="1h" source={source} />);
+    fireEvent.click(screen.getByRole('link', { name: 'ETH' }));
+    await waitFor(() => expect(getLaunchCandlesMock).toHaveBeenCalledTimes(1));
+
+    rerender(<OfficialChart {...props} candles={freshCandles} currency="usd" range="1h" source={{ launch: { chainId: 4663, tokenAddress: '0xabc' } }} />);
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.getByTestId('official-chart-container')).toHaveAttribute('data-latest-candle-close', '5');
+  });
 });
 

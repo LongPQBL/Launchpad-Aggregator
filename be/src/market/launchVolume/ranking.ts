@@ -20,6 +20,8 @@ export interface VolumeRankPageInput {
   cursor: VolumeRankCursor | null;
   limit: number;
   headBlock: bigint | null;
+  /** When true (multi-chain query), evaluate each launch against its own chain's safe head instead of a single `headBlock`. */
+  perChainHead?: boolean;
 }
 
 export interface VolumeRankRow {
@@ -47,6 +49,11 @@ export async function readVolumeRankingPage(pool: Pool, input: VolumeRankPageInp
   // 167k rows and sorted them (about 1 s); with it the index is walked and the LIMIT stops after one page (7 ms). Those columns are never null.
   // The row-comparison predicate walks the same order as ORDER BY: positive volume descending, then
   // known zero, then null (rank_order 2, which has no volume and orders by recency alone).
+  const coverageExpr = input.perChainHead ? launchCoverageSql('per_chain') : launchCoverageSql(12);
+  const params: unknown[] = [input.chainId === undefined ? null : [input.chainId].flat(), input.platform === undefined ? null : [input.platform].flat(), input.status ?? null, input.search ?? null,
+    cursor !== null, cursor?.rankOrder ?? 0, cursor?.volumeUsd ?? null, cursor?.launchBlock ?? null,
+    cursor?.launchTxHash ?? null, cursor?.launchLogIndex ?? null, input.limit + 1,
+    ...(input.perChainHead ? [] : [input.headBlock?.toString() ?? null])];
   const result = await pool.query(`
     SELECT l.chain_id, l.token_address, l.name, l.symbol, l.platform, l.protocol_version, l.token_decimals,
       l.factory_address, l.quote_asset_address, l.quote_asset_symbol, l.quote_asset_decimals, l.lifecycle_status,
@@ -54,7 +61,7 @@ export async function readVolumeRankingPage(pool: Pool, input: VolumeRankPageInp
       l.launch_block AS block_number, l.launch_tx_hash AS tx_hash, l.launch_log_index AS log_index,
       s.volume_usd, s.rank_category, s.rank_order, s.window_end,
       s.launch_block AS score_block, s.launch_tx_hash AS score_tx, s.launch_log_index AS score_log,
-      ${launchCoverageSql(12)} AS launch_coverage_complete
+      ${coverageExpr} AS launch_coverage_complete
     FROM launch_volume24h_usd s
     JOIN launches l ON l.chain_id = s.chain_id AND l.token_address = s.token_address
     WHERE ($1::integer[] IS NULL OR l.chain_id = ANY($1)) AND ($2::text[] IS NULL OR l.platform = ANY($2))
@@ -70,9 +77,7 @@ export async function readVolumeRankingPage(pool: Pool, input: VolumeRankPageInp
           END))))
     ORDER BY s.rank_order, s.volume_usd DESC NULLS LAST, s.launch_block DESC NULLS LAST, s.launch_tx_hash DESC NULLS LAST, s.launch_log_index DESC NULLS LAST
     LIMIT $11`,
-  [input.chainId === undefined ? null : [input.chainId].flat(), input.platform === undefined ? null : [input.platform].flat(), input.status ?? null, input.search ?? null,
-    cursor !== null, cursor?.rankOrder ?? 0, cursor?.volumeUsd ?? null, cursor?.launchBlock ?? null,
-    cursor?.launchTxHash ?? null, cursor?.launchLogIndex ?? null, input.limit + 1, input.headBlock?.toString() ?? null]);
+  params);
 
   const included = result.rows.slice(0, input.limit);
   const rows: VolumeRankRow[] = included.map((row) => ({

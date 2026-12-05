@@ -2,7 +2,9 @@
 
 import type { Address, Hex } from 'viem';
 import { useAccount, useReadContract, useSignTypedData } from 'wagmi';
-import { permit2Abi, PERMIT2_ADDRESS } from './permit2Abi';
+import { DEFAULT_CHAIN_ID } from '@/api/chains';
+import { getChainTradingContracts } from './chain-contracts';
+import { permit2Abi } from './permit2Abi';
 import { decodeTradeError } from './decodeTradeError';
 import type { PermitSingle } from './v4SwapEncoding';
 
@@ -33,14 +35,17 @@ function permitWindow(): number {
   return Math.floor(Date.now() / 1000) + PERMIT_WINDOW_SECONDS;
 }
 
-export function usePermit2Permit(tokenAddress: Address | undefined, spender: Address | undefined, amountIn: bigint): Permit2PermitResult {
+export function usePermit2Permit(tokenAddress: Address | undefined, spender: Address | undefined, amountIn: bigint, targetChainId?: number): Permit2PermitResult {
   const { address: owner, chainId } = useAccount();
+  const effectiveChainId = targetChainId ?? DEFAULT_CHAIN_ID;
+  const permit2Address = getChainTradingContracts(effectiveChainId)?.permit2;
   const { data, isLoading, refetch } = useReadContract({
-    address: PERMIT2_ADDRESS,
+    address: permit2Address,
     abi: permit2Abi,
     functionName: 'allowance',
     args: owner && tokenAddress && spender ? [owner, tokenAddress, spender] : undefined,
-    query: { enabled: Boolean(owner && tokenAddress && spender) },
+    chainId: effectiveChainId,
+    query: { enabled: Boolean(permit2Address && owner && tokenAddress && spender) },
   });
   const { signTypedDataAsync, isPending, error, reset } = useSignTypedData();
 
@@ -48,7 +53,7 @@ export function usePermit2Permit(tokenAddress: Address | undefined, spender: Add
   const needsPermit = amountIn > 0n && !isAllowanceSufficient(amount, expiration, amountIn);
 
   async function signPermit() {
-    if (!owner || !tokenAddress || !spender || !chainId) return null;
+    if (!owner || !tokenAddress || !spender || !chainId || !permit2Address || chainId !== effectiveChainId) return null;
     // Permit2.permit() reverts with InvalidNonce unless the signed nonce exactly matches the
     // current on-chain value, and every successful permit() call increments it. Since the signed
     // amount is always exactly amountIn (never a standing allowance — see PERMIT_WINDOW_SECONDS'
@@ -65,7 +70,7 @@ export function usePermit2Permit(tokenAddress: Address | undefined, spender: Add
       sigDeadline: BigInt(expiresAt),
     };
     const signature = await signTypedDataAsync({
-      domain: { name: 'Permit2', chainId, verifyingContract: PERMIT2_ADDRESS },
+      domain: { name: 'Permit2', chainId: effectiveChainId, verifyingContract: permit2Address },
       types: {
         PermitSingle: [
           { name: 'details', type: 'PermitDetails' },

@@ -21,7 +21,7 @@ export interface ReadRawPageInput {
 // A production caller only ever passes one of Envio's real `envio."RawX"` entity tables; the pattern
 // also accepts a disposable fixture schema name (e.g. `envio_fixture_cursor."RawTestEvent"`) so tests
 // can stand in for Envio's own Postgres without widening what counts as safe.
-const SAFE_TABLE_PATTERN = /^"?[A-Za-z_][A-Za-z0-9_]*"?\."?[A-Za-z_][A-Za-z0-9_]*"?$/;
+const SAFE_TABLE_PATTERN = /^(?:[A-Za-z_][A-Za-z0-9_]*|"[A-Za-z_][A-Za-z0-9_]*")\.(?:[A-Za-z_][A-Za-z0-9_]*|"[A-Za-z_][A-Za-z0-9_]*")$/;
 
 function assertSafeTable(table: string): void {
   if (!SAFE_TABLE_PATTERN.test(table)) {
@@ -36,6 +36,28 @@ export async function readRawRowById(envioPool: Pool, table: string, id: string)
   return (result.rows[0] as Record<string, unknown> | undefined) ?? null;
 }
 
+const RAW_ID_BATCH_CHUNK = 2_000;
+
+/** Batch lookup by Envio primary-key `id` (chunked at 2,000), returning a Map keyed by `id`. */
+export async function readRawRowsByIds(
+  envioPool: Pool,
+  table: string,
+  ids: readonly string[],
+): Promise<Map<string, Record<string, unknown>>> {
+  assertSafeTable(table);
+  const found = new Map<string, Record<string, unknown>>();
+  if (ids.length === 0) return found;
+  const uniqueIds = [...new Set(ids)];
+  for (let i = 0; i < uniqueIds.length; i += RAW_ID_BATCH_CHUNK) {
+    const chunk = uniqueIds.slice(i, i + RAW_ID_BATCH_CHUNK);
+    const result = await envioPool.query(`SELECT * FROM ${table} WHERE id = ANY($1::text[])`, [chunk]);
+    for (const row of result.rows as Record<string, unknown>[]) {
+      found.set(String(row.id), row);
+    }
+  }
+  return found;
+}
+
 /**
  * Point lookup by (chainId, txHash, logIndex) — `trades` keeps that triple as its own primary key
  * but not Envio's raw sqrtPriceX96, so repricing a trade once decimals resolve (final review,
@@ -48,6 +70,26 @@ export async function readRawRowByTxLog(envioPool: Pool, table: string, chainId:
     [chainId, txHash, logIndex],
   );
   return (result.rows[0] as Record<string, unknown> | undefined) ?? null;
+}
+
+/** Batch lookup of raw Envio rows by `(txHash, logIndex)` in a single query, keyed by `${txHash.toLowerCase()}:${logIndex}`. */
+export async function readRawRowsByTxLogBatch(
+  envioPool: Pool, table: string, chainId: number, keys: readonly { txHash: string; logIndex: number }[],
+): Promise<Map<string, Record<string, unknown>>> {
+  assertSafeTable(table);
+  const found = new Map<string, Record<string, unknown>>();
+  if (keys.length === 0) return found;
+  const result = await envioPool.query(
+    `SELECT r.* FROM ${table} r
+     JOIN unnest($2::text[], $3::int[]) AS k(tx_hash, log_index)
+       ON r."txHash" = k.tx_hash AND r."logIndex" = k.log_index
+     WHERE r."chainId" = $1`,
+    [chainId, keys.map((k) => k.txHash), keys.map((k) => k.logIndex)],
+  );
+  for (const row of result.rows as Record<string, unknown>[]) {
+    found.set(`${String(row.txHash).toLowerCase()}:${Number(row.logIndex)}`, row);
+  }
+  return found;
 }
 
 export interface CanonicalEventKey { txHash: string; logIndex: number; blockHash: string }

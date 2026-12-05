@@ -84,4 +84,14 @@ describe('allowLogoRequest', () => {
     expect(results[600]).toBe(false);
     expect(allowLogoRequest('9.9.9.9', 70_000)).toBe(true);
   });
+
+  it('bounds memory when tracking many rotating client keys', () => {
+    for (let i = 0; i < 10_050; i += 1) {
+      expect(allowLogoRequest(`client-${i}`, 10_000)).toBe(true);
+    }
+    // Truncates oversized client keys to the same 128-char prefix bucket.
+    const longPrefix = 'a'.repeat(128);
+    for (let i = 0; i < 600; i += 1) expect(allowLogoRequest(`${longPrefix}-suffix-${i}`, 20_000)).toBe(true);
+    expect(allowLogoRequest(`${longPrefix}-suffix-601`, 20_000)).toBe(false);
+  });
 });

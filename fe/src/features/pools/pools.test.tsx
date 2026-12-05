@@ -230,7 +230,7 @@ describe('Pools UI', () => {
     const priced: PoolSummary = { ...pool, currency0Symbol: 'CASHCAT', currency1Symbol: 'ETH', priceInQuote: '0.044714', priceUsd: '0.119' };
     render(<PoolDetail pool={priced} trades={{ items: [], nextCursor: null }} candles={{ items: [], complete: true }} />);
     expect(screen.getByLabelText('0.0447 ETH')).toBeInTheDocument();
-    expect(screen.getByLabelText('$0.1')).toBeInTheDocument();
+    expect(screen.getByLabelText('$0.119')).toBeInTheDocument();
   });
   it('omits USD from the price-ratio header when priceUsd is unavailable, e.g. after flipping to a quote with no verified feed', () => {
     const flipped: PoolSummary = { ...pool, currency0Symbol: 'CASHCAT', currency1Symbol: 'ETH', priceInQuote: '21211.57', priceUsd: null };
@@ -254,7 +254,7 @@ describe('Pools UI', () => {
     expect(screen.queryByLabelText(/\$/)).not.toBeInTheDocument();
     act(() => { handler({ seriesData: new Map() }); });
     expect(screen.getByLabelText('0.0447 ETH')).toBeInTheDocument();
-    expect(screen.getByLabelText('$0.1')).toBeInTheDocument();
+    expect(screen.getByLabelText('$0.119')).toBeInTheDocument();
   });
 
   describe('pinned Pons primary venue', () => {

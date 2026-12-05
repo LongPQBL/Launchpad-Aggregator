@@ -3,9 +3,9 @@
 import { useEffect, useState } from 'react';
 import Image from 'next/image';
 import { useAccount, useConnect, useConnectors, useDisconnect, useSwitchChain } from 'wagmi';
+import { chainName, DEFAULT_CHAIN_ID, isActiveChain } from '@/api/chains';
 import { Button } from '@/components/ui/button';
 import { Dialog } from '@/components/ui/dialog';
-import { robinhoodChain } from './config';
 import { OPEN_WALLET_DIALOG_EVENT, SWITCH_WALLET_NETWORK_EVENT } from './open-wallet-dialog';
 
 const walletOptions = [
@@ -66,10 +66,10 @@ export function WalletControl() {
     return (
       <div className="flex flex-wrap items-center justify-end gap-2 text-sm">
         <span title={address}>{shortAddress(address)}</span>
-        {chainId !== robinhoodChain.id && (
+        {!isActiveChain(chainId) && (
           <Button type="button" variant="outline" size="sm" disabled={switchPending}
-            onClick={() => switchChain({ chainId: robinhoodChain.id })}>
-            {switchPending ? 'Switching…' : 'Switch to Robinhood Chain'}
+            onClick={() => switchChain({ chainId: DEFAULT_CHAIN_ID })}>
+            {switchPending ? 'Switching…' : `Switch to ${chainName(DEFAULT_CHAIN_ID)}`}
           </Button>
         )}
         <Button type="button" variant="ghost" size="sm" onClick={() => disconnect()}>Disconnect</Button>

@@ -2,6 +2,7 @@
 
 import type { Address } from 'viem';
 import { useSimulateContract } from 'wagmi';
+import { DEFAULT_CHAIN_ID } from '@/api/chains';
 import { curveTradeAbi } from './curveAbi';
 import { decodeTradeError } from './decodeTradeError';
 
@@ -13,6 +14,7 @@ export interface CurveQuoteParams {
   // Only read for direction: 'buy' on a native-ETH-quoted launch — undefined/0 for an
   // ERC20-quoted launch, where the curve pulls funds via transferFrom instead (see curveAbi.ts).
   nativeValue: bigint | undefined;
+  chainId?: number;
 }
 
 export interface CurveQuoteResult {
@@ -27,7 +29,7 @@ export interface CurveQuoteResult {
   refetch: () => void;
 }
 
-export function useCurveQuote({ curveAddress, direction, amountIn, recipient, nativeValue }: CurveQuoteParams): CurveQuoteResult {
+export function useCurveQuote({ curveAddress, direction, amountIn, recipient, nativeValue, chainId = DEFAULT_CHAIN_ID }: CurveQuoteParams): CurveQuoteResult {
   const enabled = Boolean(curveAddress && recipient && amountIn > 0n);
   const args = recipient ? ([amountIn, 0n, recipient] as const) : undefined;
 
@@ -37,6 +39,7 @@ export function useCurveQuote({ curveAddress, direction, amountIn, recipient, na
     functionName: 'buy',
     args,
     value: nativeValue,
+    chainId,
     query: { enabled: enabled && direction === 'buy' },
   });
   const sellResult = useSimulateContract({
@@ -44,6 +47,7 @@ export function useCurveQuote({ curveAddress, direction, amountIn, recipient, na
     abi: curveTradeAbi,
     functionName: 'sell',
     args,
+    chainId,
     query: { enabled: enabled && direction === 'sell' },
   });
 

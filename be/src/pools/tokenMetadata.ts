@@ -1,4 +1,5 @@
 import { parseAbi, zeroAddress, type Address } from 'viem';
+import { DEFAULT_CHAIN_ID, getChainConfig } from '../chains/registry.js';
 import type { UsdPriceClient } from '../market/usdPricing.js';
 
 export interface TokenMetadata { symbol: string | null; name: string | null; logoUri: string | null }
@@ -12,21 +13,27 @@ const erc20MetadataAbi = parseAbi([
   'function symbol() view returns (string)',
 ]);
 
-// Quote/pool-currency tokens are not Pons-minted, so unlike a launch token they never have a
-// custom `logo()` function (be/src/launchpads/pons/extendedMetadata.ts) — name/symbol come from
-// the standard ERC20 read any token supports, logo has no on-chain source at all and can only come
-// from the Robinhood asset directory (AssetMetadataRegistry, already fetched for USD-feed lookup).
+// Quote/pool-currency tokens are not launchpad-minted, so unlike a launch token they never have a
+// custom `logo()` function — name/symbol come from the standard ERC20 read any token supports, and
+// logo comes from the chain's asset directory (AssetMetadataRegistry) or bundled per-chain entries.
 // A resolved address's metadata is immutable for the process lifetime (an ERC20's name/symbol
-// never change), so this is a plain never-expiring cache, not a TTL/lease system like Pons token
-// metadata enrichment — there is no unbounded or fast-growing set of addresses to page through.
-const STATIC: Readonly<Record<string, TokenMetadata>> = {
-  [zeroAddress]: { symbol: 'ETH', name: 'Ether', logoUri: '/images/tokens/eth.svg' },
-  // Global Dollar (USDG) is in no asset directory this app reads; its logo is bundled with the web app (by address, never by symbol).
-  '0x5fc5360d0400a0fd4f2af552add042d716f1d168': { symbol: 'USDG', name: 'Global Dollar', logoUri: '/images/tokens/usdg.png' },
+// never change), so this is a plain never-expiring cache.
+const STATIC_BY_CHAIN: Readonly<Record<string, TokenMetadata>> = {
+  // Global Dollar (USDG) on Robinhood Chain is in no asset directory this app reads; its logo is bundled with the web app (by chain + address, never by symbol).
+  '4663:0x5fc5360d0400a0fd4f2af552add042d716f1d168': { symbol: 'USDG', name: 'Global Dollar', logoUri: '/images/tokens/usdg.png' },
 };
+
+function nativeMetadataForChain(chainId: number): TokenMetadata {
+  const chain = getChainConfig(chainId);
+  const symbol = chain?.nativeSymbol ?? 'ETH';
+  const name = chain?.viemChain.nativeCurrency.name ?? 'Ether';
+  return { symbol, name, logoUri: symbol === 'ETH' ? '/images/tokens/eth.svg' : null };
+}
 
 export function createTokenMetadataResolver(rpcClient: UsdPriceClient, assetRegistry: AssetMetadataRegistry):
 { resolve(address: string): Promise<TokenMetadata> } {
+  const chainId = rpcClient.chain?.id ?? DEFAULT_CHAIN_ID;
+  const nativeMetadata = nativeMetadataForChain(chainId);
   const cache = new Map<string, Promise<TokenMetadata>>();
 
   async function resolveUncached(address: Address): Promise<TokenMetadata> {
@@ -45,7 +52,8 @@ export function createTokenMetadataResolver(rpcClient: UsdPriceClient, assetRegi
   return {
     resolve(address: string): Promise<TokenMetadata> {
       const lower = address.toLowerCase();
-      const known = STATIC[lower];
+      if (lower === zeroAddress) return Promise.resolve(nativeMetadata);
+      const known = STATIC_BY_CHAIN[`${chainId}:${lower}`];
       if (known) return Promise.resolve(known);
       let pending = cache.get(lower);
       if (!pending) {

@@ -89,6 +89,16 @@ describe('usePermit2Permit', () => {
     expect(hooks.signTypedDataAsync).not.toHaveBeenCalled();
   });
 
+  it('refuses to sign a PermitSingle when the wallet is connected to the wrong chain, even when targetChainId is omitted', async () => {
+    hooks.account.chainId = 1;
+    hooks.allowanceData = [0n, 0, 7];
+    const { result } = renderHook(() => usePermit2Permit(token, spender, 1_000_000n));
+    const signed = await result.current.signPermit();
+    expect(signed).toBeNull();
+    expect(hooks.signTypedDataAsync).not.toHaveBeenCalled();
+    hooks.account.chainId = 4663;
+  });
+
   it('signs with a freshly refetched nonce, not the stale render-time nonce, so a second swap in the same session never reuses a consumed nonce', async () => {
     // Render-time data says nonce 7 (e.g. from the initial mount), but the chain has since moved
     // on — a prior permit() in this same session already consumed nonce 7. A refetch right before

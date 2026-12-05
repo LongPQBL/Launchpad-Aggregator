@@ -1,4 +1,4 @@
-import { formatRational } from '../market/price.js';
+import { formatPriceRational } from '../market/price.js';
 
 const Q192 = 2n ** 192n;
 
@@ -21,7 +21,7 @@ export function poolPriceRational(sqrtPriceX96: bigint, displayedDecimals: numbe
 export function poolPriceInQuote(sqrtPriceX96: bigint, displayedDecimals: number | null,
   quoteDecimals: number | null, displayedIsCurrency0: boolean, precision = 18): string | null {
   const rational = poolPriceRational(sqrtPriceX96, displayedDecimals, quoteDecimals, displayedIsCurrency0);
-  return rational ? formatRational(rational.numerator, rational.denominator, precision) : null;
+  return rational ? formatPriceRational(rational.numerator, rational.denominator, precision) : null;
 }
 
 /** Sum already-valued trade amounts exactly as decimal strings, including exponent notation. */
@@ -41,6 +41,16 @@ export function sumUsdValues(values: readonly string[]): string {
   const whole = sum / 10n ** BigInt(scale);
   const fraction = (sum % 10n ** BigInt(scale)).toString().padStart(scale, '0').replace(/0+$/, '');
   return fraction ? `${whole}.${fraction}` : whole.toString();
+}
+
+/**
+ * Trade side relative to a displayed pool token given its raw signed swap amount stored in `pool_trades`.
+ * - Uniswap V4 `Swap` amounts are trader-signed (`> 0`: trader received the token -> buy; `< 0`: trader paid it -> sell).
+ * - Uniswap V3 `Swap` and Uniswap V2 (`amountIn - amountOut`) amounts are pool-signed (`< 0`: pool paid out to trader -> buy; `> 0`: pool received from trader -> sell).
+ */
+export function poolTradeSide(protocol: string, signedDisplayedAmount: bigint): 'buy' | 'sell' {
+  if (protocol === 'uniswap_v4') return signedDisplayedAmount > 0n ? 'buy' : 'sell';
+  return signedDisplayedAmount < 0n ? 'buy' : 'sell';
 }
 
 /** Percent change from `previous` to `current`; null when either is unusable or `previous` is not positive (undefined, not 0%). */

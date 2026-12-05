@@ -1,5 +1,5 @@
 import type { Pool } from 'pg';
-import type { UsdPriceClient } from '../market/usdPricing.js';
+import type { RpcClientProvider } from '../chains/clients.js';
 import type { ApiEvent, ApiEventBus } from './events.js';
 import { recomputeLaunchStats } from './launchStatsWorker.js';
 
@@ -20,7 +20,7 @@ export interface LiveLaunchStatsOptions {
  * the first trade-triggered refresh may have seen a dirty candle and stored an incomplete 52-week range. Announce only after
  * recomputation so a browser refetch reads the new figures.
  */
-export function startLiveLaunchStats(pool: Pool, rpcClient: UsdPriceClient, events: ApiEventBus, options: LiveLaunchStatsOptions = {}): () => void {
+export function startLiveLaunchStats(pool: Pool, rpcClient: RpcClientProvider, events: ApiEventBus, options: LiveLaunchStatsOptions = {}): () => void {
   const minIntervalMs = options.minIntervalMs ?? 2_000;
   const concurrency = options.concurrency ?? 2;
   const maxQueue = options.maxQueue ?? 200;

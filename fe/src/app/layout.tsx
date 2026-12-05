@@ -8,7 +8,7 @@ import { themeInitScript } from './theme-init-script';
 
 export const metadata: Metadata = {
   title: 'Launchpad Aggregator',
-  description: 'Track Pons launches on Robinhood Chain',
+  description: 'Track token launches and liquidity pools across supported launchpads and chains',
 };
 
 export default async function RootLayout({ children }: { children: ReactNode }) {

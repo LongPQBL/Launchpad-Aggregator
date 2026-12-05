@@ -13,6 +13,8 @@ export interface MetricRankingInput {
   limit: number;
   headBlock: bigint | null;
   since: number;
+  /** When true (multi-chain query), evaluate each launch against its own chain's safe head instead of a single `headBlock`. */
+  perChainHead?: boolean;
 }
 
 const SORT_VALUES: Record<LaunchSort, string> = {
@@ -37,8 +39,9 @@ export async function readMetricRankingPage(pool: Pool, input: MetricRankingInpu
   const statSort = input.sort === 'fdvUsd' || input.sort === 'tvlUsd' || input.sort === 'change1h' || input.sort === 'change1d';
   const volumeJoinSql = statSort ? '' : 'LEFT JOIN launch_volume24h_usd vr ON vr.chain_id = l.chain_id AND vr.token_address = l.token_address';
   const params: unknown[] = [input.chainId === undefined ? null : [input.chainId].flat(), input.platform === undefined ? null : [input.platform].flat(),
-    input.status ?? null, input.search ?? null, input.since, input.headBlock?.toString() ?? null, input.limit + 1, offset,
+    input.status ?? null, input.search ?? null, input.since, input.limit + 1, offset,
     ...(statSort ? [input.limit + 1 + offset] : [])];
+  const coverageExpr = input.perChainHead ? launchCoverageSql('per_chain') : launchCoverageSql(params.push(input.headBlock?.toString() ?? null));
   const filters = `JOIN sources src ON src.id = l.source_id
       LEFT JOIN launch_stats st ON st.chain_id = l.chain_id AND st.token_address = l.token_address
       ${volumeJoinSql}
@@ -66,16 +69,16 @@ export async function readMetricRankingPage(pool: Pool, input: MetricRankingInpu
         (SELECT l.chain_id, l.token_address, l.launch_block, l.launch_tx_hash, l.launch_log_index,
             st.stats
           FROM launches l ${filters} AND st.stats IS NULL
-          ORDER BY l.launch_block DESC, l.launch_tx_hash DESC, l.launch_log_index DESC LIMIT $9)
+          ORDER BY l.launch_block DESC, l.launch_tx_hash DESC, l.launch_log_index DESC LIMIT $8)
       ), page AS (
         SELECT base.* FROM base
         ORDER BY ${rankValue('base')} ${sqlDirection} NULLS LAST, base.block_number DESC, base.tx_hash DESC, base.log_index DESC
-        LIMIT $7 OFFSET $8
+        LIMIT $6 OFFSET $7
       )
       SELECT l.*, l.launch_block AS block_number, l.launch_tx_hash AS tx_hash, l.launch_log_index AS log_index,
         page.cached_stats, vr.volume_usd, vr.rank_category, vr.window_end,
         ${officialVolumeRaw},
-        ${launchCoverageSql(6)} AS launch_coverage_complete
+        ${coverageExpr} AS launch_coverage_complete
       FROM page JOIN launches l ON l.chain_id = page.chain_id AND l.token_address = page.token_address
       LEFT JOIN launch_volume24h_usd vr ON vr.chain_id = l.chain_id AND vr.token_address = l.token_address
       ORDER BY ${rankValue('page')} ${sqlDirection} NULLS LAST, page.block_number DESC, page.tx_hash DESC, page.log_index DESC`, params);
@@ -84,12 +87,12 @@ export async function readMetricRankingPage(pool: Pool, input: MetricRankingInpu
       WITH base AS (SELECT l.*, l.launch_block AS block_number, l.launch_tx_hash AS tx_hash, l.launch_log_index AS log_index,
           st.stats AS cached_stats, vr.volume_usd, vr.rank_category, vr.window_end,
           ${officialVolumeRaw},
-          ${launchCoverageSql(6)} AS launch_coverage_complete
+          ${coverageExpr} AS launch_coverage_complete
         FROM launches l ${filters})
       SELECT base.* FROM base
       ORDER BY ${SORT_VALUES[input.sort]} ${sqlDirection} NULLS LAST,
         base.block_number DESC, base.tx_hash DESC, base.log_index DESC
-      LIMIT $7 OFFSET $8`, params);
+      LIMIT $6 OFFSET $7`, params);
   }
   const rows = result.rows.slice(0, input.limit) as Record<string, unknown>[];
   const nextCursor = result.rows.length > input.limit

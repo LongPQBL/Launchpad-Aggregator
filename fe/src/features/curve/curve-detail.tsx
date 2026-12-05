@@ -1,6 +1,7 @@
 import Link from 'next/link';
 import { chainExplorerBase, chainName } from '@/api/chains';
-import { displaySymbol, formatPrice, formatQuote, formatUsd, formatUsdCompact } from '@/api/format';
+import { launchpadOfficialPoolLabel } from '@/api/launchpads';
+import { displaySymbol, formatPrice, formatQuote, formatUsdCompact, formatUsdPrice } from '@/api/format';
 import { poolHref, type CandlePage, type CurveSummary, type LaunchDetail, type PoolHistory, type TransactionPage } from '@/api/client';
 import { ChevronRight } from '@/components/chevron-right';
 import { StickyDetailHeader } from '@/components/sticky-detail-header';
@@ -45,7 +46,7 @@ export function CurveDetail({ detail, summary, transactions, candles, history, c
   };
   const launchedAt = detail.launchTimestamp === null ? null : Number(detail.launchTimestamp);
   // USD first, as everywhere else; the quote asset only when there is no USD figure.
-  const priceText = chartCurrency === 'usd' && (detail.priceUsd ?? null) !== null ? formatUsd(detail.priceUsd!, 2)
+  const priceText = chartCurrency === 'usd' && (detail.priceUsd ?? null) !== null ? formatUsdPrice(detail.priceUsd!)
     : summary.lastPriceQuote === null ? '—' : formatPrice(summary.lastPriceQuote, quoteSymbol);
   const volumeUsd = detail.officialVolume24hUsd ?? null;
   const volumeText = volumeUsd !== null ? formatUsdCompact(volumeUsd, 1) : formatQuote(summary.volume24hQuote, quoteSymbol);
@@ -72,7 +73,7 @@ export function CurveDetail({ detail, summary, transactions, candles, history, c
               <div className="mt-1 flex flex-wrap items-center gap-1.5 text-sm text-muted-foreground">
                 <span>{chainName(detail.chainId)}</span>
                 <Badge variant="secondary">Bonding curve</Badge>
-                <span>Official Pons pool</span>
+                <span>{launchpadOfficialPoolLabel(detail.platform)}</span>
               </div>
             </div>
           </CardHeader>
@@ -121,6 +122,8 @@ export function CurveDetail({ detail, summary, transactions, candles, history, c
         <div className="flex flex-col gap-4">
           {activeCurveVenue && detail.tokenDecimals !== null && detail.quoteAsset.decimals !== null ? (
             <CurveSwapPanel
+              chainId={detail.chainId}
+              targetChainName={chainName(detail.chainId)}
               curveAddress={activeCurveVenue.ref as `0x${string}`}
               tokenAddress={detail.tokenAddress as `0x${string}`}
               tokenDecimals={detail.tokenDecimals}
@@ -152,10 +155,10 @@ export function CurveDetail({ detail, summary, transactions, candles, history, c
                   </div>
                 )}
                 <dl className="contents">
-                  <div><dt className="text-sm text-muted-foreground">24H volume</dt><dd className="break-words text-lg">{volumeText}</dd></div>
-                  <div><dt className="text-sm text-muted-foreground">24H trades</dt><dd className="text-lg">{summary.tradeCount24h}</dd></div>
-                  <div><dt className="text-sm text-muted-foreground">Current price</dt><dd className="break-words text-lg">{priceText}</dd></div>
-                  <div><dt className="text-sm text-muted-foreground">Age</dt><dd className="text-lg">{poolAge(launchedAt)}</dd></div>
+                  <div><dt className="text-sm text-muted-foreground">24H volume</dt><dd className="break-words text-lg tabular-nums">{volumeText}</dd></div>
+                  <div><dt className="text-sm text-muted-foreground">24H trades</dt><dd className="text-lg tabular-nums">{summary.tradeCount24h}</dd></div>
+                  <div><dt className="text-sm text-muted-foreground">Current price</dt><dd className="break-words text-lg tabular-nums">{priceText}</dd></div>
+                  <div><dt className="text-sm text-muted-foreground">Age</dt><dd className="text-lg tabular-nums">{poolAge(launchedAt)}</dd></div>
                 </dl>
               </CardContent>
             </section>

@@ -10,6 +10,7 @@ export interface V2SwapQuoteParams {
   tokenIn: Address | undefined;
   tokenOut: Address | undefined;
   amountIn: bigint;
+  chainId?: number;
 }
 
 export interface V2SwapQuoteResult {
@@ -19,11 +20,13 @@ export interface V2SwapQuoteResult {
 }
 
 // A V2 pair has no quoter: its two reserves are the price, so the quote is the library formula applied to them. Reads need no wallet.
-export function useV2SwapQuote({ pair, tokenIn, tokenOut, amountIn }: V2SwapQuoteParams): V2SwapQuoteResult {
+export function useV2SwapQuote({ pair, tokenIn, tokenOut, amountIn, chainId }: V2SwapQuoteParams): V2SwapQuoteResult {
   const enabled = Boolean(pair && tokenIn && tokenOut);
+  const chainOption = chainId !== undefined ? { chainId } : {};
   const reserves = useReadContract({ address: pair, abi: v2PairAbi, functionName: 'getReserves',
+    ...chainOption,
     query: { enabled, refetchInterval: 15_000 } });
-  const token0 = useReadContract({ address: pair, abi: v2PairAbi, functionName: 'token0', query: { enabled, staleTime: Infinity } });
+  const token0 = useReadContract({ address: pair, abi: v2PairAbi, functionName: 'token0', ...chainOption, query: { enabled, staleTime: Infinity } });
 
   const ready = reserves.data !== undefined && token0.data !== undefined && tokenIn !== undefined;
   let outputAmount: bigint | null = null;

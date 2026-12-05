@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getLaunchPools, getPools, poolHref, type PoolPage, type PoolSummary } from '@/api/client';
+import { launchpadOfficialPoolLabel } from '@/api/launchpads';
 import { PageHeading } from '@/components/page-heading';
 import { PoolLogo, type PoolLogoToken } from './pool-logo';
 import { useLiveFirstPage } from '@/hooks/use-live-first-page';
@@ -17,10 +18,10 @@ function side(address: string): string { return address.toLowerCase(); }
 
 export interface PoolListDisplayedToken { address: string; symbol: string; logoUri: string | null }
 export type PrimaryLaunchVenue =
-  | { kind: 'curve'; token: PoolListDisplayedToken; quoteSymbol: string; chainId: number;
+  | { kind: 'curve'; token: PoolListDisplayedToken; quoteSymbol: string; chainId: number; platform?: string;
       /** The launch's official 24 h USD volume and its launch time (unix seconds); null when unavailable. A curve has no TVL. */
       volume24hUsd?: string | null; launchTimestamp?: number | null }
-  | { kind: 'pool'; pool: PoolSummary | null; poolId: string; protocol: string };
+  | { kind: 'pool'; pool: PoolSummary | null; poolId: string; protocol: string; platform?: string };
 
 const HIDE_HIGH_FEE_KEY = 'hideHighFeePools';
 
@@ -274,7 +275,7 @@ export function PoolList({ page, error = false, tokenAddress, chainId, displayed
           <div role="cell" className="pointer-events-none relative z-10 md:table-cell md:px-4 md:py-0 md:align-middle">
             <span className="flex items-center gap-3">
               <PoolLogo size="small" token0={{ symbol: curveRow.token.symbol, logoUri: curveRow.token.logoUri }} token1={{ symbol: curveRow.quoteSymbol, logoUri: null }} chainId={curveRow.chainId} />
-              <span className="min-w-0"><span className="block text-base">{curveRow.token.symbol} / {curveRow.quoteSymbol}</span><span className="text-sm text-muted-foreground">Bonding curve · Official Pons pool</span></span>
+              <span className="min-w-0"><span className="block text-base">{curveRow.token.symbol} / {curveRow.quoteSymbol}</span><span className="text-sm text-muted-foreground">Bonding curve · {launchpadOfficialPoolLabel(curveRow.platform)}</span></span>
             </span>
           </div>
           {([['TVL', '—'], ['24H Volume', formatPoolUsd(curveRow.volume24hUsd ?? null)], ['30D Volume', '—'], ['1D Vol/TVL', '—'], ['Age', poolAge(curveRow.launchTimestamp ?? null)]] as const).map(([label, value]) => <div key={label} role="cell" className="pointer-events-none relative z-10 md:table-cell md:px-4 md:py-0 md:text-right md:align-middle"><span className="mr-1 text-xs text-muted-foreground md:hidden">{label}</span><span>{value}</span></div>)}
@@ -287,7 +288,7 @@ export function PoolList({ page, error = false, tokenAddress, chainId, displayed
           <div role="cell" className="pointer-events-none relative z-10 md:table-cell md:px-4 md:py-0 md:align-middle">
             <span className="flex items-center gap-3">
               <PoolLogo size="small" token0={poolLogoToken(pool, pool.currency0, pool.currency0Symbol, pool.currency0LogoUri, displayedToken)} token1={poolLogoToken(pool, pool.currency1, pool.currency1Symbol, pool.currency1LogoUri, displayedToken)} chainId={pool.chainId} />
-              <span className="min-w-0"><span className="block text-base">{pairLabel(pool, displayedToken)}</span><span className="text-sm text-muted-foreground">{pool.protocol.replace('uniswap_', '')} · {formatPoolFee(pool.fee, pool.hooks)}{isHighFeePool(pool.fee) && <span className="text-destructive"> · High fee</span>}{isOfficial(pool) && ' · Official Pons pool'}</span></span>
+              <span className="min-w-0"><span className="block text-base">{pairLabel(pool, displayedToken)}</span><span className="text-sm text-muted-foreground">{pool.protocol.replace('uniswap_', '')} · {formatPoolFee(pool.fee, pool.hooks)}{isHighFeePool(pool.fee) && <span className="text-destructive"> · High fee</span>}{isOfficial(pool) && ` · ${launchpadOfficialPoolLabel(primaryVenue?.platform)}`}</span></span>
             </span>
           </div>
           {([

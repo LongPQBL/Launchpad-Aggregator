@@ -20,9 +20,11 @@ export const NULL_TVL: TvlFields = { tvlUsd: null, tvlBasis: null, tvlBlockNumbe
 
 export interface CurrentTvlInput {
   chainId: number; token: string; quote: string; tokenDecimals: number; quoteDecimals: number;
+  platform?: string;
   protocolVersion: string; factory: string; lifecycleStatus: string;
   venue: { kind: VenueAmountInput['kind']; ref: string } | null;
   v4PoolFee: number | null; v4TickSpacing: number | null;
+  v4Hooks?: string | null;
 }
 
 export async function readCurrentTvl(pool: Pool, client: UsdPriceClient & TvlReadClient, input: CurrentTvlInput,
@@ -42,7 +44,7 @@ export async function readCurrentTvl(pool: Pool, client: UsdPriceClient & TvlRea
     const quotePrice = quoteResult.value;
     const priced = { tvlPriceSource: quotePrice.source, tvlPriceUpdatedAt: quotePrice.updatedAt,
       tvlBlockNumber: blockNumber.toString() };
-    if (input.protocolVersion === 'v2') {
+    if ((input.platform ?? 'pons') === 'pons' && input.protocolVersion === 'v2') {
       const record = await client.readContract({ address: input.factory as Address,
         abi: v2FactoryStateAbi, functionName: 'getLaunchedToken', args: [input.token as Address], blockNumber });
       if (!record || typeof record !== 'object' || !('exists' in record) || record.exists !== true
@@ -58,9 +60,10 @@ export async function readCurrentTvl(pool: Pool, client: UsdPriceClient & TvlRea
       }
     }
     if (!input.venue) return { ...NULL_TVL, ...priced, tvlUnavailableReason: 'venue_unavailable' };
-    const amounts = await readVenueAmounts(client, { kind: input.venue.kind, ref: input.venue.ref,
+    const amounts = await readVenueAmounts(client, { chainId: input.chainId, platform: input.platform,
+      kind: input.venue.kind, ref: input.venue.ref,
       token: input.token, quote: input.quote, blockNumber,
-      v4PoolFee: input.v4PoolFee, v4TickSpacing: input.v4TickSpacing });
+      v4PoolFee: input.v4PoolFee, v4TickSpacing: input.v4TickSpacing, v4Hooks: input.v4Hooks });
     if (!amounts) return { ...NULL_TVL, ...priced, tvlUnavailableReason: 'reserve_unavailable' };
     const tvlUsd = calculateTvlUsd(amounts, input.quoteDecimals, input.tokenDecimals, quotePrice.priceUsd);
     if (tvlUsd === null) return { ...NULL_TVL, ...priced, tvlUnavailableReason: 'valuation_unavailable' };

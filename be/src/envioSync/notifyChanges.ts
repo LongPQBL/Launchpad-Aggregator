@@ -13,20 +13,28 @@ export interface ChangeNotification { kind: ChangeKind; chainId: number; tokenAd
  * be/src/api/pgEvents.ts's parseDatabaseEvent wire format (`type`, not `kind`).
  */
 export async function notifyChanged(tx: DbOrTx, changes: readonly ChangeNotification[]): Promise<void> {
+  if (changes.length === 0) return;
   const seen = new Map<string, ChangeNotification>();
   for (const change of changes) {
     const tokenKey = change.tokenAddress?.toLowerCase() ?? '';
     seen.set(`${change.kind}:${change.chainId}:${tokenKey}:${change.poolId?.toLowerCase() ?? ''}`, change);
   }
-  for (const change of seen.values()) {
-    const payload = JSON.stringify({
-      type: change.kind, chainId: change.chainId,
-      ...(change.tokenAddress ? { tokenAddress: change.tokenAddress.toLowerCase() } : {}),
-      ...(change.poolId ? { poolId: change.poolId.toLowerCase() } : {}),
-      ...(change.poolTokens?.length ? { poolTokens: change.poolTokens.map((token) => token.toLowerCase()) } : {}),
-      ...(change.blockTimestamp !== undefined ? { blockTimestamp: change.blockTimestamp } : {}),
-      ...(change.via ? { via: change.via } : {}),
-    });
-    await tx.execute(sql`SELECT pg_notify('launchpad_events', ${payload})`);
+  const payloads = [...seen.values()].map((change) => JSON.stringify({
+    type: change.kind, chainId: change.chainId,
+    ...(change.tokenAddress ? { tokenAddress: change.tokenAddress.toLowerCase() } : {}),
+    ...(change.poolId ? { poolId: change.poolId.toLowerCase() } : {}),
+    ...(change.poolTokens?.length ? { poolTokens: change.poolTokens.map((token) => token.toLowerCase()) } : {}),
+    ...(change.blockTimestamp !== undefined ? { blockTimestamp: change.blockTimestamp } : {}),
+    ...(change.via ? { via: change.via } : {}),
+  }));
+  // Send all collapsed notifications in a single round trip inside the committing transaction.
+  if (payloads.length === 1) {
+    await tx.execute(sql`SELECT pg_notify('launchpad_events', ${payloads[0]})`);
+    return;
+  }
+  const CHUNK = 500;
+  for (let i = 0; i < payloads.length; i += CHUNK) {
+    const chunk = payloads.slice(i, i + CHUNK);
+    await tx.execute(sql`SELECT pg_notify('launchpad_events', p) FROM unnest(ARRAY[${sql.join(chunk.map((p) => sql`${p}`), sql`, `)}]::text[]) AS p`);
   }
 }

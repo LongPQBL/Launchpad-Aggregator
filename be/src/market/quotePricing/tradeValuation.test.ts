@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import * as feedRegistry from './feedRegistry.js';
 import * as priceRounds from './priceRounds.js';
 import * as priceJobStore from './priceJobStore.js';
-import { valueTradeUsd } from './tradeValuation.js';
+import { valueTradesUsdBatch, valueTradeUsd } from './tradeValuation.js';
 
 vi.mock('./feedRegistry.js');
 vi.mock('./priceRounds.js');
@@ -74,5 +74,37 @@ describe('valueTradeUsd', () => {
     const later = await valueTradeUsd({} as never, chainId, quote, { ...trade, timestamp: 3000, blockNumber: 300n });
     expect(early).toEqual({ status: 'priced', usdValue: '1000' });
     expect(later).toEqual({ status: 'priced', usdValue: '5000' });
+  });
+});
+
+describe('valueTradesUsdBatch', () => {
+  it('resolves each distinct feed once and batches round + backfill-coverage lookups', async () => {
+    vi.mocked(feedRegistry.resolveVerifiedFeed).mockReset();
+    vi.mocked(priceRounds.findRoundsAtOrBeforeBatch).mockReset();
+    vi.mocked(priceJobStore.findCompletedRoundBackfillCoverageBatch).mockReset();
+
+    vi.mocked(feedRegistry.resolveVerifiedFeed).mockResolvedValue({
+      chainId, quoteAssetAddress: quote as never, feedAddress: '0xfeed' as never,
+      aggregatorAddress: null, discoverySource: 'test', verificationStatus: 'verified',
+    });
+    vi.mocked(priceRounds.findRoundsAtOrBeforeBatch).mockResolvedValue([
+      { roundId: 1n, answerRaw: 200_000_000_000n, decimals: 8, startedAt: 1000, updatedAt: 1000, blockNumber: 100n, logIndex: 0 },
+      null,
+    ]);
+    vi.mocked(priceJobStore.findCompletedRoundBackfillCoverageBatch).mockResolvedValue([false]);
+
+    const result = await valueTradesUsdBatch({} as never, [
+      { chainId, quoteAssetAddress: quote, trade: { ...trade, timestamp: 1050, blockNumber: 101n } },
+      { chainId, quoteAssetAddress: quote, trade: { ...trade, timestamp: 2000, blockNumber: 200n } },
+      { chainId, quoteAssetAddress: quote, trade: { ...trade, quoteAssetDecimals: null } },
+    ]);
+
+    expect(feedRegistry.resolveVerifiedFeed).toHaveBeenCalledTimes(1);
+    expect(priceRounds.findRoundsAtOrBeforeBatch).toHaveBeenCalledTimes(1);
+    expect(result).toEqual([
+      { status: 'priced', usdValue: '2000' },
+      { status: 'pending' },
+      { status: 'unavailable' },
+    ]);
   });
 });

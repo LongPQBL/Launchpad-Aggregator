@@ -18,38 +18,58 @@ export function registerEventsRoute(app: FastifyInstance, events: ApiEventBus, s
     }
     open += 1;
     perIp.set(ip, (perIp.get(ip) ?? 0) + 1);
-    reply.hijack();
-    // reply.hijack() bypasses Fastify's onSend pipeline (including @fastify/cors), so headers
-    // it already computed via getHeaders() must be copied onto the raw response by hand.
-    const corsHeaders: Record<string, string> = {};
-    for (const [key, value] of Object.entries(reply.getHeaders())) {
-      if (typeof value === 'string') corsHeaders[key] = value;
-    }
-    reply.raw.writeHead(200, {
-      ...corsHeaders,
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-    });
-    reply.raw.write(': connected\n\n');
-    const unsubscribe = events.subscribe((event) => {
-      const { id, type, ...resource } = event;
-      reply.raw.write(`id: ${id}\nevent: ${type}\ndata: ${JSON.stringify(resource)}\n\n`);
-    });
-    // A comment line keeps proxies from dropping an idle stream and lets a dead peer surface as a write error.
-    const heartbeat = setInterval(() => { reply.raw.write(': ping\n\n'); }, HEARTBEAT_MS);
     let released = false;
+    let unsubscribe: (() => void) | null = null;
+    let heartbeat: ReturnType<typeof setInterval> | null = null;
     const release = () => {
       if (released) return;
       released = true;
-      clearInterval(heartbeat);
-      unsubscribe();
+      if (heartbeat !== null) clearInterval(heartbeat);
+      unsubscribe?.();
       open -= 1;
       const remaining = (perIp.get(ip) ?? 1) - 1;
       if (remaining <= 0) perIp.delete(ip); else perIp.set(ip, remaining);
     };
+    try {
+      reply.hijack();
+      // reply.hijack() bypasses Fastify's onSend pipeline (including @fastify/cors), so headers
+      // it already computed via getHeaders() must be copied onto the raw response by hand.
+      const corsHeaders: Record<string, string> = {};
+      for (const [key, value] of Object.entries(reply.getHeaders())) {
+        if (typeof value === 'string') corsHeaders[key] = value;
+      }
+      reply.raw.writeHead(200, {
+        ...corsHeaders,
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        'X-Accel-Buffering': 'no',
+        Connection: 'keep-alive',
+      });
+    } catch {
+      release();
+      return;
+    }
+    const writeRaw = (chunk: string): void => {
+      if (released || reply.raw.destroyed || reply.raw.writableEnded) {
+        release();
+        return;
+      }
+      try {
+        reply.raw.write(chunk);
+      } catch {
+        release();
+      }
+    };
     request.raw.on('close', release);
     reply.raw.on('error', release);
+    writeRaw(': connected\n\n');
+    if (released) return;
+    unsubscribe = events.subscribe((event) => {
+      const { id, type, ...resource } = event;
+      writeRaw(`id: ${id}\nevent: ${type}\ndata: ${JSON.stringify(resource)}\n\n`);
+    });
+    // A comment line keeps proxies from dropping an idle stream and lets a dead peer surface as a write error.
+    heartbeat = setInterval(() => { writeRaw(': ping\n\n'); }, HEARTBEAT_MS);
   });
   return { openStreams: () => open };
 }

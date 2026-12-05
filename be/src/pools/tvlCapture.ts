@@ -1,5 +1,5 @@
 import type { Pool } from 'pg';
-import { robinhood } from '../chains/robinhood.js';
+import { DEFAULT_CHAIN_ID } from '../chains/registry.js';
 import { resolveVerifiedFeed } from '../market/quotePricing/feedRegistry.js';
 import { calculateTvlUsd } from '../market/tvlValue.js';
 import { readUsdPrice, type UsdPriceClient } from '../market/usdPricing.js';
@@ -59,7 +59,7 @@ export async function readCurrentPoolTvl(pool: Pool, client: UsdPriceClient, row
   if (decimals0 === null || decimals1 === null) return null;
   const quoteUsd = await readUsdPrice(pool, client, row.chain_id, quoteAddress, () => nowSeconds * 1000);
   if (!quoteUsd) return null;
-  const amounts = await readPoolAmounts(client, { protocol: row.protocol, poolId: row.pool_id, currency0: row.currency0, currency1: row.currency1,
+  const amounts = await readPoolAmounts(client, { chainId: row.chain_id, protocol: row.protocol, poolId: row.pool_id, currency0: row.currency0, currency1: row.currency1,
     fee: row.fee, tick_spacing: row.tick_spacing, hooks: row.hooks });
   if (!amounts) return null;
   const tvlUsd = tvlFromAmounts(row, amounts, quoteAddress, decimals0, decimals1, quoteUsd.priceUsd);
@@ -78,12 +78,13 @@ async function captureOne(pool: Pool, client: UsdPriceClient, row: CatalogRow, n
   return true;
 }
 
-/** One pass over every verified pool (V4, V3 and V2) on the chain this worker's RPC client serves (Robinhood). A pool that cannot be read or priced is skipped, never stored as a guess. */
+/** One pass over every verified pool (V4, V3 and V2) on the chain this worker's RPC client serves. A pool that cannot be read or priced is skipped, never stored as a guess. */
 export async function captureTvlSnapshots(pool: Pool, client: UsdPriceClient, nowSeconds: number,
   log: (message: string, error: unknown) => void = (message, error) => console.error(message, error),
+  chainId: number = client.chain?.id ?? DEFAULT_CHAIN_ID,
 ): Promise<{ captured: number; skipped: number }> {
   const pools = (await pool.query(`SELECT chain_id, protocol, pool_id, currency0, currency1, fee, tick_spacing, hooks
-    FROM pool_catalog WHERE verified=true AND chain_id=$1`, [robinhood.id])).rows as CatalogRow[];
+    FROM pool_catalog WHERE verified=true AND chain_id=$1`, [chainId])).rows as CatalogRow[];
   let captured = 0;
   let skipped = 0;
   for (const row of pools) {
@@ -99,8 +100,8 @@ export async function captureTvlSnapshots(pool: Pool, client: UsdPriceClient, no
 
 /** Capture, then prune — pruning runs even if the capture pass throws, so an outage cannot grow the table. */
 export async function runSnapshotCycle(pool: Pool, client: UsdPriceClient, config: SnapshotConfig,
-  nowSeconds: number): Promise<{ captured: number; skipped: number; pruned: number }> {
-  const outcome = await captureTvlSnapshots(pool, client, nowSeconds).then(
+  nowSeconds: number, chainId: number = client.chain?.id ?? DEFAULT_CHAIN_ID): Promise<{ captured: number; skipped: number; pruned: number }> {
+  const outcome = await captureTvlSnapshots(pool, client, nowSeconds, undefined, chainId).then(
     (result) => ({ ok: true as const, result }), (error: unknown) => ({ ok: false as const, error }));
   const pruned = await pruneTvlSnapshots(pool, nowSeconds - config.retentionHours * 3600);
   if (!outcome.ok) throw outcome.error;

@@ -29,12 +29,13 @@ async function rebuild(minutes: number[]): Promise<void> {
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
 }
 
-async function addTrade(venue: string, block: number, log: number, ts: number, tokens: bigint, quoteEth: bigint): Promise<void> {
+async function addTrade(venue: string, block: number, log: number, ts: number, tokens: bigint, quoteEth: bigint,
+  spotQuoteNum: bigint = quoteEth, spotTokenDen: bigint = tokens): Promise<void> {
   await pool.query(`INSERT INTO trades (chain_id, token_address, venue_id, block_number, block_hash, tx_hash, log_index, timestamp,
-    side, token_amount_raw, quote_amount_raw, quote_asset_address, source_event, activity_kind, trader_address)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'buy',$9,$10,$11,'Swap','user_trade',$2)`,
+    side, token_amount_raw, quote_amount_raw, quote_asset_address, source_event, activity_kind, price_numerator_raw, price_denominator_raw, trader_address)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'buy',$9,$10,$11,'Swap','user_trade',$12,$13,$2)`,
   [chainId, token, venue, block, `0x${String(block).padStart(64, '0')}`, `0x${String(chainId)}${String(block * 10 + log).padStart(58, '0')}`, log, ts,
-    (tokens * e18).toString(), (quoteEth * e18).toString(), quote]);
+    (tokens * e18).toString(), (quoteEth * e18).toString(), quote, (spotQuoteNum * e18).toString(), (spotTokenDen * e18).toString()]);
 }
 
 async function rows(interval: number): Promise<Array<Record<string, number>>> {
@@ -128,6 +129,20 @@ describe('USD candle rollup', () => {
     await rebuild([minute]);
     expect((await rows(60)).find((row) => row.bucket_start === minute)).toMatchObject({ unpriced_count: 1 });
     expect((await rows(86_400))[0]).toMatchObject({ unpriced_count: 2 });
+  });
+
+  it('uses verified on-chain spot price rather than fee/snipe-tax distorted quote/token execution ratio', async () => {
+    const snipeMinute = minute + 1200;
+    // Snipe-taxed buy: trader paid 100 ETH gross (99% snipe tax) for 1 token, while true post-trade spot is 1 ETH/token ($2 USD).
+    await addTrade(curveVenue, 620, 1, snipeMinute + 10, 1n, 100n, 1n, 1n);
+    try {
+      await rebuild([snipeMinute]);
+      const built = (await rows(60)).find((row) => row.bucket_start === snipeMinute);
+      expect(built).toMatchObject({ open: 2, high: 2, low: 2, close: 2, volume_usd: 200, trade_count: 1, unpriced_count: 0 });
+    } finally {
+      await pool.query('DELETE FROM trades WHERE chain_id = $1 AND block_number = 620', [chainId]);
+      await rebuild([snipeMinute]);
+    }
   });
 
   it('removes minute and coarser buckets when the trades are deleted (reorg)', async () => {

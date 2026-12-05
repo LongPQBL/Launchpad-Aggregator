@@ -60,6 +60,8 @@ export interface OfficialChartProps {
   currency?: 'quote' | 'usd';
   /** The time range shown (the server picks the candle size). Controlled by the parent when it also passes `onSelectRange`. */
   range?: ChartRangeId;
+  /** The range that the server-provided `candles` prop actually represents (defaults to `range`). */
+  candlesRange?: ChartRangeId;
   /** Called when the user picks a range tab, so a parent can keep other charts on the same range. */
   onSelectRange?: (range: ChartRangeId) => void;
   tokenSymbol?: string | null;
@@ -76,7 +78,13 @@ export interface OfficialChartProps {
   chartStyle?: PriceChartStyle;
 }
 
-export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageStatus, currency = 'quote', range = DEFAULT_CHART_RANGE, onSelectRange, tokenSymbol, source, showCurrencyToggle = true, onHoverPoint, onRangeChange, trailing, chartStyle = 'candles' }: OfficialChartProps) {
+export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageStatus, currency = 'quote', range = DEFAULT_CHART_RANGE, candlesRange, onSelectRange, tokenSymbol, source, showCurrencyToggle = true, onHoverPoint, onRangeChange, trailing, chartStyle = 'candles' }: OfficialChartProps) {
+  const effectiveCandlesRange = candlesRange ?? range;
+  const sourceKey = source?.launch
+    ? `launch:${source.launch.chainId}:${source.launch.tokenAddress.toLowerCase()}:${source.launch.venue ?? ''}`
+    : source?.pool
+      ? `pool:${source.pool.chainId}:${source.pool.protocol}:${source.pool.poolId.toLowerCase()}:${source.pool.displayedToken.toLowerCase()}`
+      : 'none';
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   // The same chart / series as state too, so the overlays (live dot) re-attach when the series is swapped.
@@ -88,8 +96,10 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
   const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const priceLineRef = useRef<IPriceLine | null>(null);
   const requestIdRef = useRef(0);
-  // What `chartCandles` currently shows, as `currency:range`; the fetch effect below loads whatever the tabs select next.
-  const loadedKeyRef = useRef(`${currency}:${range}`);
+  const cacheEpochRef = useRef(0);
+  // What `chartCandles` currently shows, keyed by `sourceKey:currency:range`; the fetch effect loads whatever the tabs select next.
+  const loadedKeyRef = useRef(`${sourceKey}:${currency}:${effectiveCandlesRange}`);
+  const candleCacheRef = useRef(new Map<string, readonly OfficialChartCandle[]>([[`${sourceKey}:${currency}:${effectiveCandlesRange}`, candles]]));
   const fittedKeyRef = useRef<string | null>(null);
   const [activeCurrency, setActiveCurrency] = useState(currency);
   const [activeRange, setActiveRange] = useState(range);
@@ -98,6 +108,8 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
   // The crosshair-move subscription below is set up once on mount (recreating the chart on every
   // render would reset the user's zoom/pan) — a ref keeps it calling the latest onHoverPoint/
   // activeCurrency instead of whatever closure existed at mount time.
+  const sourceRef = useRef(source);
+  useEffect(() => { sourceRef.current = source; }, [source]);
   const onHoverPointRef = useRef(onHoverPoint);
   useEffect(() => { onHoverPointRef.current = onHoverPoint; }, [onHoverPoint]);
   const onRangeChangeRef = useRef(onRangeChange);
@@ -120,7 +132,12 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
   );
   const priceFormat = useMemo(() => computeChartPrecision(plottableCandles.map((candle) => candle.close)), [plottableCandles]);
   const formatAxisValue = useCallback(
-    (value: number) => `${activeCurrency === 'usd' ? '$' : ''}${value.toFixed(priceFormat.precision)}`,
+    (value: number) => {
+      const abs = Math.abs(value);
+      const formatted = abs.toFixed(priceFormat.precision);
+      const sign = value < 0 && Number(formatted) !== 0 ? '-' : '';
+      return `${sign}${activeCurrency === 'usd' ? '$' : ''}${formatted}`;
+    },
     [activeCurrency, priceFormat],
   );
   const latestCandle = ascendingCandles.at(-1);
@@ -144,40 +161,86 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
     }
   }, []);
 
+  // Adopt new server data during render (React's "adjust state during render" pattern); a bare range change from a
+  // sibling chart only moves the tab and lets the fetch effect load that range. The server-prop ref sync effect is
+  // intentionally declared BEFORE the client fetch effect so fresh server props always reset `loadedKeyRef`,
+  // `candleCacheRef`, and `requestIdRef` before the fetch effect checks for cache hits or missing keys.
+  const [syncedProps, setSyncedProps] = useState({ candles, currency, range, sourceKey, candlesRange });
+  if (syncedProps.candles !== candles || syncedProps.currency !== currency || syncedProps.sourceKey !== sourceKey || syncedProps.candlesRange !== candlesRange) {
+    setSyncedProps({ candles, currency, range, sourceKey, candlesRange });
+    const serverRange = candlesRange ?? range;
+    if (serverRange === activeRange || syncedProps.currency !== currency || syncedProps.sourceKey !== sourceKey) {
+      setActiveCurrency(currency);
+      setActiveRange(serverRange);
+      setChartCandles(candles);
+    }
+  } else if (syncedProps.range !== range) {
+    setSyncedProps({ candles, currency, range, sourceKey, candlesRange });
+    setActiveRange(range);
+  }
+  useEffect(() => {
+    const serverRange = candlesRange ?? range;
+    const serverKey = `${sourceKey}:${currency}:${serverRange}`;
+    cacheEpochRef.current += 1;
+    candleCacheRef.current = new Map([[serverKey, candles]]);
+    if (serverRange === activeRange && currency === activeCurrency) {
+      requestIdRef.current += 1;
+      loadedKeyRef.current = serverKey;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only reset cache when server data/currency/source/candlesRange changes; a range-only change from a sibling chart must still fetch
+  }, [candles, currency, sourceKey, candlesRange]);
+
   // Loads the candles for the selected currency/range, whether the user clicked here or a sibling chart moved the shared range.
   useEffect(() => {
-    const key = `${activeCurrency}:${activeRange}`;
+    const key = `${sourceKey}:${activeCurrency}:${activeRange}`;
     if (key === loadedKeyRef.current) return;
     loadedKeyRef.current = key;
-    const fetchPage = source?.launch
-      ? getLaunchCandles(source.launch.chainId, source.launch.tokenAddress, { currency: activeCurrency, range: activeRange, venue: activeCurrency === 'usd' ? undefined : source.launch.venue })
-      : source?.pool
-        ? getPoolCandles(source.pool, activeRange)
+    const cached = candleCacheRef.current.get(key);
+    if (cached) {
+      const requestId = ++requestIdRef.current;
+      void Promise.resolve(cached).then((items) => {
+        if (requestId === requestIdRef.current) setChartCandles(items);
+      });
+      return;
+    }
+    const currentSource = sourceRef.current;
+    const fetchPage = currentSource?.launch
+      ? getLaunchCandles(currentSource.launch.chainId, currentSource.launch.tokenAddress, { currency: activeCurrency, range: activeRange, venue: activeCurrency === 'usd' ? undefined : currentSource.launch.venue })
+      : currentSource?.pool
+        ? getPoolCandles(currentSource.pool, activeRange)
         : undefined;
     if (!fetchPage) return;
     const requestId = ++requestIdRef.current;
+    const epoch = cacheEpochRef.current;
     void fetchPage
       .then((page) => {
+        if (epoch === cacheEpochRef.current) candleCacheRef.current.set(key, page.items);
         if (requestId === requestIdRef.current) setChartCandles(page.items);
       })
       .catch(() => {
         if (requestId === requestIdRef.current) setChartCandles([]);
       });
-  }, [activeCurrency, activeRange, source]);
+  }, [activeCurrency, activeRange, sourceKey]);
 
   // A trade (or pool swap) announced for what this chart shows reloads its candles for the range and currency on screen, so the
   // last candle moves without waiting for the page-wide refresh. A stale answer (the user switched range meanwhile) is dropped.
-  const liveSelectionRef = useRef({ currency: activeCurrency, range: activeRange });
-  useEffect(() => { liveSelectionRef.current = { currency: activeCurrency, range: activeRange }; });
+  const liveSelectionRef = useRef({ currency: activeCurrency, range: activeRange, sourceKey });
+  useEffect(() => { liveSelectionRef.current = { currency: activeCurrency, range: activeRange, sourceKey }; });
   const reloadLatest = useCallback(async (isStale: () => boolean) => {
-    const { currency: wantedCurrency, range: wantedRange } = liveSelectionRef.current;
-    const page = source?.launch
-      ? await getLaunchCandles(source.launch.chainId, source.launch.tokenAddress, { currency: wantedCurrency, range: wantedRange, venue: wantedCurrency === 'usd' ? undefined : source.launch.venue })
-      : source?.pool ? await getPoolCandles(source.pool, wantedRange) : undefined;
+    const { currency: wantedCurrency, range: wantedRange, sourceKey: wantedSourceKey } = liveSelectionRef.current;
+    const currentSource = sourceRef.current;
+    const page = currentSource?.launch
+      ? await getLaunchCandles(currentSource.launch.chainId, currentSource.launch.tokenAddress, { currency: wantedCurrency, range: wantedRange, venue: wantedCurrency === 'usd' ? undefined : currentSource.launch.venue })
+      : currentSource?.pool ? await getPoolCandles(currentSource.pool, wantedRange) : undefined;
     const now = liveSelectionRef.current;
-    if (!page || isStale() || now.currency !== wantedCurrency || now.range !== wantedRange) return;
+    if (!page || isStale() || now.currency !== wantedCurrency || now.range !== wantedRange || now.sourceKey !== wantedSourceKey) return;
+    requestIdRef.current += 1;
+    cacheEpochRef.current += 1;
+    const key = `${wantedSourceKey}:${wantedCurrency}:${wantedRange}`;
+    loadedKeyRef.current = key;
+    candleCacheRef.current = new Map([[key, page.items]]);
     setChartCandles(page.items);
-  }, [source]);
+  }, []);
   const launchSource = source?.launch;
   const poolSource = source?.pool;
   useLiveFirstPage(
@@ -190,30 +253,14 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
   useEffect(() => {
     const handlePopState = () => {
       const params = new URLSearchParams(window.location.search);
-      const nextCurrency = showCurrencyToggle ? params.get('currency') === 'usd' ? 'usd' : 'quote' : currency;
+      const requested = params.get('currency');
+      const nextCurrency = showCurrencyToggle ? (requested === 'usd' ? 'usd' : requested === 'quote' ? 'quote' : currency) : currency;
       selectChart(nextCurrency, parseChartRange(params.get('range')), false);
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
   }, [selectChart, showCurrencyToggle, currency]);
 
-  // Adopt new server data during render (React's "adjust state during render" pattern); a bare range change from a
-  // sibling chart only moves the tab and lets the fetch effect load that range. The hover callback, an external side
-  // effect, stays in an effect.
-  const [syncedProps, setSyncedProps] = useState({ candles, currency, range });
-  if (syncedProps.candles !== candles || syncedProps.currency !== currency) {
-    setSyncedProps({ candles, currency, range });
-    setActiveCurrency(currency);
-    setActiveRange(range);
-    setChartCandles(candles);
-  } else if (syncedProps.range !== range) {
-    setSyncedProps({ candles, currency, range });
-    setActiveRange(range);
-  }
-  useEffect(() => {
-    loadedKeyRef.current = `${currency}:${range}`;
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- server data (candles/currency) defines what is loaded; a range-only change must still fetch
-  }, [candles, currency]);
   // Bars shorter than a day show the time of day on the axis; daily bars show dates only.
   useEffect(() => {
     chartApi?.applyOptions({ timeScale: { timeVisible: rangeShowsTime(activeRange) } });

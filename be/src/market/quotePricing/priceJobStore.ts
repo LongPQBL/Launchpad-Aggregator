@@ -78,6 +78,34 @@ export async function hasCompletedRoundBackfillCovering(pool: Pool, chainId: num
   return result.rows.length > 0;
 }
 
+const COVERAGE_BATCH_CHUNK = 2_000;
+
+/** Batch check of whether a completed round_backfill job covers each timestamp for a feed (chunked SQL queries). */
+export async function findCompletedRoundBackfillCoverageBatch(
+  pool: Pool, chainId: number, feedAddress: string, timestamps: readonly number[],
+): Promise<boolean[]> {
+  if (timestamps.length === 0) return [];
+  const unique = [...new Set(timestamps)];
+  const byTs = new Map<number, boolean>();
+  const feed = feedAddress.toLowerCase();
+  for (let i = 0; i < unique.length; i += COVERAGE_BATCH_CHUNK) {
+    const chunk = unique.slice(i, i + COVERAGE_BATCH_CHUNK);
+    const result = await pool.query(
+      `SELECT t.ts, EXISTS (
+         SELECT 1 FROM price_jobs j
+         WHERE j.chain_id = $1 AND j.job_type = 'round_backfill' AND j.feed_address = $2
+           AND j.status = 'done' AND j.range_start <= t.ts AND j.range_end >= t.ts
+       ) AS covered
+       FROM unnest($3::bigint[]) AS t(ts)`,
+      [chainId, feed, chunk],
+    );
+    for (const row of result.rows as { ts: string | number; covered: boolean }[]) {
+      byTs.set(Number(row.ts), Boolean(row.covered));
+    }
+  }
+  return timestamps.map((ts) => byTs.get(ts) ?? false);
+}
+
 function nextPriceJobRetryAt(now: Date, attempts: number): Date {
   return new Date(now.getTime() + Math.min(60 * 2 ** Math.min(attempts, 6), 3600) * 1000);
 }

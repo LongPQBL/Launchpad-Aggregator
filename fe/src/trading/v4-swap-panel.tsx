@@ -3,10 +3,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { type Address, formatUnits, maxUint256, zeroAddress } from 'viem';
 import { useAccount, useBalance, usePublicClient, useReadContract } from 'wagmi';
-import { robinhoodChain } from '@/wallet/config';
+import { chainName, DEFAULT_CHAIN_ID } from '@/api/chains';
+import { getChainTradingContracts } from './chain-contracts';
 import { erc20Abi } from './erc20Abi';
-import { universalRouterAbi, UNIVERSAL_ROUTER_ADDRESS } from './universalRouterAbi';
-import { PERMIT2_ADDRESS } from './permit2Abi';
+import { universalRouterAbi } from './universalRouterAbi';
 import { useV4SwapQuote } from './use-v4-swap-quote';
 import { usePermit2Permit } from './use-permit2-permit';
 import { useTokenAllowance } from './use-token-allowance';
@@ -25,7 +25,6 @@ import { useSwapAmounts } from './use-swap-amounts';
 import { TradeCard } from './trade-card';
 import { SwapShell } from './swap-shell';
 import { usdText, usdPriceFor, type UsdPrices } from './trade-usd';
-import { V4_POOL_MANAGER_ADDRESS } from './v4SwapEncoding';
 import { useTokenFeeWarning } from './use-token-fee-warning';
 import { describePriceImpact, probeAmount, priceImpactBps, usePriceImpactAck } from './price-impact';
 import { formatBalanceAmount, minReceivedText } from './trade-amount-format';
@@ -45,32 +44,35 @@ export interface V4SwapPanelProps {
   tokenA: V4SwapToken;
   tokenB: V4SwapToken;
   explorerBase: string | null;
+  chainId?: number;
   targetChainName?: string;
   usdPrices?: UsdPrices;
 }
 
-export function V4SwapPanel({ poolKey, tokenA, tokenB, explorerBase, usdPrices, targetChainName }: V4SwapPanelProps) {
+export function V4SwapPanel({ poolKey, tokenA, tokenB, explorerBase, usdPrices, chainId: targetChainIdProp, targetChainName }: V4SwapPanelProps) {
+  const targetChainId = targetChainIdProp ?? DEFAULT_CHAIN_ID;
+  const contracts = getChainTradingContracts(targetChainId);
   const [direction, setDirection] = useState<'aToB' | 'bToA'>('aToB');
   const { address: account, chainId, isConnected } = useAccount();
   const { settings, update } = useTradeSettings();
-  const isWrongChain = chainId !== robinhoodChain.id;
+  const isWrongChain = chainId !== targetChainId;
 
   const tokenIn = direction === 'aToB' ? tokenA : tokenB;
   const tokenOut = direction === 'aToB' ? tokenB : tokenA;
   const zeroForOne = tokenIn.address.toLowerCase() === poolKey.currency0.toLowerCase();
   const isNativeIn = tokenIn.address === zeroAddress;
-  const client = usePublicClient({ chainId: robinhoodChain.id });
+  const client = usePublicClient({ chainId: targetChainId });
   const solve = useMemo(
-    () => (client ? makeV4ReverseSolve(client, { poolKey, zeroForOne }) : null),
+    () => (client ? makeV4ReverseSolve(client, { poolKey, zeroForOne, chainId: targetChainId }) : null),
     // poolKey is a prop object whose identity can change every parent render — key on primitives.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [client, poolKey.currency0, poolKey.currency1, poolKey.fee, poolKey.tickSpacing, poolKey.hooks, zeroForOne],
+    [client, poolKey.currency0, poolKey.currency1, poolKey.fee, poolKey.tickSpacing, poolKey.hooks, zeroForOne, targetChainId],
   );
   const amounts = useSwapAmounts({
     tokenInDecimals: tokenIn.decimals,
     tokenOutDecimals: tokenOut.decimals,
     solve,
-    solveKey: `v4:${poolKey.currency0}:${poolKey.currency1}:${poolKey.fee}:${poolKey.tickSpacing}:${poolKey.hooks}:${zeroForOne}`,
+    solveKey: `${targetChainId}:v4:${poolKey.currency0}:${poolKey.currency1}:${poolKey.fee}:${poolKey.tickSpacing}:${poolKey.hooks}:${zeroForOne}`,
   });
   const amountIn = amounts.amountIn;
 
@@ -79,14 +81,19 @@ export function V4SwapPanel({ poolKey, tokenA, tokenB, explorerBase, usdPrices, 
     abi: erc20Abi,
     functionName: 'balanceOf',
     args: account ? [account] : undefined,
+    chainId: targetChainId,
     query: { enabled: Boolean(account) && !isNativeIn },
   });
-  const nativeBalance = useBalance({ address: account, query: { enabled: isNativeIn && Boolean(account) } });
-  const erc20Allowance = useTokenAllowance(isNativeIn ? undefined : tokenIn.address, PERMIT2_ADDRESS);
-  const permit2 = usePermit2Permit(isNativeIn ? undefined : tokenIn.address, UNIVERSAL_ROUTER_ADDRESS, amountIn);
-  const quote = useV4SwapQuote({ poolKey, zeroForOne, amountIn });
+  const nativeBalance = useBalance({
+    address: account,
+    chainId: targetChainId,
+    query: { enabled: isNativeIn && Boolean(account) },
+  });
+  const erc20Allowance = useTokenAllowance(isNativeIn ? undefined : tokenIn.address, contracts?.permit2, targetChainId);
+  const permit2 = usePermit2Permit(isNativeIn ? undefined : tokenIn.address, contracts?.universalRouter, amountIn, targetChainId);
+  const quote = useV4SwapQuote({ poolKey, zeroForOne, amountIn, chainId: targetChainId });
   const probeIn = probeAmount(amountIn);
-  const probeQuote = useV4SwapQuote({ poolKey, zeroForOne, amountIn: probeIn ?? 0n });
+  const probeQuote = useV4SwapQuote({ poolKey, zeroForOne, amountIn: probeIn ?? 0n, chainId: targetChainId });
   // Price impact = how much worse this trade's rate is than a small (1%) probe quote's rate, which sits on the marginal price.
   const impact = describePriceImpact(priceImpactBps({ amountIn, output: quote.outputAmount, probeIn, probeOut: probeQuote.outputAmount }), 'pool');
   const impactAck = usePriceImpactAck(amountIn, impact.level);
@@ -94,10 +101,10 @@ export function V4SwapPanel({ poolKey, tokenA, tokenB, explorerBase, usdPrices, 
   const tokenWarning = useTokenFeeWarning([
     { ...tokenA, amount: tokenIn.address === tokenA.address ? amountIn : quote.outputAmount },
     { ...tokenB, amount: tokenIn.address === tokenB.address ? amountIn : quote.outputAmount },
-  ], V4_POOL_MANAGER_ADDRESS);
-  const submission = useTradeSubmission();
-  const canBatch = useCanBatchCalls(settings.oneClickTradeOptIn);
-  const paymasterCapable = usePaymasterCapability();
+  ], contracts?.v4PoolManager ?? null, targetChainId);
+  const submission = useTradeSubmission(targetChainId);
+  const canBatch = useCanBatchCalls(settings.oneClickTradeOptIn, targetChainId);
+  const paymasterCapable = usePaymasterCapability(targetChainId);
   const isSubmitting = submission.status === 'pending' || submission.status === 'confirming';
 
   // A batched approve+swap confirms the ERC20->Permit2 approval without ever going through
@@ -124,7 +131,7 @@ export function V4SwapPanel({ poolKey, tokenA, tokenB, explorerBase, usdPrices, 
     // existing allowance now covers it) would never call signTypedDataAsync again and the old
     // rejection message would keep showing even though this attempt is about to succeed.
     permit2.resetSignError();
-    if (amountIn === 0n || !account || quote.outputAmount === null) return;
+    if (isWrongChain || !contracts || amountIn === 0n || !account || quote.outputAmount === null) return;
     const amountOutMinimum = applySlippage(quote.outputAmount, settings.slippageBps, 'pool');
 
     let permitInput: `0x${string}` | null = null;
@@ -153,13 +160,13 @@ export function V4SwapPanel({ poolKey, tokenA, tokenB, explorerBase, usdPrices, 
     const deadline = BigInt(Math.floor(Date.now() / 1000 + settings.deadlineMinutes * 60));
 
     const executeCall = {
-      address: UNIVERSAL_ROUTER_ADDRESS, abi: universalRouterAbi, functionName: 'execute',
+      address: contracts.universalRouter, abi: universalRouterAbi, functionName: 'execute',
       args: [commands, inputs, deadline],
       value: isNativeIn ? amountIn : undefined,
     };
 
     if (needsErc20Approval && canBatch) {
-      const approveCall = { address: tokenIn.address, abi: erc20Abi, functionName: 'approve', args: [PERMIT2_ADDRESS, maxUint256] };
+      const approveCall = { address: tokenIn.address, abi: erc20Abi, functionName: 'approve', args: [contracts.permit2, maxUint256] };
       // Unset in every real environment today (paymasterConfig.ts) — see use-paymaster-capability.ts.
       const capabilities = PAYMASTER_SERVICE_URL && paymasterCapable ? { paymasterService: { url: PAYMASTER_SERVICE_URL } } : undefined;
       submission.submitBatch([approveCall, executeCall], { onSuccess: () => amounts.reset() }, capabilities);
@@ -180,7 +187,7 @@ export function V4SwapPanel({ poolKey, tokenA, tokenB, explorerBase, usdPrices, 
   const quoteState = deriveQuoteState({ source: amounts.source, reverseStatus: amounts.reverseStatus, amountIn, outputAmount: quote.outputAmount, errorMessage: quote.errorMessage });
   const fixedSelector = (token: V4SwapToken, menuPlacement: 'above' | 'below' = 'below') => {
     const option = { key: token.address, symbol: token.symbol ?? '—', logoUri: token.logoUri ?? null };
-    return <TokenSelector options={[option]} selected={option} onSelect={() => {}} chainId={robinhoodChain.id} menuPlacement={menuPlacement} />;
+    return <TokenSelector options={[option]} selected={option} onSelect={() => {}} chainId={targetChainId} menuPlacement={menuPlacement} />;
   };
 
   return (
@@ -228,7 +235,8 @@ export function V4SwapPanel({ poolKey, tokenA, tokenB, explorerBase, usdPrices, 
             actionBlocked={impactAck.blocked}
             actionLabel="Swap"
             onAction={() => { void submitSwap(); }}
-            targetChainName={targetChainName}
+            targetChainId={targetChainId}
+            targetChainName={targetChainName ?? chainName(targetChainId)}
           />
           <TradeStatus status={submission.status} txHash={submission.txHash} errorMessage={submission.errorMessage} explorerBase={explorerBase} />
         </>}

@@ -35,5 +35,5 @@ export function LaunchChartPanel({ chainId, tokenAddress, history, venue, quoteU
     matches: (payload: SseEventPayload) => payload.chainId === chainId && (payload.tokenAddress?.toLowerCase() === tokenAddress.toLowerCase()
       || (venue === undefined && payload.poolTokens?.includes(tokenAddress.toLowerCase()) === true)) };
   return <ChartTypePanel loadHistory={loadHistory} history={history} initialRange={initialRange} showTvl={venue === undefined && (history?.poolCount ?? 0) > 0} allPools={venue === undefined} extra={extra} live={live} headerClassName="min-h-8 text-2xl"
-    price={({ tabs, range, onSelectRange, chartStyle }) => <OfficialPriceChart {...price} range={range} onSelectRange={onSelectRange} trailing={tabs} chartStyle={chartStyle} />} />;
+    price={({ tabs, range, onSelectRange, chartStyle }) => <OfficialPriceChart {...price} range={range} candlesRange={initialRange} onSelectRange={onSelectRange} trailing={tabs} chartStyle={chartStyle} />} />;
 }

@@ -1,8 +1,7 @@
 'use client';
 
-import { createPortal } from 'react-dom';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { displaySymbol, formatActivityKind, formatAmount, formatSide } from '@/api/format';
+import { displaySymbol, formatActivityKind, formatAmount, formatSide, formatUsdAmount } from '@/api/format';
 import { getLaunchTransactions, type OfficialVenue, type Transaction } from '@/api/client';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { TokenLogo } from '@/features/launches/token-logo';
@@ -59,12 +58,6 @@ function quoteLabel(row: Transaction, launchQuoteAsset: { address: string; symbo
 
 function quoteLabelIsAddress(row: Transaction, launchQuoteAsset: { address: string; symbol: string | null }): boolean {
   return Boolean(row.quoteAssetAddress && row.quoteAssetAddress !== launchQuoteAsset.address && row.quoteAssetAddress !== ZERO_ADDRESS);
-}
-
-// formatAmount's own '—' null case stays prefix-free — only an actual amount gets a '$'.
-function formatUsdAmount(value: string | null): string {
-  const formatted = formatAmount(value);
-  return value === null ? formatted : `$${formatted}`;
 }
 
 export function TransactionList({ transactions, tokenSymbol, quoteAsset, explorerBase, chainId, tokenAddress, nextCursor: initialCursor, venue }: TransactionListProps) {
@@ -166,15 +159,15 @@ export function TransactionList({ transactions, tokenSymbol, quoteAsset, explore
                   {activityLabel ?? formatSide(row.side)}
                 </span>
               </TableCell>
-              <TableCell className="text-right text-base">{formatAmount(row.tokenAmount)}</TableCell>
-              <TableCell className="text-right text-base">
+              <TableCell className="text-right text-base tabular-nums">{formatAmount(row.tokenAmount)}</TableCell>
+              <TableCell className="text-right text-base tabular-nums">
                 <span className="inline-flex items-center justify-end gap-1">
                   {formatAmount(row.quoteAmount)} <span className={quoteLabelIsAddress(row, quoteAsset) ? 'cursor-pointer' : undefined}>{quoteLabel(row, quoteAsset)}</span>
                   <TokenLogo logoUri={null} symbol={quoteLabel(row, quoteAsset)} chainId={chainId} size="transaction" />
                 </span>
               </TableCell>
               <TableCell
-                className="text-right text-base"
+                className="text-right text-base tabular-nums"
                 title={row.usdValueStatus === 'priced' ? 'Converted at the historical quote price near this trade\'s own execution time, not the current price' : undefined}
               >
                 {formatUsdAmount(row.usdValue)}

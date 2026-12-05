@@ -11,6 +11,7 @@ export const MAX_UINT256 = (1n << 256n) - 1n;
 
 export interface CallClient {
   call: (args: { to: Address; data: Hex; account?: Address; value?: bigint; stateOverride?: StateOverride }) => Promise<{ data?: Hex }>;
+  chain?: { id: number } | undefined;
 }
 
 const erc20ProbeAbi = parseAbi([
@@ -95,13 +96,13 @@ async function discover(client: CallClient, token: Address): Promise<Erc20Layout
   return { balanceSlot, allowanceSlot };
 }
 
-// One chain only (Robinhood Chain, 4663), so the token address alone is a sufficient cache key.
-// Only a completed discovery is cached (including a genuine "unsupported layout" null result). A
-// rejected one (transport/programming error) is evicted so the next call retries; callers treat a
-// rejection as "no answer right now".
+// Keyed by (chainId, token) so tokens sharing an address across chains (e.g. CREATE2 deployments)
+// never share a storage-layout cache entry. Only a completed discovery is cached (including a
+// genuine "unsupported layout" null result). A rejected one (transport/programming error) is
+// evicted so the next call retries; callers treat a rejection as "no answer right now".
 const cache = new Map<string, Promise<Erc20Layouts>>();
-export function discoverErc20Layouts(client: CallClient, token: Address): Promise<Erc20Layouts> {
-  const key = token.toLowerCase();
+export function discoverErc20Layouts(client: CallClient, token: Address, chainId?: number): Promise<Erc20Layouts> {
+  const key = `${chainId ?? client.chain?.id ?? 0}:${token.toLowerCase()}`;
   let hit = cache.get(key);
   if (!hit) {
     const pending = discover(client, token);

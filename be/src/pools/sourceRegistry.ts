@@ -1,10 +1,24 @@
 import { isAddress, isHex, type Address, type Hash } from 'viem';
+import { DEFAULT_CHAIN_ID, getChainContracts } from '../chains/registry.js';
 
-export const V3_FACTORY = '0x1f7d7550b1b028f7571e69a784071f0205fd2efa';
-export const V2_FACTORY = '0x8bceaa40b9acdfaedf85adf4ff01f5ad6517937f';
-export const SOURCE_DEPLOYMENT_BLOCK = { uniswap_v3: 8930n, uniswap_v2: 8928n } as const;
+const defaultContracts = getChainContracts(DEFAULT_CHAIN_ID)!;
+export const V3_FACTORY = defaultContracts.v3Factory!;
+export const V2_FACTORY = defaultContracts.v2Factory!;
+export const SOURCE_DEPLOYMENT_BLOCK = {
+  uniswap_v3: defaultContracts.v3DeploymentBlock!,
+  uniswap_v2: defaultContracts.v2DeploymentBlock!,
+} as const;
 export type AdditionalPoolProtocol = keyof typeof SOURCE_DEPLOYMENT_BLOCK;
 export const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
+
+export function getAdditionalPoolSource(chainId: number, protocol: AdditionalPoolProtocol): { factory: Address; deploymentBlock: bigint } | null {
+  const contracts = getChainContracts(chainId);
+  if (!contracts) return null;
+  const factory = protocol === 'uniswap_v3' ? contracts.v3Factory : contracts.v2Factory;
+  const deploymentBlock = protocol === 'uniswap_v3' ? contracts.v3DeploymentBlock : contracts.v2DeploymentBlock;
+  if (!factory || deploymentBlock === null) return null;
+  return { factory: factory.toLowerCase() as Address, deploymentBlock };
+}
 
 export interface RawCreated {
   chainId: number; factoryAddress: string; token0: string; token1: string;
@@ -17,14 +31,14 @@ export interface VerifiedAdditionalPool {
   blockNumber: bigint; blockHash: Hash; txHash: Hash; logIndex: number; verified: true;
 }
 function verify(raw: RawCreated, protocol: AdditionalPoolProtocol): VerifiedAdditionalPool | null {
-  const factory = protocol === 'uniswap_v3' ? V3_FACTORY : V2_FACTORY;
+  const source = getAdditionalPoolSource(raw.chainId, protocol);
   const poolId = protocol === 'uniswap_v3' ? raw.poolAddress : raw.pairAddress;
-  if (raw.chainId !== 4663 || raw.factoryAddress.toLowerCase() !== factory
+  if (!source || raw.factoryAddress.toLowerCase() !== source.factory
     || !isAddress(raw.token0) || !isAddress(raw.token1) || !poolId || !isAddress(poolId)
     || poolId.toLowerCase() === ZERO_ADDRESS || !isHex(raw.blockHash, { strict: true })
     || raw.blockHash.length !== 66 || !isHex(raw.txHash, { strict: true }) || raw.txHash.length !== 66
     || !Number.isSafeInteger(raw.logIndex) || raw.logIndex < 0
-    || raw.blockNumber < SOURCE_DEPLOYMENT_BLOCK[protocol]) return null;
+    || raw.blockNumber < source.deploymentBlock) return null;
   const currency0 = raw.token0.toLowerCase() as Address;
   const currency1 = raw.token1.toLowerCase() as Address;
   if (currency0 === ZERO_ADDRESS || currency0 >= currency1) return null;

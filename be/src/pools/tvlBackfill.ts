@@ -1,5 +1,5 @@
 import type { Pool } from 'pg';
-import { robinhood } from '../chains/robinhood.js';
+import { DEFAULT_CHAIN_ID } from '../chains/registry.js';
 import { readUsdPriceAtBlock, type UsdPriceClient } from '../market/usdPricing.js';
 import { readPoolAmounts } from './poolAmounts.js';
 import { assetDecimals } from './stats.js';
@@ -39,7 +39,7 @@ export interface BackfillResult { pools: number; inserted: number; skippedExisti
  * empty (never guessed), and a pool is not read before the block it was created in. Safe to re-run: it only fills what is missing.
  */
 export async function backfillPoolTvl(pool: Pool, client: BackfillClient, options: BackfillOptions): Promise<BackfillResult> {
-  const chainId = options.chainId ?? robinhood.id;
+  const chainId = options.chainId ?? client.chain?.id ?? DEFAULT_CHAIN_ID;
   const log = options.log ?? (() => {});
   const grid = buildGrid(options.nowSeconds, options.days);
   const locate = createBlockLocator(client);
@@ -73,7 +73,7 @@ export async function backfillPoolTvl(pool: Pool, client: BackfillClient, option
       const block = blocks.get(point.sampleAt);
       if (block === null || block === undefined || block < BigInt(row.block_number)) continue;
       try {
-        const amounts = await readPoolAmounts(client, { protocol: row.protocol, poolId: row.pool_id, currency0: row.currency0, currency1: row.currency1,
+        const amounts = await readPoolAmounts(client, { chainId, protocol: row.protocol, poolId: row.pool_id, currency0: row.currency0, currency1: row.currency1,
           fee: row.fee, tick_spacing: row.tick_spacing, hooks: row.hooks }, block);
         const price = amounts ? await priceAt(quote, block, point.sampleAt) : null;
         const tvlUsd = amounts && price ? tvlFromAmounts(row, amounts, quote, decimals0, decimals1, price) : null;

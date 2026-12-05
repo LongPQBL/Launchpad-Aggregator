@@ -100,6 +100,7 @@ export function PoolDetail({ pool, trades, candles, history = null, chartRange, 
             decimals is unknown (same convention as launch-detail.tsx's own SwapPanel gate). */}
         {pool.currency0Decimals !== null && pool.currency1Decimals !== null && (
           <SwapTrigger
+            chainId={pool.chainId}
             protocol={pool.protocol as 'uniswap_v4' | 'uniswap_v3' | 'uniswap_v2'}
             poolId={pool.poolId as `0x${string}`}
             tokenA={{ address: pool.currency0 as `0x${string}`, symbol: pool.currency0Symbol, decimals: pool.currency0Decimals, logoUri: pool.currency0LogoUri }}
@@ -112,6 +113,7 @@ export function PoolDetail({ pool, trades, candles, history = null, chartRange, 
           />
         )}
         <PoolStats
+          chainId={pool.chainId}
           protocol={pool.protocol}
           poolAddress={pool.poolId as `0x${string}`}
           fee={pool.fee}

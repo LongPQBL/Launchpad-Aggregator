@@ -1,6 +1,7 @@
 import type { Pool } from 'pg';
+import { hasLiveRpc, resolveChainClient, type RpcClientProvider } from '../chains/clients.js';
 import type { UsdPriceClient } from '../market/usdPricing.js';
-import { quoteFeedRegistry } from '../market/quoteFeedRegistry.js';
+import { getQuoteFeedRegistryForChain } from '../market/quoteFeedRegistry.js';
 import { readPoolCandles, type PoolCandleResponse } from '../pools/candleCache.js';
 import { assetDecimals, readPoolRollingVolume, readPoolStats, readPoolTrades, type PoolStats, type PoolTradeResponse, type PoolKey } from '../pools/stats.js';
 import { intervalTtlMemo } from '../charts/intervalMemo.js';
@@ -84,16 +85,33 @@ function encodeCursor(row: Row): string {
     row.protocol, row.pool_id])).toString('base64url');
 }
 
-export function createPoolApiStore(pool: Pool, rpcClient?: UsdPriceClient,
-  tokenMetadataResolver = rpcClient ? createTokenMetadataResolver(rpcClient, quoteFeedRegistry) : undefined,
+export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
+  tokenMetadataResolver?: { resolve(address: string): Promise<TokenMetadata> },
   events?: ApiEventBus): PoolApiStore {
+  const clientFor = (chainId: number): UsdPriceClient | undefined => resolveChainClient(rpcClient, chainId);
+  const resolversByChain = new Map<number, ReturnType<typeof createTokenMetadataResolver>>();
+  const metadataResolverFor = (chainId: number): { resolve(address: string): Promise<TokenMetadata> } | undefined => {
+    if (tokenMetadataResolver) return tokenMetadataResolver;
+    let resolver = resolversByChain.get(chainId);
+    if (!resolver) {
+      const client = clientFor(chainId);
+      if (!client) return undefined;
+      resolver = createTokenMetadataResolver(client, getQuoteFeedRegistryForChain(chainId));
+      resolversByChain.set(chainId, resolver);
+    }
+    return resolver;
+  };
   const blockTimeCache = new Map<string, number | null>();
   const poolHistoryMemo = intervalTtlMemo(
     (_key: string, arg: { key: PoolKey; window: { intervalSeconds: number; buckets: number } }) =>
-      readPoolHistory(pool, arg.key, { ...arg.window, asOf: Math.floor(Date.now() / 1000), rpcClient }),
+      readPoolHistory(pool, arg.key, { ...arg.window, asOf: Math.floor(Date.now() / 1000), rpcClient: clientFor(arg.key.chainId) }),
     (arg) => arg.window.intervalSeconds);
   // Reading every tick costs RPC calls; a minute of reuse per pool keeps a busy page from repeating it.
-  const poolLiquidityMemo = ttlMemo((_key: string, arg: PoolKey) => readPoolLiquidityAnswer(pool, rpcClient as never, arg), 60_000);
+  const poolLiquidityMemo = ttlMemo((_key: string, arg: PoolKey) => {
+    const client = clientFor(arg.chainId);
+    if (!client?.getBlockNumber) return Promise.resolve(null);
+    return readPoolLiquidityAnswer(pool, client as never, arg);
+  }, 60_000);
   const emptyMetadata: TokenMetadata = { symbol: null, name: null, logoUri: null };
   // A token launched on a launchpad carries its own name, symbol and logo in `launches`; the asset directory only knows quote assets.
   // Only a found logo is kept (a launch's logo can still arrive from the metadata enrichment).
@@ -110,15 +128,17 @@ export function createPoolApiStore(pool: Pool, rpcClient?: UsdPriceClient,
   }
   async function currencyMetadata(chainId: number, address: string): Promise<TokenMetadata> {
     let resolved = emptyMetadata;
-    if (tokenMetadataResolver) try { resolved = await tokenMetadataResolver.resolve(address); } catch { resolved = emptyMetadata; }
+    const resolver = metadataResolverFor(chainId);
+    if (resolver) try { resolved = await resolver.resolve(address); } catch { resolved = emptyMetadata; }
     if (resolved.logoUri !== null && resolved.symbol !== null && resolved.name !== null) return resolved;
     const launched = await launchedTokenMetadata(chainId, address).catch(() => null);
     return launched === null ? resolved
       : { name: resolved.name ?? launched.name, symbol: resolved.symbol ?? launched.symbol, logoUri: resolved.logoUri ?? launched.logoUri };
   }
-  async function createdTimestamp(block: string): Promise<number | null> {
-    if (blockTimeCache.has(block)) return blockTimeCache.get(block)!;
-    const client = rpcClient as (UsdPriceClient & {
+  async function createdTimestamp(chainId: number, block: string): Promise<number | null> {
+    const cacheKey = `${chainId}:${block}`;
+    if (blockTimeCache.has(cacheKey)) return blockTimeCache.get(cacheKey)!;
+    const client = clientFor(chainId) as (UsdPriceClient & {
       getBlock?: (args: { blockNumber: bigint }) => Promise<{ timestamp: bigint }> }) | undefined;
     let timestamp: number | null = null;
     if (client?.getBlock) try {
@@ -128,7 +148,7 @@ export function createPoolApiStore(pool: Pool, rpcClient?: UsdPriceClient,
     if (blockTimeCache.size >= 500) blockTimeCache.clear();
     // RPC errors are transient. Caching null here makes every pool created at that block show no age
     // for the lifetime of the API process, even after the RPC starts answering again.
-    if (timestamp !== null) blockTimeCache.set(block, timestamp);
+    if (timestamp !== null) blockTimeCache.set(cacheKey, timestamp);
     return timestamp;
   }
   async function supportedProtocols(chainId?: number): Promise<PoolKey['protocol'][]> {
@@ -144,7 +164,7 @@ export function createPoolApiStore(pool: Pool, rpcClient?: UsdPriceClient,
     if (!arg) return null;
     const { key } = arg;
     try {
-      return await readPoolRollingVolume(pool, key, { seconds: 30 * 86_400, end: Math.floor(Date.now() / 1000), rpcClient,
+      return await readPoolRollingVolume(pool, key, { seconds: 30 * 86_400, end: Math.floor(Date.now() / 1000), rpcClient: clientFor(key.chainId),
         createdTimestamp: arg.createdTimestamp });
     } catch { return null; }
   }, 10_000);
@@ -156,7 +176,7 @@ export function createPoolApiStore(pool: Pool, rpcClient?: UsdPriceClient,
     const previousTvlUsd = remembered && Date.now() - remembered.computedAt <= 300_000 ? remembered.tvlUsd : null;
     let previousTvlUsed = false;
     const stats = await readPoolStats(pool, arg.key, arg.displayedToken, Math.floor(Date.now() / 1000), {
-      rpcClient, createdTimestamp: arg.createdTimestamp, previousTvlUsd, onPreviousTvlUsed: () => { previousTvlUsed = true; },
+      rpcClient: clientFor(arg.key.chainId), createdTimestamp: arg.createdTimestamp, previousTvlUsd, onPreviousTvlUsed: () => { previousTvlUsed = true; },
     });
     if (stats.tvlUsd !== null && !previousTvlUsed) lastGoodPoolTvl.set(_key, { tvlUsd: stats.tvlUsd, computedAt: Date.now() });
     if (remembered && Date.now() - remembered.computedAt > 300_000) lastGoodPoolTvl.delete(_key);
@@ -178,16 +198,19 @@ export function createPoolApiStore(pool: Pool, rpcClient?: UsdPriceClient,
     // A pool of a launched token is read from that token's side (its price, FDV, and the quote it is valued against), not by address order.
     const displayedToken = token ?? row.launch_token_address ?? row.currency0;
     const key: PoolKey = { chainId: Number(row.chain_id), protocol: row.protocol, poolId: row.pool_id };
-    const createdAtPromise = createdTimestamp(String(row.block_number));
-    const createdAt = await createdAtPromise;
-    const [stats, volume30dUsd, currency0Metadata, currency1Metadata, currency0Decimals, currency1Decimals] = await Promise.all([
+    const chainClient = clientFor(key.chainId);
+    const createdAtPromise = createdTimestamp(key.chainId, String(row.block_number));
+    // Start metadata and decimals reads immediately in parallel with createdTimestamp (an RPC getBlock call).
+    const [createdAt, stats, volume30dUsd, currency0Metadata, currency1Metadata, currency0Decimals, currency1Decimals] = await Promise.all([
+      createdAtPromise,
       createdAtPromise.then((created) => poolStatsMemo(`${key.chainId}:${key.protocol}:${key.poolId}:${displayedToken}`,
         { key, displayedToken, createdTimestamp: created })),
-      volume30d(`${key.chainId}:${key.protocol}:${key.poolId}:30d`, { key, createdBlock: String(row.block_number), createdTimestamp: createdAt }),
+      createdAtPromise.then((created) => volume30d(`${key.chainId}:${key.protocol}:${key.poolId}:30d`,
+        { key, createdBlock: String(row.block_number), createdTimestamp: created })),
       currencyMetadata(key.chainId, row.currency0),
       currencyMetadata(key.chainId, row.currency1),
-      assetDecimals(rpcClient, row.currency0),
-      assetDecimals(rpcClient, row.currency1),
+      assetDecimals(chainClient, row.currency0),
+      assetDecimals(chainClient, row.currency1),
     ]);
     return { chainId: key.chainId, protocol: key.protocol, poolId: key.poolId,
       currency0: row.currency0, currency1: row.currency1, displayedToken, fee: Number(row.fee),
@@ -202,7 +225,7 @@ export function createPoolApiStore(pool: Pool, rpcClient?: UsdPriceClient,
   const select = `SELECT p.chain_id,p.protocol,p.pool_id,p.currency0,p.currency1,p.fee,p.tick_spacing,p.hooks,
     p.block_number,p.log_index,
     (SELECT l.token_address FROM launches l WHERE l.chain_id=p.chain_id
-      AND l.token_address IN (p.currency0,p.currency1) AND l.platform='pons'
+      AND l.token_address IN (p.currency0,p.currency1)
       ORDER BY CASE WHEN l.token_address=p.currency0 THEN 0 ELSE 1 END LIMIT 1) AS launch_token_address,
     EXISTS (SELECT 1 FROM venues v WHERE v.chain_id=p.chain_id AND v.kind IN ('v4_pool','v3_pool')
       AND v.ref=p.pool_id AND v.official=true) AS pons_designated
@@ -246,7 +269,7 @@ export function createPoolApiStore(pool: Pool, rpcClient?: UsdPriceClient,
     async resolvePoolSide(key, displayedToken) {
       const result = await pool.query(`SELECT p.currency0,p.currency1,
         (SELECT l.token_address FROM launches l WHERE l.chain_id=p.chain_id
-          AND l.token_address IN (p.currency0,p.currency1) AND l.platform='pons'
+          AND l.token_address IN (p.currency0,p.currency1)
           ORDER BY CASE WHEN l.token_address=p.currency0 THEN 0 ELSE 1 END LIMIT 1) AS launch_token_address
         FROM pool_catalog p
         WHERE p.chain_id=$1 AND p.protocol=$2 AND p.pool_id=$3 AND p.verified=true AND ${supportedSourceSql}`,
@@ -256,10 +279,10 @@ export function createPoolApiStore(pool: Pool, rpcClient?: UsdPriceClient,
       if (displayedToken && displayedToken !== row.currency0 && displayedToken !== row.currency1) return null;
       return displayedToken ?? row.launch_token_address ?? row.currency0;
     },
-    listPoolTrades: (key, token, query) => readPoolTrades(pool, key, token, { ...query, rpcClient }),
-    listPoolCandles: (key, token, interval, before) => readPoolCandles(pool, key, token, interval, before, { rpcClient }),
+    listPoolTrades: (key, token, query) => readPoolTrades(pool, key, token, { ...query, rpcClient: clientFor(key.chainId) }),
+    listPoolCandles: (key, token, interval, before) => readPoolCandles(pool, key, token, interval, before, { rpcClient: clientFor(key.chainId) }),
     // Without an RPC client this is left out, so the route answers 503 (unavailable) instead of a misleading 404.
-    ...(rpcClient?.getBlockNumber ? { getPoolLiquidity: (key: PoolKey) => poolLiquidityMemo(`${key.chainId}:${key.protocol}:${key.poolId.toLowerCase()}`, key) } : {}),
+    ...(hasLiveRpc(rpcClient) ? { getPoolLiquidity: (key: PoolKey) => poolLiquidityMemo(`${key.chainId}:${key.protocol}:${key.poolId.toLowerCase()}`, key) } : {}),
     listPoolHistory: (key, window) => poolHistoryMemo(`${key.chainId}:${key.protocol}:${key.poolId}:${window.intervalSeconds}:${window.buckets}`,
       { key, window }),
   };

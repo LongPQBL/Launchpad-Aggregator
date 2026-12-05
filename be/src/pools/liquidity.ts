@@ -30,6 +30,14 @@ export async function readPoolLiquidityAnswer(pool: Pool, client: LiquidityClien
     WHERE chain_id=$1 AND protocol=$2 AND pool_id=$3 AND verified=true`, [key.chainId, key.protocol, key.poolId.toLowerCase()]);
   const row = found.rows[0] as CatalogRow | undefined;
   if (!row) return null;
+  if (client.chain !== undefined && client.chain.id !== key.chainId) {
+    return {
+      protocol: key.protocol, blockNumber: null, tickSpacing: row.tick_spacing, feePips: row.fee, currentTick: null,
+      price: null, priceInverse: null, activeLiquidity: null,
+      token0: { address: row.currency0, decimals: null }, token1: { address: row.currency1, decimals: null },
+      ranges: [], depth: null, complete: false, unavailableReason: 'read_failed',
+    };
+  }
   const [decimals0, decimals1] = await Promise.all([assetDecimals(client, row.currency0), assetDecimals(client, row.currency1)]);
   const base = {
     protocol: key.protocol, blockNumber: null, tickSpacing: row.tick_spacing, feePips: row.fee, currentTick: null, price: null, priceInverse: null, activeLiquidity: null,
@@ -37,10 +45,10 @@ export async function readPoolLiquidityAnswer(pool: Pool, client: LiquidityClien
   };
   if (decimals0 === null || decimals1 === null) return { ...base, unavailableReason: 'decimals_unavailable' };
   // A V4 hook with custom accounting does not follow tick liquidity; the reserves lens only answers for standard accounting.
-  if (key.protocol === 'uniswap_v4' && !(await readLensSnapshot(client, { currency0: row.currency0, currency1: row.currency1, fee: row.fee, tick_spacing: row.tick_spacing, hooks: row.hooks }))) {
+  if (key.protocol === 'uniswap_v4' && !(await readLensSnapshot(client, { chainId: key.chainId, currency0: row.currency0, currency1: row.currency1, fee: row.fee, tick_spacing: row.tick_spacing, hooks: row.hooks }))) {
     return { ...base, unavailableReason: 'accounting_unverified' };
   }
-  const read = await readPoolLiquidity(client, { protocol: key.protocol, poolId: key.poolId.toLowerCase(), tickSpacing: row.tick_spacing });
+  const read = await readPoolLiquidity(client, { chainId: key.chainId, protocol: key.protocol, poolId: key.poolId.toLowerCase(), tickSpacing: row.tick_spacing });
   if (!read.ok) return { ...base, unavailableReason: read.reason };
   const ranges = buildRanges(read.ticks, read.tick);
   const active = ranges.find((range) => range.active)?.liquidity ?? 0n;

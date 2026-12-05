@@ -495,7 +495,7 @@ describe('V4SwapPanel', () => {
     render(<V4SwapPanel poolKey={poolKey} tokenA={tokenA} tokenB={tokenB} explorerBase={null} />);
     fireEvent.change(screen.getByLabelText('Buy amount'), { target: { value: '1' } });
     await act(async () => { await vi.advanceTimersByTimeAsync(400); });
-    expect(reverse.makeV4).toHaveBeenCalledWith({}, { poolKey, zeroForOne: true });
+    expect(reverse.makeV4).toHaveBeenCalledWith({}, { poolKey, zeroForOne: true, chainId: 4663 });
     expect(reverse.solve).toHaveBeenCalledWith(1_000_000_000_000_000_000n, expect.anything());
     expect(screen.getByLabelText('Sell amount')).toHaveValue('2');
     vi.useRealTimers();
@@ -519,7 +519,7 @@ describe('V4SwapPanel', () => {
     expect(card('Buy').getByRole('button', { name: /LAUNCH/ })).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('Buy amount'), { target: { value: '1' } });
     await act(async () => { await vi.advanceTimersByTimeAsync(400); });
-    expect(reverse.makeV4).toHaveBeenLastCalledWith({}, { poolKey, zeroForOne: false });
+    expect(reverse.makeV4).toHaveBeenLastCalledWith({}, { poolKey, zeroForOne: false, chainId: 4663 });
     expect(reverse.solve).toHaveBeenCalledWith(1_000_000_000_000_000_000n, expect.anything());
     expect(screen.getByLabelText('Sell amount')).toHaveValue('2');
     vi.useRealTimers();
@@ -563,7 +563,7 @@ describe('V4SwapPanel', () => {
     expect(reverse.solve).toHaveBeenCalledTimes(1);
     rerender(<V4SwapPanel poolKey={{ ...poolKey, tickSpacing: 60 }} {...props} />);
     await act(async () => { await vi.advanceTimersByTimeAsync(400); });
-    expect(reverse.makeV4).toHaveBeenLastCalledWith({}, { poolKey: { ...poolKey, tickSpacing: 60 }, zeroForOne: true });
+    expect(reverse.makeV4).toHaveBeenLastCalledWith({}, { poolKey: { ...poolKey, tickSpacing: 60 }, zeroForOne: true, chainId: 4663 });
     expect(reverse.solve).toHaveBeenCalledTimes(2);
     vi.useRealTimers();
   });

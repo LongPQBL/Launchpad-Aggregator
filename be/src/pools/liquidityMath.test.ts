@@ -63,4 +63,8 @@ describe('buildDepth', () => {
     const same = buildDepth({ ...input, maxRows: 1 });
     expect(six.asks[0]!.total1).toBeCloseTo(same.asks[0]!.total1 * 1e12, 0);
   });
+  it('reports null spreadPercent instead of 1677.72% when V4 dynamic-fee flag (0x800000) is set', () => {
+    const dynamic = buildDepth({ ...input, feePips: 0x800000 });
+    expect(dynamic.spreadPercent).toBeNull();
+  });
 });

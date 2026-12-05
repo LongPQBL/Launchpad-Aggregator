@@ -40,4 +40,10 @@ describe('PoolChart price change', () => {
     render(<PoolChart pool={pool} candles={{ items: [], complete: false }} coverageStatus="backfilling" quoteSymbol="ETH" tokenSymbol="AI" />);
     expect(screen.queryByTestId('pool-price-change')).toBeNull();
   });
+
+  it('preserves 3 significant digits for sub-cent pool USD prices instead of rounding to 1 digit', () => {
+    render(<PoolChart pool={{ ...pool, priceInQuote: '0.0000000012', priceUsd: '0.00000273' }} candles={{ items: [], complete: true }}
+      coverageStatus="caught_up" quoteSymbol="ETH" tokenSymbol="AI" />);
+    expect(screen.getByText('$0.00000273')).toBeInTheDocument();
+  });
 });

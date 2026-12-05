@@ -1,11 +1,11 @@
 import type { Pool } from 'pg';
 import { notifyChanged, type ChangeNotification } from '../envioSync/notifyChanges.js';
-import { and, eq, gte, lte } from 'drizzle-orm';
+import { and, asc, eq, gte, inArray, isNotNull, lte, or, sql } from 'drizzle-orm';
 import type { Database, DbOrTx } from '../db/client.js';
 import { poolCatalog, poolMembers, poolPendingSwaps, poolSourceAudits, poolSyncCursors, poolTrades } from '../db/schema.js';
-import { readRawPage, readRawRowById, readRawWindowKeys } from '../envioSync/incrementalPage.js';
+import { readRawPage, readRawRowsByIds, readRawWindowKeys } from '../envioSync/incrementalPage.js';
 import type { CursorPosition } from '../envioSync/incrementalCursor.js';
-import { SOURCE_DEPLOYMENT_BLOCK, V2_FACTORY, V3_FACTORY, verifyV2PairCreated, verifyV3PoolCreated,
+import { getAdditionalPoolSource, verifyV2PairCreated, verifyV3PoolCreated,
   type AdditionalPoolProtocol } from './sourceRegistry.js';
 
 export type AdditionalPoolStream = 'v3_created' | 'v3_swap' | 'v2_created' | 'v2_swap';
@@ -39,15 +39,64 @@ export function v2SqrtPriceX96(reserve0: bigint, reserve1: bigint): bigint | nul
   if (reserve0 <= 0n || reserve1 <= 0n) return null;
   return integerSqrt((reserve1 << 192n) / reserve0);
 }
-const SAFE_TABLE = /^"?[A-Za-z_][A-Za-z0-9_]*"?\."?[A-Za-z_][A-Za-z0-9_]*"?$/;
-async function v2SyncForSwap(envioPool: Pool, table: string, raw: Record<string, unknown>): Promise<bigint | null> {
+const SAFE_TABLE = /^(?:[A-Za-z_][A-Za-z0-9_]*|"[A-Za-z_][A-Za-z0-9_]*")\.(?:[A-Za-z_][A-Za-z0-9_]*|"[A-Za-z_][A-Za-z0-9_]*")$/;
+const BULK_CHUNK = 500;
+const SYNC_BATCH_CHUNK = 2_000;
+
+interface V2SyncPoint { logIndex: number; reserve0: bigint; reserve1: bigint }
+
+/** Batch-loads every RawV2Sync row matching the page's distinct (pairAddress, txHash) pairs in 1 query per 2,000 keys instead of N+1 WAN queries. */
+async function readV2SyncsBatch(
+  envioPool: Pool,
+  table: string,
+  chainId: number,
+  rows: readonly Record<string, unknown>[],
+): Promise<Map<string, V2SyncPoint[]>> {
   if (!SAFE_TABLE.test(table)) throw new Error('Unsafe V2 Sync table');
-  const result = await envioPool.query(`SELECT "reserve0","reserve1" FROM ${table}
-    WHERE "chainId"=$1 AND "pairAddress"=$2 AND "txHash"=$3 AND "logIndex" < $4
-    ORDER BY "logIndex" DESC LIMIT 1`, [raw.chainId, String(raw.pairAddress).toLowerCase(), raw.txHash, raw.logIndex]);
-  const sync = result.rows[0] as { reserve0: string; reserve1: string } | undefined;
-  return sync ? v2SqrtPriceX96(BigInt(sync.reserve0), BigInt(sync.reserve1)) : null;
+  const syncMap = new Map<string, V2SyncPoint[]>();
+  if (rows.length === 0) return syncMap;
+  const uniqueKeys = [...new Map(
+    rows.map((raw) => {
+      const pairAddress = String(raw.pairAddress).toLowerCase();
+      const txHash = String(raw.txHash);
+      return [`${pairAddress}:${txHash.toLowerCase()}`, { pairAddress, txHash }] as const;
+    }),
+  ).values()];
+  for (let i = 0; i < uniqueKeys.length; i += SYNC_BATCH_CHUNK) {
+    const chunk = uniqueKeys.slice(i, i + SYNC_BATCH_CHUNK);
+    const result = await envioPool.query(
+      `SELECT r."pairAddress", r."txHash", r."logIndex", r."reserve0", r."reserve1"
+       FROM ${table} r
+       JOIN unnest($2::text[], $3::text[]) AS k(pair_address, tx_hash)
+         ON r."pairAddress" = k.pair_address AND r."txHash" = k.tx_hash
+       WHERE r."chainId" = $1
+       ORDER BY r."logIndex" ASC`,
+      [chainId, chunk.map((k) => k.pairAddress), chunk.map((k) => k.txHash)],
+    );
+    for (const row of result.rows as { pairAddress: string; txHash: string; logIndex: number; reserve0: string; reserve1: string }[]) {
+      const key = `${String(row.pairAddress).toLowerCase()}:${String(row.txHash).toLowerCase()}`;
+      const list = syncMap.get(key) ?? [];
+      list.push({ logIndex: Number(row.logIndex), reserve0: BigInt(row.reserve0), reserve1: BigInt(row.reserve1) });
+      syncMap.set(key, list);
+    }
+  }
+  return syncMap;
 }
+
+function resolveV2SyncPrice(syncMap: Map<string, V2SyncPoint[]>, raw: Record<string, unknown>): bigint | null {
+  const key = `${String(raw.pairAddress).toLowerCase()}:${String(raw.txHash).toLowerCase()}`;
+  const list = syncMap.get(key);
+  if (!list || list.length === 0) return null;
+  const swapLogIndex = Number(raw.logIndex);
+  // `list` is sorted ascending by logIndex; pick the highest Sync strictly before this Swap.
+  let matched: V2SyncPoint | null = null;
+  for (const point of list) {
+    if (point.logIndex < swapLogIndex) matched = point;
+    else break;
+  }
+  return matched ? v2SqrtPriceX96(matched.reserve0, matched.reserve1) : null;
+}
+
 async function applyCreated(tx: DbOrTx, chainId: number, raw: Record<string, unknown>, source: AdditionalPoolProtocol): Promise<void> {
   const candidate = { chainId, factoryAddress: String(raw.factoryAddress), token0: String(raw.token0),
     token1: String(raw.token1), poolAddress: raw.poolAddress === undefined ? undefined : String(raw.poolAddress),
@@ -68,55 +117,193 @@ async function applyCreated(tx: DbOrTx, chainId: number, raw: Record<string, unk
     chainId, protocol: source, poolId: verified.poolId, tokenAddress,
   }))).onConflictDoNothing();
 }
-async function queuePending(tx: DbOrTx, chainId: number, source: AdditionalPoolProtocol, poolId: string,
-  raw: Record<string, unknown>): Promise<void> {
-  await tx.insert(poolPendingSwaps).values({ chainId, protocol: source, rawId: String(raw.id), poolId,
-    blockNumber: BigInt(String(raw.blockNumber)) }).onConflictDoNothing();
+
+async function applySwapBatch(
+  envioPool: Pool,
+  tx: DbOrTx,
+  chainId: number,
+  rows: readonly Record<string, unknown>[],
+  source: AdditionalPoolProtocol,
+  tables: Tables,
+  changes?: ChangeNotification[],
+  prefetchedV2SyncMap?: Map<string, V2SyncPoint[]>,
+): Promise<{ applied: number; pending: number }> {
+  if (rows.length === 0) return { applied: 0, pending: 0 };
+  const poolIdOf = (raw: Record<string, unknown>) => String(source === 'uniswap_v3' ? raw.poolAddress : raw.pairAddress).toLowerCase();
+  const distinctPoolIds = [...new Set(rows.map(poolIdOf))];
+  const catalogById = new Map<string, { fee: number; currency0: string; currency1: string }>();
+  for (let i = 0; i < distinctPoolIds.length; i += BULK_CHUNK) {
+    const found = await tx.select({
+      poolId: poolCatalog.poolId,
+      fee: poolCatalog.fee,
+      currency0: poolCatalog.currency0,
+      currency1: poolCatalog.currency1,
+    }).from(poolCatalog).where(and(
+      eq(poolCatalog.chainId, chainId),
+      eq(poolCatalog.protocol, source),
+      inArray(poolCatalog.poolId, distinctPoolIds.slice(i, i + BULK_CHUNK)),
+    ));
+    for (const row of found) catalogById.set(row.poolId, { fee: row.fee, currency0: row.currency0, currency1: row.currency1 });
+  }
+
+  // Only fetch V2 Sync events for swaps whose pool is already verified in pool_catalog (unless prefetched outside tx).
+  const v2SyncMap = source === 'uniswap_v2'
+    ? (prefetchedV2SyncMap ?? await readV2SyncsBatch(
+      envioPool,
+      tables.v2_sync,
+      chainId,
+      rows.filter((raw) => catalogById.has(poolIdOf(raw))),
+    ))
+    : null;
+
+  const tradesToInsert: (typeof poolTrades.$inferInsert)[] = [];
+  const metaByKey = new Map<string, { poolId: string; poolTokens: readonly [string, string]; blockTimestamp: number }>();
+  const pendingToInsert: (typeof poolPendingSwaps.$inferInsert)[] = [];
+  const resolvedRawIds: string[] = [];
+  let applied = 0;
+  let pending = 0;
+
+  for (const raw of rows) {
+    const rawId = String(raw.id);
+    const poolId = poolIdOf(raw);
+    const catalog = catalogById.get(poolId);
+    if (!catalog) {
+      pendingToInsert.push({ chainId, protocol: source, rawId, poolId, blockNumber: BigInt(String(raw.blockNumber)) });
+      pending += 1;
+      continue;
+    }
+    const amount0 = source === 'uniswap_v3' ? BigInt(String(raw.amount0))
+      : BigInt(String(raw.amount0In)) - BigInt(String(raw.amount0Out));
+    const amount1 = source === 'uniswap_v3' ? BigInt(String(raw.amount1))
+      : BigInt(String(raw.amount1In)) - BigInt(String(raw.amount1Out));
+    if (amount0 === 0n || amount1 === 0n || amount0 * amount1 >= 0n) {
+      // Flash swaps and zero-side events cannot be valued with the two-sided trade model: skip cleanly
+      // instead of parking permanently in pool_pending_swaps (which would starve retries and wedge coverage).
+      resolvedRawIds.push(rawId);
+      applied += 1;
+      continue;
+    }
+    const sqrtPriceX96 = source === 'uniswap_v3'
+      ? BigInt(String(raw.sqrtPriceX96))
+      : resolveV2SyncPrice(v2SyncMap!, raw);
+    if (sqrtPriceX96 === null || sqrtPriceX96 <= 0n) {
+      pendingToInsert.push({ chainId, protocol: source, rawId, poolId, blockNumber: BigInt(String(raw.blockNumber)) });
+      pending += 1;
+      continue;
+    }
+    const txHash = String(raw.txHash).toLowerCase();
+    const logIndex = Number(raw.logIndex);
+    const timestamp = Number(raw.timestamp);
+    tradesToInsert.push({
+      chainId, protocol: source, poolId,
+      blockNumber: BigInt(String(raw.blockNumber)), blockHash: String(raw.blockHash).toLowerCase(),
+      txHash, logIndex, timestamp,
+      amount0Raw: amount0.toString(), amount1Raw: amount1.toString(), sqrtPriceX96: sqrtPriceX96.toString(),
+      traderAddress: String(raw.txFrom).toLowerCase(), senderAddress: String(raw.sender).toLowerCase(), fee: catalog.fee,
+    });
+    if (changes) {
+      metaByKey.set(`${txHash}:${logIndex}`, { poolId, poolTokens: [catalog.currency0, catalog.currency1], blockTimestamp: timestamp });
+    }
+    resolvedRawIds.push(rawId);
+    applied += 1;
+  }
+
+  for (let i = 0; i < tradesToInsert.length; i += BULK_CHUNK) {
+    const chunk = tradesToInsert.slice(i, i + BULK_CHUNK);
+    if (changes) {
+      const inserted = await tx.insert(poolTrades).values(chunk).onConflictDoNothing()
+        .returning({ txHash: poolTrades.txHash, logIndex: poolTrades.logIndex });
+      for (const row of inserted) {
+        const meta = metaByKey.get(`${row.txHash}:${row.logIndex}`);
+        if (meta) changes.push({ kind: 'pool.changed', chainId, poolId: meta.poolId, poolTokens: meta.poolTokens, blockTimestamp: meta.blockTimestamp });
+      }
+    } else {
+      await tx.insert(poolTrades).values(chunk).onConflictDoNothing();
+    }
+  }
+
+  for (let i = 0; i < pendingToInsert.length; i += BULK_CHUNK) {
+    await tx.insert(poolPendingSwaps).values(pendingToInsert.slice(i, i + BULK_CHUNK)).onConflictDoNothing();
+  }
+
+  if (resolvedRawIds.length > 0) {
+    const hasPending = await tx.select({ rawId: poolPendingSwaps.rawId }).from(poolPendingSwaps)
+      .where(and(eq(poolPendingSwaps.chainId, chainId), eq(poolPendingSwaps.protocol, source))).limit(1);
+    if (hasPending.length > 0) {
+      for (let i = 0; i < resolvedRawIds.length; i += BULK_CHUNK) {
+        await tx.delete(poolPendingSwaps).where(and(
+          eq(poolPendingSwaps.chainId, chainId),
+          inArray(poolPendingSwaps.rawId, resolvedRawIds.slice(i, i + BULK_CHUNK)),
+        ));
+      }
+    }
+  }
+  return { applied, pending };
 }
-async function applySwap(envioPool: Pool, tx: DbOrTx, chainId: number, raw: Record<string, unknown>,
-  source: AdditionalPoolProtocol, tables: Tables, changes?: ChangeNotification[]): Promise<boolean> {
-  const poolId = String(source === 'uniswap_v3' ? raw.poolAddress : raw.pairAddress).toLowerCase();
-  const [catalog] = await tx.select().from(poolCatalog).where(and(eq(poolCatalog.chainId, chainId),
-    eq(poolCatalog.protocol, source), eq(poolCatalog.poolId, poolId)));
-  if (!catalog) { await queuePending(tx, chainId, source, poolId, raw); return false; }
-  const amount0 = source === 'uniswap_v3' ? BigInt(String(raw.amount0))
-    : BigInt(String(raw.amount0In)) - BigInt(String(raw.amount0Out));
-  const amount1 = source === 'uniswap_v3' ? BigInt(String(raw.amount1))
-    : BigInt(String(raw.amount1In)) - BigInt(String(raw.amount1Out));
-  if (amount0 === 0n || amount1 === 0n || amount0 * amount1 >= 0n) {
-    // Flash swaps and malformed rows cannot be valued with the two-sided trade model.
-    await queuePending(tx, chainId, source, poolId, raw); return false;
-  }
-  const sqrtPriceX96 = source === 'uniswap_v3' ? BigInt(String(raw.sqrtPriceX96))
-    : await v2SyncForSwap(envioPool, tables.v2_sync, raw);
-  if (sqrtPriceX96 === null || sqrtPriceX96 <= 0n) {
-    await queuePending(tx, chainId, source, poolId, raw); return false;
-  }
-  const inserted = await tx.insert(poolTrades).values({ chainId, protocol: source, poolId,
-    blockNumber: BigInt(String(raw.blockNumber)), blockHash: String(raw.blockHash).toLowerCase(),
-    txHash: String(raw.txHash).toLowerCase(), logIndex: Number(raw.logIndex), timestamp: Number(raw.timestamp),
-    amount0Raw: amount0.toString(), amount1Raw: amount1.toString(), sqrtPriceX96: sqrtPriceX96.toString(),
-    traderAddress: String(raw.txFrom).toLowerCase(), senderAddress: String(raw.sender).toLowerCase(), fee: catalog.fee,
-  }).onConflictDoNothing().returning({ txHash: poolTrades.txHash });
-  if (inserted.length > 0) changes?.push({ kind: 'pool.changed', chainId, poolId, poolTokens: [catalog.currency0, catalog.currency1], blockTimestamp: Number(raw.timestamp) });
-  await tx.delete(poolPendingSwaps).where(and(eq(poolPendingSwaps.chainId, chainId), eq(poolPendingSwaps.rawId, String(raw.id))));
-  return true;
+
+interface PrefetchedPendingSwaps {
+  rawRows: Record<string, unknown>[];
+  missingIds: string[];
+  v2SyncMap?: Map<string, V2SyncPoint[]>;
 }
-async function retryPending(envioPool: Pool, tx: DbOrTx, chainId: number, source: AdditionalPoolProtocol,
-  tables: Tables, limit: number): Promise<number> {
-  const pending = await tx.select().from(poolPendingSwaps).where(and(eq(poolPendingSwaps.chainId, chainId),
-    eq(poolPendingSwaps.protocol, source))).limit(limit);
-  let resolved = 0;
-  for (const row of pending) {
-    const raw = await readRawRowById(envioPool, tables[source === 'uniswap_v3' ? 'v3_swap' : 'v2_swap'], row.rawId);
-    if (!raw) { await tx.delete(poolPendingSwaps).where(and(eq(poolPendingSwaps.chainId, chainId),
-      eq(poolPendingSwaps.rawId, row.rawId))); continue; }
-    if (await applySwap(envioPool, tx, chainId, raw, source, tables)) resolved += 1;
+
+/**
+ * Selects only resolvable pending swaps (pool already in `pool_catalog` OR created in this page)
+ * and batch-fetches raw swap rows + V2 Sync reserves from Envio BEFORE opening the app-DB transaction.
+ */
+async function prefetchPendingSwaps(
+  envioPool: Pool,
+  appDb: Database,
+  chainId: number,
+  source: AdditionalPoolProtocol,
+  tables: Tables,
+  incomingPoolIds: readonly string[],
+  limit: number,
+): Promise<PrefetchedPendingSwaps> {
+  const poolCondition = incomingPoolIds.length > 0
+    ? or(isNotNull(poolCatalog.poolId), inArray(poolPendingSwaps.poolId, [...incomingPoolIds]))
+    : isNotNull(poolCatalog.poolId);
+  const pending = await appDb.select({ rawId: poolPendingSwaps.rawId })
+    .from(poolPendingSwaps)
+    .leftJoin(poolCatalog, and(
+      eq(poolCatalog.chainId, poolPendingSwaps.chainId),
+      eq(poolCatalog.protocol, poolPendingSwaps.protocol),
+      eq(poolCatalog.poolId, poolPendingSwaps.poolId),
+    ))
+    .where(and(
+      eq(poolPendingSwaps.chainId, chainId),
+      eq(poolPendingSwaps.protocol, source),
+      poolCondition,
+    ))
+    .orderBy(asc(poolPendingSwaps.blockNumber), asc(poolPendingSwaps.rawId))
+    .limit(limit);
+  if (pending.length === 0) return { rawRows: [], missingIds: [] };
+  const ids = pending.map((row) => row.rawId);
+  const swapTable = tables[source === 'uniswap_v3' ? 'v3_swap' : 'v2_swap'];
+  const rawById = await readRawRowsByIds(envioPool, swapTable, ids);
+  const rawRows: Record<string, unknown>[] = [];
+  const missingIds: string[] = [];
+  for (const id of ids) {
+    const raw = rawById.get(id);
+    if (raw) rawRows.push(raw);
+    else missingIds.push(id);
   }
-  return resolved;
+  const v2SyncMap = source === 'uniswap_v2' && rawRows.length > 0
+    ? await readV2SyncsBatch(envioPool, tables.v2_sync, chainId, rawRows)
+    : undefined;
+  return { rawRows, missingIds, v2SyncMap };
 }
 
 /** Bounded keyset ingestion with transactional cursor; V3/V2 rows stay hidden until parity certification. */
+/** True when any V3/V2 pool sync cursor sits ahead of Envio's current processed fence (reorg rollback). */
+export async function detectAdditionalPoolRollback(appDb: Database, chainId: number, fence: bigint): Promise<boolean> {
+  const cursors = await appDb.select().from(poolSyncCursors).where(and(
+    eq(poolSyncCursors.chainId, chainId),
+    inArray(poolSyncCursors.stream, ['v3_created', 'v3_swap', 'v2_created', 'v2_swap']),
+  ));
+  return cursors.some((row) => row.blockNumber > fence || (row.processedWatermark ?? 0n) > fence);
+}
+
 export async function syncV3V2PoolPage(envioPool: Pool, appDb: Database,
   input: AdditionalPoolSyncInput): Promise<AdditionalPoolSyncResult> {
   if (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 10_000) throw new Error('Invalid pool page limit');
@@ -125,9 +312,27 @@ export async function syncV3V2PoolPage(envioPool: Pool, appDb: Database,
   const after = cursor.processedWatermark === null && input.lane === 'tail'
     ? { blockNumber: input.fence > 500n ? input.fence - 500n : 0n, logIndex: -1, rawId: '' }
     : position(cursor);
+  if (after.blockNumber > input.fence) {
+    throw new Error(`Additional pool cursor (${input.stream}/${input.lane}) at block ${after.blockNumber} exceeds fence ${input.fence}; run repairV3V2PoolWindow first`);
+  }
   const page = await readRawPage(envioPool, { table: tables[input.stream], chainId: input.chainId,
     after, fence: input.fence, limit: input.limit });
   const source = protocol(input.stream);
+  // Prefetch pending swaps + V2 Sync reserves from Envio BEFORE opening the app-DB transaction so WAN RTT never holds DB locks.
+  const prefetchedPending = input.stream.endsWith('created')
+    ? await prefetchPendingSwaps(
+      envioPool,
+      appDb,
+      input.chainId,
+      source,
+      tables,
+      [...new Set(page.rows.map((raw) => String(source === 'uniswap_v3' ? raw.poolAddress : raw.pairAddress).toLowerCase()))],
+      input.limit,
+    )
+    : null;
+  const prefetchedV2SyncMap = input.stream === 'v2_swap' && page.rows.length > 0
+    ? await readV2SyncsBatch(envioPool, tables.v2_sync, input.chainId, page.rows)
+    : undefined;
   let applied = 0;
   let pending = 0;
   const nextPosition = page.lastPosition ?? after;
@@ -136,12 +341,43 @@ export async function syncV3V2PoolPage(envioPool: Pool, appDb: Database,
   // Only the tail lane announces swaps (see syncV4Pools).
   const changes: ChangeNotification[] = [];
   await appDb.transaction(async (tx) => {
-    for (const raw of page.rows) {
-      if (input.stream.endsWith('created')) { await applyCreated(tx, input.chainId, raw, source); applied += 1; }
-      else if (await applySwap(envioPool, tx, input.chainId, raw, source, tables, input.lane === 'tail' ? changes : undefined)) applied += 1;
-      else pending += 1;
+    if (input.stream.endsWith('created')) {
+      for (const raw of page.rows) { await applyCreated(tx, input.chainId, raw, source); applied += 1; }
+      if (prefetchedPending) {
+        for (let i = 0; i < prefetchedPending.missingIds.length; i += BULK_CHUNK) {
+          await tx.delete(poolPendingSwaps).where(and(
+            eq(poolPendingSwaps.chainId, input.chainId),
+            inArray(poolPendingSwaps.rawId, prefetchedPending.missingIds.slice(i, i + BULK_CHUNK)),
+          ));
+        }
+        if (prefetchedPending.rawRows.length > 0) {
+          const outcome = await applySwapBatch(
+            envioPool,
+            tx,
+            input.chainId,
+            prefetchedPending.rawRows,
+            source,
+            tables,
+            undefined,
+            prefetchedPending.v2SyncMap,
+          );
+          applied += outcome.applied;
+        }
+      }
+    } else {
+      const outcome = await applySwapBatch(
+        envioPool,
+        tx,
+        input.chainId,
+        page.rows,
+        source,
+        tables,
+        input.lane === 'tail' ? changes : undefined,
+        prefetchedV2SyncMap,
+      );
+      applied += outcome.applied;
+      pending += outcome.pending;
     }
-    if (input.stream.endsWith('created')) applied += await retryPending(envioPool, tx, input.chainId, source, tables, input.limit);
     await tx.update(poolSyncCursors).set({ ...nextPosition, processedWatermark }).where(and(
       eq(poolSyncCursors.chainId, input.chainId), eq(poolSyncCursors.stream, input.stream), eq(poolSyncCursors.lane, input.lane)));
     await notifyChanged(tx, changes);
@@ -186,14 +422,20 @@ export async function repairV3V2PoolWindow(envioPool: Pool, appDb: Database, inp
   let removedPools = 0;
   let removedSwaps = 0;
   await appDb.transaction(async (tx) => {
+    // Only exempt live fast-lane swaps above input.fence; Envio-written rollback swaps above fence MUST still be cleaned up.
     const existingSwaps = await tx.select().from(poolTrades).where(and(eq(poolTrades.chainId, input.chainId),
-      eq(poolTrades.protocol, input.source), gte(poolTrades.blockNumber, start)));
+      eq(poolTrades.protocol, input.source), gte(poolTrades.blockNumber, start),
+      or(
+        lte(poolTrades.blockNumber, input.fence),
+        sql`NOT EXISTS (SELECT 1 FROM fast_lane_rows f WHERE f.chain_id = ${poolTrades.chainId} AND f.tx_hash = ${poolTrades.txHash} AND f.log_index = ${poolTrades.logIndex})`,
+      )));
     for (const row of existingSwaps) {
       if (swapKeys.get(`${row.txHash}:${row.logIndex}`) === row.blockHash) continue;
       await tx.delete(poolTrades).where(and(eq(poolTrades.chainId, row.chainId), eq(poolTrades.txHash, row.txHash),
         eq(poolTrades.logIndex, row.logIndex)));
       removedSwaps += 1;
     }
+    // Fast-lane never writes pool_catalog, so check every pool_catalog row at or above `start` (including above `fence` after an Envio rollback).
     const existingPools = await tx.select().from(poolCatalog).where(and(eq(poolCatalog.chainId, input.chainId),
       eq(poolCatalog.protocol, input.source), gte(poolCatalog.blockNumber, start)));
     for (const row of existingPools) {
@@ -206,7 +448,7 @@ export async function repairV3V2PoolWindow(envioPool: Pool, appDb: Database, inp
       for (const lane of ['tail', 'history'] as const) {
         const cursor = await claimCursor(tx, { chainId: input.chainId, stream, lane });
         const stale = stream.endsWith('created') ? removedPools > 0 : removedPools > 0 || removedSwaps > 0;
-        if ((stale || (cursor.processedWatermark ?? 0n) > input.fence)
+        if ((stale || cursor.blockNumber > input.fence || (cursor.processedWatermark ?? 0n) > input.fence)
           && cursor.blockNumber > start) await tx.update(poolSyncCursors).set({ blockNumber: start, logIndex: -1,
             rawId: '', processedWatermark: start }).where(and(eq(poolSyncCursors.chainId, input.chainId),
             eq(poolSyncCursors.stream, stream), eq(poolSyncCursors.lane, lane)));
@@ -218,8 +460,10 @@ export async function repairV3V2PoolWindow(envioPool: Pool, appDb: Database, inp
 
 export async function ensureAdditionalPoolSourceAudit(appDb: Database, chainId: number): Promise<void> {
   for (const source of ['uniswap_v3', 'uniswap_v2'] as const) {
+    const config = getAdditionalPoolSource(chainId, source);
+    if (!config) continue;
     await appDb.insert(poolSourceAudits).values({ chainId, protocol: source,
-      factoryAddress: source === 'uniswap_v3' ? V3_FACTORY : V2_FACTORY,
-      deploymentBlock: SOURCE_DEPLOYMENT_BLOCK[source], status: 'pending' }).onConflictDoNothing();
+      factoryAddress: config.factory,
+      deploymentBlock: config.deploymentBlock, status: 'pending' }).onConflictDoNothing();
   }
 }

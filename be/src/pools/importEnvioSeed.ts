@@ -219,7 +219,7 @@ export async function importEnvioPoolSeed(db: Database, appPool: Pool, endpoint:
   const deploymentKey = createHash('sha256').update(endpoint).digest('hex');
   let nextBlock = await ensureCursor(appPool, deploymentKey, options.startBlock, options.endBlock);
   const meta = await readMeta(endpoint, options.bearerToken);
-  let progressBlock = BigInt(meta.progressBlock);
+  const progressBlock = BigInt(meta.progressBlock);
   // Leave a finality buffer while the indexer is live so incomplete/reorgable blocks are not imported.
   const fence = meta.isReady && progressBlock >= options.endBlock
     ? options.endBlock

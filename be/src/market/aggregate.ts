@@ -1,6 +1,6 @@
 import type { Address } from 'viem';
 import type { Trade } from '../domain/types.js';
-import { formatRational } from './price.js';
+import { formatPriceRational } from './price.js';
 
 export interface OfficialMarket { chainId: number; tokenAddress: Address; quoteAssetAddress: Address; venueIds: ReadonlySet<string>; complete: boolean }
 export interface Candle { chainId: number; tokenAddress: Address; quoteAssetAddress: Address; intervalSeconds: number; bucketStart: number; open: string; high: string; low: string; close: string; quoteVolumeRaw: bigint }
@@ -40,7 +40,7 @@ export function buildOfficialCandles(trades: readonly Trade[], intervalSeconds: 
     rows.sort((a, b) => a.blockNumber < b.blockNumber ? -1 : a.blockNumber > b.blockNumber ? 1 : a.logIndex - b.logIndex);
     const high = rows.reduce((best, row) => comparePrice(row, best) > 0 ? row : best, rows[0]);
     const low = rows.reduce((best, row) => comparePrice(row, best) < 0 ? row : best, rows[0]);
-    const price = (trade: Trade) => formatRational(trade.priceNumeratorRaw!, trade.priceDenominatorRaw!, 18);
+    const price = (trade: Trade) => formatPriceRational(trade.priceNumeratorRaw!, trade.priceDenominatorRaw!, 18);
     result.push({ chainId: market.chainId, tokenAddress: market.tokenAddress, quoteAssetAddress: market.quoteAssetAddress,
       intervalSeconds, bucketStart, open: price(rows[0]), high: price(high), low: price(low), close: price(rows.at(-1)!),
       quoteVolumeRaw: rows.reduce((sum, trade) => sum + trade.quoteAmountRaw, 0n) });

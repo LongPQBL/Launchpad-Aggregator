@@ -3,10 +3,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { type Address, type Hex, formatUnits, maxUint256 } from 'viem';
 import { useAccount, useBalance, usePublicClient, useReadContract } from 'wagmi';
-import { robinhoodChain } from '@/wallet/config';
+import { chainName, chainNativeSymbol, DEFAULT_CHAIN_ID } from '@/api/chains';
+import { getChainTradingContracts } from './chain-contracts';
 import { erc20Abi } from './erc20Abi';
-import { universalRouterAbi, UNIVERSAL_ROUTER_ADDRESS } from './universalRouterAbi';
-import { PERMIT2_ADDRESS } from './permit2Abi';
+import { universalRouterAbi } from './universalRouterAbi';
 import { usePoolFee } from './use-pool-fee';
 import { useV3SwapQuote } from './use-v3-swap-quote';
 import { useV2SwapQuote } from './use-v2-swap-quote';
@@ -34,7 +34,7 @@ import { formatBalanceAmount, minReceivedText } from './trade-amount-format';
 import { deriveQuoteState } from './trade-button-state';
 import { encodePermit2PermitInput } from './v4SwapEncoding';
 import {
-  WETH_ADDRESS, MSG_SENDER, ADDRESS_THIS,
+  MSG_SENDER, ADDRESS_THIS,
   encodeV3SwapInput, encodeWrapEthInput, encodeUnwrapWethInput, encodeExecuteCommands,
 } from './v3SwapEncoding';
 
@@ -55,62 +55,74 @@ export interface SwapPanelProps {
   tokenB: SwapToken;
   explorerBase: string | null;
   usdPrices?: UsdPrices;
+  chainId?: number;
   targetChainName?: string;
 }
 
-function isWeth(token: SwapToken): boolean {
-  return token.address.toLowerCase() === WETH_ADDRESS.toLowerCase();
+function computeDeadline(minutes: number): bigint {
+  return BigInt(Math.floor(Date.now() / 1000 + minutes * 60));
 }
 
-export function SwapPanel({ poolAddress, venue = 'v3', tokenA, tokenB, explorerBase, usdPrices, targetChainName }: SwapPanelProps) {
+export function SwapPanel({ poolAddress, venue = 'v3', tokenA, tokenB, explorerBase, usdPrices, chainId: targetChainIdProp, targetChainName }: SwapPanelProps) {
+  const targetChainId = targetChainIdProp ?? DEFAULT_CHAIN_ID;
+  const contracts = getChainTradingContracts(targetChainId);
+  const nativeSymbol = chainNativeSymbol(targetChainId);
+  const wrappedSymbol = `W${nativeSymbol}`;
+  const isWrappedNative = (token: SwapToken): boolean =>
+    Boolean(contracts && token.address.toLowerCase() === contracts.wrappedNative.toLowerCase());
   const isV2 = venue === 'v2';
   const [direction, setDirection] = useState<'aToB' | 'bToA'>('aToB');
-  // Governs the ETH/WETH choice on whichever side currently holds the WETH leg (if any) — a
+  // Governs the native/wrapped choice on whichever side currently holds the wrapped-native leg (if any) — a
   // single boolean, not per-direction, since flipping direction only changes whether that leg
   // is currently "in" or "out", never which side it's on. Irrelevant when neither tokenA nor
-  // tokenB is WETH.
+  // tokenB is the chain's wrapped native asset.
   const [useNativeEth, setUseNativeEth] = useState(true);
   const { address: account, chainId, isConnected } = useAccount();
   const { settings, update } = useTradeSettings();
-  const isWrongChain = chainId !== robinhoodChain.id;
-  const { fee } = usePoolFee(isV2 ? undefined : poolAddress);
+  const isWrongChain = chainId !== targetChainId;
+  const { fee } = usePoolFee(isV2 ? undefined : poolAddress, targetChainId);
 
   const tokenIn = direction === 'aToB' ? tokenA : tokenB;
   const tokenOut = direction === 'aToB' ? tokenB : tokenA;
-  const client = usePublicClient({ chainId: robinhoodChain.id });
+  const client = usePublicClient({ chainId: targetChainId });
   const solve = useMemo(
     () => (client && isV2 ? makeV2ReverseSolve(client, { pair: poolAddress, tokenIn: tokenIn.address })
-      : client && fee !== null ? makeV3ReverseSolve(client, { tokenIn: tokenIn.address, tokenOut: tokenOut.address, fee })
+      : client && fee !== null ? makeV3ReverseSolve(client, { tokenIn: tokenIn.address, tokenOut: tokenOut.address, fee, chainId: targetChainId })
         : null),
-    [client, isV2, poolAddress, fee, tokenIn.address, tokenOut.address],
+    [client, isV2, poolAddress, fee, tokenIn.address, tokenOut.address, targetChainId],
   );
   const amounts = useSwapAmounts({
     tokenInDecimals: tokenIn.decimals,
     tokenOutDecimals: tokenOut.decimals,
     solve,
-    solveKey: `${venue}:${poolAddress}:${tokenIn.address}:${tokenOut.address}:${fee}`,
+    solveKey: `${targetChainId}:${venue}:${poolAddress}:${tokenIn.address}:${tokenOut.address}:${fee}`,
   });
   const amountIn = amounts.amountIn;
 
-  const nativeIn = useNativeEth && isWeth(tokenIn);
-  const nativeOut = useNativeEth && isWeth(tokenOut);
+  const nativeIn = useNativeEth && isWrappedNative(tokenIn);
+  const nativeOut = useNativeEth && isWrappedNative(tokenOut);
 
   const { data: tokenInBalance } = useReadContract({
     address: tokenIn.address,
     abi: erc20Abi,
     functionName: 'balanceOf',
     args: account ? [account] : undefined,
+    chainId: targetChainId,
     query: { enabled: Boolean(account) && !nativeIn },
   });
-  const nativeBalance = useBalance({ address: account, query: { enabled: nativeIn && Boolean(account) } });
-  const erc20Allowance = useTokenAllowance(nativeIn ? undefined : tokenIn.address, PERMIT2_ADDRESS);
-  const permit2 = usePermit2Permit(nativeIn ? undefined : tokenIn.address, UNIVERSAL_ROUTER_ADDRESS, amountIn);
-  const v3Quote = useV3SwapQuote({ tokenIn: tokenIn.address, tokenOut: tokenOut.address, fee: isV2 ? null : fee, amountIn });
-  const v2Quote = useV2SwapQuote({ pair: isV2 ? poolAddress : undefined, tokenIn: tokenIn.address, tokenOut: tokenOut.address, amountIn });
+  const nativeBalance = useBalance({
+    address: account,
+    chainId: targetChainId,
+    query: { enabled: nativeIn && Boolean(account) },
+  });
+  const erc20Allowance = useTokenAllowance(nativeIn ? undefined : tokenIn.address, contracts?.permit2, targetChainId);
+  const permit2 = usePermit2Permit(nativeIn ? undefined : tokenIn.address, contracts?.universalRouter, amountIn, targetChainId);
+  const v3Quote = useV3SwapQuote({ tokenIn: tokenIn.address, tokenOut: tokenOut.address, fee: isV2 ? null : fee, amountIn, chainId: targetChainId });
+  const v2Quote = useV2SwapQuote({ pair: isV2 ? poolAddress : undefined, tokenIn: tokenIn.address, tokenOut: tokenOut.address, amountIn, chainId: targetChainId });
   const quote = isV2 ? v2Quote : v3Quote;
   const probeIn = probeAmount(amountIn);
-  const v3ProbeQuote = useV3SwapQuote({ tokenIn: tokenIn.address, tokenOut: tokenOut.address, fee: isV2 ? null : fee, amountIn: probeIn ?? 0n });
-  const v2ProbeQuote = useV2SwapQuote({ pair: isV2 ? poolAddress : undefined, tokenIn: tokenIn.address, tokenOut: tokenOut.address, amountIn: probeIn ?? 0n });
+  const v3ProbeQuote = useV3SwapQuote({ tokenIn: tokenIn.address, tokenOut: tokenOut.address, fee: isV2 ? null : fee, amountIn: probeIn ?? 0n, chainId: targetChainId });
+  const v2ProbeQuote = useV2SwapQuote({ pair: isV2 ? poolAddress : undefined, tokenIn: tokenIn.address, tokenOut: tokenOut.address, amountIn: probeIn ?? 0n, chainId: targetChainId });
   const probeQuote = isV2 ? v2ProbeQuote : v3ProbeQuote;
   // Price impact = how much worse this trade's rate is than a small (1%) probe quote's rate, which sits on the marginal price.
   const impact = describePriceImpact(priceImpactBps({ amountIn, output: quote.outputAmount, probeIn, probeOut: probeQuote.outputAmount }), 'pool');
@@ -118,10 +130,10 @@ export function SwapPanel({ poolAddress, venue = 'v3', tokenA, tokenB, explorerB
   const tokenWarning = useTokenFeeWarning([
     { ...tokenA, amount: tokenIn.address === tokenA.address ? amountIn : quote.outputAmount },
     { ...tokenB, amount: tokenIn.address === tokenB.address ? amountIn : quote.outputAmount },
-  ], poolAddress);
-  const submission = useTradeSubmission();
-  const canBatch = useCanBatchCalls(settings.oneClickTradeOptIn);
-  const paymasterCapable = usePaymasterCapability();
+  ], poolAddress, targetChainId);
+  const submission = useTradeSubmission(targetChainId);
+  const canBatch = useCanBatchCalls(settings.oneClickTradeOptIn, targetChainId);
+  const paymasterCapable = usePaymasterCapability(targetChainId);
   const isSubmitting = submission.status === 'pending' || submission.status === 'confirming';
 
   // A batched approve+swap confirms the ERC20->Permit2 approval without ever going through
@@ -143,7 +155,7 @@ export function SwapPanel({ poolAddress, venue = 'v3', tokenA, tokenB, explorerB
   const needsErc20Approval = !nativeIn && amountIn > 0n && !hasInsufficientBalance && erc20Allowance.allowance < amountIn;
 
   function displaySymbol(token: SwapToken, isCurrentlyNative: boolean): string {
-    if (isWeth(token) && isCurrentlyNative) return 'ETH';
+    if (isWrappedNative(token) && isCurrentlyNative) return nativeSymbol;
     return token.symbol ?? 'token';
   }
 
@@ -151,7 +163,7 @@ export function SwapPanel({ poolAddress, venue = 'v3', tokenA, tokenB, explorerB
     // Clear any stale signature-rejection error from a previous attempt as soon as a new submit
     // begins, regardless of outcome — same reasoning as v4-swap-panel.tsx's identical guard.
     permit2.resetSignError();
-    if (amountIn === 0n || !account || quote.outputAmount === null || (!isV2 && fee === null)) return;
+    if (isWrongChain || !contracts || amountIn === 0n || !account || quote.outputAmount === null || (!isV2 && fee === null)) return;
     const amountOutMinimum = applySlippage(quote.outputAmount, settings.slippageBps, 'pool');
 
     let permitInput: Hex | null = null;
@@ -196,16 +208,16 @@ export function SwapPanel({ poolAddress, venue = 'v3', tokenA, tokenB, explorerB
     // Floor the whole computed deadline, not just the current-timestamp half — a fractional
     // settings.deadlineMinutes otherwise makes the sum non-integer, and BigInt() throws a
     // RangeError on a non-integer number (same fix already applied in the V4 panel).
-    const deadline = BigInt(Math.floor(Date.now() / 1000 + settings.deadlineMinutes * 60));
+    const deadline = computeDeadline(settings.deadlineMinutes);
 
     const executeCall = {
-      address: UNIVERSAL_ROUTER_ADDRESS, abi: universalRouterAbi, functionName: 'execute',
+      address: contracts.universalRouter, abi: universalRouterAbi, functionName: 'execute',
       args: [commands, inputs, deadline],
       value: nativeIn ? amountIn : undefined,
     };
 
     if (needsErc20Approval && canBatch) {
-      const approveCall = { address: tokenIn.address, abi: erc20Abi, functionName: 'approve', args: [PERMIT2_ADDRESS, maxUint256] };
+      const approveCall = { address: tokenIn.address, abi: erc20Abi, functionName: 'approve', args: [contracts.permit2, maxUint256] };
       // Unset in every real environment today (paymasterConfig.ts) — see use-paymaster-capability.ts.
       const capabilities = PAYMASTER_SERVICE_URL && paymasterCapable ? { paymasterService: { url: PAYMASTER_SERVICE_URL } } : undefined;
       submission.submitBatch([approveCall, executeCall], { onSuccess: () => amounts.reset() }, capabilities);
@@ -215,25 +227,25 @@ export function SwapPanel({ poolAddress, venue = 'v3', tokenA, tokenB, explorerB
   }
 
   function sideOptions(token: SwapToken): readonly TokenSelectorOption[] {
-    if (!isWeth(token)) return [{ key: token.address, symbol: token.symbol ?? '—', logoUri: token.logoUri }];
+    if (!isWrappedNative(token)) return [{ key: token.address, symbol: token.symbol ?? '—', logoUri: token.logoUri }];
     return [
-      { key: 'eth', symbol: 'ETH', logoUri: null },
-      { key: 'weth', symbol: 'WETH', logoUri: token.logoUri },
+      { key: 'eth', symbol: nativeSymbol, logoUri: null },
+      { key: 'weth', symbol: token.symbol ?? wrappedSymbol, logoUri: token.logoUri },
     ];
   }
 
   function selectedOption(token: SwapToken): TokenSelectorOption {
-    if (!isWeth(token)) return { key: token.address, symbol: token.symbol ?? '—', logoUri: token.logoUri };
+    if (!isWrappedNative(token)) return { key: token.address, symbol: token.symbol ?? '—', logoUri: token.logoUri };
     return useNativeEth
-      ? { key: 'eth', symbol: 'ETH', logoUri: null }
-      : { key: 'weth', symbol: 'WETH', logoUri: token.logoUri };
+      ? { key: 'eth', symbol: nativeSymbol, logoUri: null }
+      : { key: 'weth', symbol: token.symbol ?? wrappedSymbol, logoUri: token.logoUri };
   }
 
   function handleSelect(token: SwapToken, key: string) {
-    // Selecting the pool's single fixed (non-WETH) token is a no-op — there is nothing else it
-    // could become. Only a WETH-leg side's 'eth'/'weth' choice actually changes state, and it's
+    // Selecting the pool's single fixed (non-wrapped-native) token is a no-op — there is nothing else it
+    // could become. Only a wrapped-native-leg side's 'eth'/'weth' choice actually changes state, and it's
     // the one shared useNativeEth boolean regardless of which side (in or out) it's on.
-    if (isWeth(token)) setUseNativeEth(key === 'eth');
+    if (isWrappedNative(token)) setUseNativeEth(key === 'eth');
   }
 
   const buyText = amounts.source === 'buy'
@@ -252,14 +264,14 @@ export function SwapPanel({ poolAddress, venue = 'v3', tokenA, tokenB, explorerB
       <TradeCard
         sell={{
           value: amounts.sellText, onChange: amounts.onSellChange, ariaLabel: 'Sell amount',
-          selector: (<TokenSelector options={sideOptions(tokenIn)} selected={selectedOption(tokenIn)} onSelect={(key) => handleSelect(tokenIn, key)} chainId={robinhoodChain.id} menuPlacement="above" />),
+          selector: (<TokenSelector options={sideOptions(tokenIn)} selected={selectedOption(tokenIn)} onSelect={(key) => handleSelect(tokenIn, key)} chainId={targetChainId} menuPlacement="above" />),
           usdText: usdText(amountIn, tokenIn.decimals, priceFor(tokenIn)), hint: sellHint,
           balanceText: sellBalance === undefined ? null : `Balance: ${formatBalanceAmount(sellBalance, tokenIn.decimals)} ${displaySymbol(tokenIn, nativeIn)}`,
           insufficientBalance: hasInsufficientBalance,
         }}
         buy={{
           value: buyText, onChange: amounts.onBuyChange, ariaLabel: 'Buy amount',
-          selector: (<TokenSelector options={sideOptions(tokenOut)} selected={selectedOption(tokenOut)} onSelect={(key) => handleSelect(tokenOut, key)} chainId={robinhoodChain.id} />),
+          selector: (<TokenSelector options={sideOptions(tokenOut)} selected={selectedOption(tokenOut)} onSelect={(key) => handleSelect(tokenOut, key)} chainId={targetChainId} />),
           usdText: usdText(quote.outputAmount, tokenOut.decimals, priceFor(tokenOut)), hint: buyHint,
         }}
         onFlip={() => { setDirection(direction === 'aToB' ? 'bToA' : 'aToB'); amounts.flip(); }}
@@ -289,7 +301,8 @@ export function SwapPanel({ poolAddress, venue = 'v3', tokenA, tokenB, explorerB
             actionBlocked={impactAck.blocked}
             actionLabel="Swap"
             onAction={() => { void submitSwap(); }}
-            targetChainName={targetChainName}
+            targetChainId={targetChainId}
+            targetChainName={targetChainName ?? chainName(targetChainId)}
           />
           <TradeStatus status={submission.status} txHash={submission.txHash} errorMessage={submission.errorMessage} explorerBase={explorerBase} />
         </>}

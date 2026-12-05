@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useTradeSubmission } from './use-trade-submission';
 
 const hooks = vi.hoisted(() => ({
+  account: { chainId: 4663 as number | undefined },
   writeContract: vi.fn(),
   writeStatus: 'idle' as 'idle' | 'pending' | 'error' | 'success',
   writeError: null as Error | null,
@@ -19,6 +20,7 @@ const hooks = vi.hoisted(() => ({
 
 vi.mock('wagmi', async (importOriginal) => ({
   ...await importOriginal<typeof import('wagmi')>(),
+  useAccount: () => hooks.account,
   useWriteContract: () => ({ writeContract: hooks.writeContract, status: hooks.writeStatus, error: hooks.writeError, data: hooks.hash }),
   useWaitForTransactionReceipt: () => ({ status: hooks.receiptStatus, error: hooks.receiptError }),
   useSendCalls: () => ({ sendCalls: hooks.sendCalls, status: hooks.sendStatus, error: hooks.sendError, data: hooks.sendData }),
@@ -26,6 +28,7 @@ vi.mock('wagmi', async (importOriginal) => ({
 }));
 
 beforeEach(() => {
+  hooks.account.chainId = 4663;
   hooks.writeContract.mockReset();
   hooks.writeStatus = 'idle';
   hooks.writeError = null;
@@ -46,6 +49,17 @@ describe('useTradeSubmission', () => {
   it('starts idle', () => {
     const { result } = renderHook(() => useTradeSubmission());
     expect(result.current.status).toBe('idle');
+  });
+
+  it('refuses submit and submitBatch when the wallet is connected to a different chain', () => {
+    hooks.account.chainId = 1;
+    const { result } = renderHook(() => useTradeSubmission(4663));
+    act(() => {
+      result.current.submit(call);
+      result.current.submitBatch([call]);
+    });
+    expect(hooks.writeContract).not.toHaveBeenCalled();
+    expect(hooks.sendCalls).not.toHaveBeenCalled();
   });
 
   it('reports pending while the wallet write is in flight', () => {
@@ -97,7 +111,7 @@ describe('useTradeSubmission', () => {
     const onSuccess = vi.fn();
     act(() => { result.current.submitBatch([call, call], { onSuccess }); });
     expect(hooks.sendCalls).toHaveBeenCalledWith(
-      { calls: [{ to: call.address, abi: call.abi, functionName: call.functionName, args: call.args }, { to: call.address, abi: call.abi, functionName: call.functionName, args: call.args }], forceAtomic: true },
+      { chainId: 4663, calls: [{ to: call.address, abi: call.abi, functionName: call.functionName, args: call.args }, { to: call.address, abi: call.abi, functionName: call.functionName, args: call.args }], forceAtomic: true },
       { onSuccess },
     );
   });
@@ -172,7 +186,7 @@ describe('useTradeSubmission', () => {
     const capabilities = { paymasterService: { url: 'https://example.com/paymaster' } };
     act(() => { result.current.submitBatch([call], {}, capabilities); });
     expect(hooks.sendCalls).toHaveBeenCalledWith(
-      { calls: [{ to: call.address, abi: call.abi, functionName: call.functionName, args: call.args }], forceAtomic: true, capabilities },
+      { chainId: 4663, calls: [{ to: call.address, abi: call.abi, functionName: call.functionName, args: call.args }], forceAtomic: true, capabilities },
       {},
     );
   });
@@ -181,7 +195,7 @@ describe('useTradeSubmission', () => {
     const { result } = renderHook(() => useTradeSubmission());
     act(() => { result.current.submitBatch([call], {}); });
     expect(hooks.sendCalls).toHaveBeenCalledWith(
-      { calls: [{ to: call.address, abi: call.abi, functionName: call.functionName, args: call.args }], forceAtomic: true },
+      { chainId: 4663, calls: [{ to: call.address, abi: call.abi, functionName: call.functionName, args: call.args }], forceAtomic: true },
       {},
     );
   });

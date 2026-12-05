@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { percentChange, poolPriceInQuote, poolPriceRational, sumUsdValues } from './valuation.js';
+import { percentChange, poolPriceInQuote, poolPriceRational, poolTradeSide, sumUsdValues } from './valuation.js';
 
 const q96 = 2n ** 96n;
 describe('poolPriceRational', () => {
@@ -43,5 +43,19 @@ describe('percentChange', () => {
     expect(percentChange('10', '-5')).toBeNull();
     expect(percentChange('10', 'NaN')).toBeNull();
     expect(percentChange('abc', '5')).toBeNull();
+  });
+});
+
+describe('poolTradeSide', () => {
+  it('uses trader-signed convention for Uniswap V4 (+ = trader received = buy)', () => {
+    expect(poolTradeSide('uniswap_v4', 100n)).toBe('buy');
+    expect(poolTradeSide('uniswap_v4', -100n)).toBe('sell');
+  });
+
+  it('uses pool-signed convention for Uniswap V3 and V2 (- = paid out by pool to trader = buy)', () => {
+    expect(poolTradeSide('uniswap_v3', -100n)).toBe('buy');
+    expect(poolTradeSide('uniswap_v3', 100n)).toBe('sell');
+    expect(poolTradeSide('uniswap_v2', -100n)).toBe('buy');
+    expect(poolTradeSide('uniswap_v2', 100n)).toBe('sell');
   });
 });

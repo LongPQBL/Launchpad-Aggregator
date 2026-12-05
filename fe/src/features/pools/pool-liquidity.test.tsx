@@ -71,6 +71,11 @@ describe('PoolDepthChart', () => {
     render(<PoolDepthChart pool={pool} />);
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('hook manages liquidity'));
   });
+  it('labels V4 dynamic-fee pools as Dynamic fee instead of formatting the flag bit as a percentage', async () => {
+    vi.mocked(getPoolLiquidity).mockResolvedValue(liquidity({ feePips: 0x800000, depth: { ...depth, spreadPercent: null } }));
+    render(<PoolDepthChart pool={pool} />);
+    await waitFor(() => expect(screen.getByTestId('depth-spread')).toHaveTextContent('Spread — (Dynamic fee)'));
+  });
 });
 
 describe('CurveDepthChart', () => {

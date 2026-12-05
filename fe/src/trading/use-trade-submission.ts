@@ -2,7 +2,8 @@
 
 import { useState } from 'react';
 import type { Address } from 'viem';
-import { useSendCalls, useWaitForCallsStatus, useWaitForTransactionReceipt, useWriteContract } from 'wagmi';
+import { useAccount, useSendCalls, useWaitForCallsStatus, useWaitForTransactionReceipt, useWriteContract } from 'wagmi';
+import { DEFAULT_CHAIN_ID } from '@/api/chains';
 import { decodeTradeError } from './decodeTradeError';
 
 export type TradeSubmissionStatus = 'idle' | 'pending' | 'confirming' | 'confirmed' | 'failed';
@@ -28,7 +29,8 @@ export interface TradeSubmission {
   errorMessage: string | null;
 }
 
-export function useTradeSubmission(): TradeSubmission {
+export function useTradeSubmission(targetChainId: number = DEFAULT_CHAIN_ID): TradeSubmission {
+  const { chainId: walletChainId } = useAccount();
   // Tracks which of submit()/submitBatch() was most recently called, so status/txHash/errorMessage
   // read the right underlying hook's state — both useWriteContract and useSendCalls' mutation state
   // persist across renders once used, so "a batch was sent at some point" is not a reliable signal
@@ -37,21 +39,27 @@ export function useTradeSubmission(): TradeSubmission {
   const [mode, setMode] = useState<'single' | 'batch'>('single');
 
   const { writeContract, status: writeStatus, error: writeError, data: writeHash } = useWriteContract();
-  const { status: receiptStatus, error: receiptError } = useWaitForTransactionReceipt({ hash: writeHash, query: { enabled: Boolean(writeHash) } });
+  const { status: receiptStatus, error: receiptError } = useWaitForTransactionReceipt({
+    hash: writeHash,
+    chainId: targetChainId,
+    query: { enabled: Boolean(writeHash) },
+  });
 
   const { sendCalls, status: sendStatus, error: sendError, data: sendData } = useSendCalls();
   const { data: callsStatus, error: callsStatusError } = useWaitForCallsStatus({ id: sendData?.id, query: { enabled: Boolean(sendData?.id) } });
 
   function submit(call: TradeCall, options?: { onSuccess?: () => void }) {
+    if (walletChainId !== targetChainId) return;
     setMode('single');
     // writeContract's real type is generic over the ABI for literal-argument inference; TradeCall's
     // simpler shape loses that inference, so this call needs a loose cast at this single internal
     // boundary. Every real call site still passes a concrete object literal, which is what actually
     // matters for correctness.
-    writeContract(call as never, options);
+    writeContract({ ...call, chainId: targetChainId } as never, options);
   }
 
   function submitBatch(calls: readonly TradeCall[], options?: { onSuccess?: () => void }, capabilities?: TradeSendCallsCapabilities) {
+    if (walletChainId !== targetChainId) return;
     setMode('batch');
     // viem's sendCalls reads each call's `to`, not `address` (TradeCall's field, matching
     // writeContract's convention) — a straight passthrough sends every call with no destination.
@@ -59,7 +67,7 @@ export function useTradeSubmission(): TradeSubmission {
     // confirmed the wallet reports atomic.status === 'supported', so requiring it costs nothing
     // and is what the "every receipt shares one transactionHash" assumption below actually needs.
     const mappedCalls = calls.map(({ address, abi, functionName, args, value }) => ({ to: address, abi, functionName, args, value }));
-    sendCalls({ calls: mappedCalls, forceAtomic: true, ...(capabilities ? { capabilities } : {}) } as never, options);
+    sendCalls({ chainId: targetChainId, calls: mappedCalls, forceAtomic: true, ...(capabilities ? { capabilities } : {}) } as never, options);
   }
 
   let status: TradeSubmissionStatus = 'idle';

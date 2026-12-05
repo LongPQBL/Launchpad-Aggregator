@@ -567,7 +567,7 @@ describe('SwapPanel', () => {
     render(<SwapPanel poolAddress={poolAddress} tokenA={tokenA} tokenB={tokenB} explorerBase={null} />);
     fireEvent.change(screen.getByLabelText('Buy amount'), { target: { value: '1' } });
     await act(async () => { await vi.advanceTimersByTimeAsync(400); });
-    expect(reverse.makeV3).toHaveBeenCalledWith({}, { tokenIn: tokenA.address, tokenOut: tokenB.address, fee: 10000 });
+    expect(reverse.makeV3).toHaveBeenCalledWith({}, { tokenIn: tokenA.address, tokenOut: tokenB.address, fee: 10000, chainId: 4663 });
     expect(reverse.solve).toHaveBeenCalledWith(1_000_000_000_000_000_000n, expect.anything());
     expect(screen.getByLabelText('Sell amount')).toHaveValue('2');
     vi.useRealTimers();
@@ -587,7 +587,7 @@ describe('SwapPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: /flip swap direction/i }));
     fireEvent.change(screen.getByLabelText('Buy amount'), { target: { value: '1' } });
     await act(async () => { await vi.advanceTimersByTimeAsync(400); });
-    expect(reverse.makeV3).toHaveBeenLastCalledWith({}, { tokenIn: tokenNoWeth.address, tokenOut: tokenA.address, fee: 10000 });
+    expect(reverse.makeV3).toHaveBeenLastCalledWith({}, { tokenIn: tokenNoWeth.address, tokenOut: tokenA.address, fee: 10000, chainId: 4663 });
     expect(reverse.solve).toHaveBeenCalledWith(1_000_000_000_000_000_000n, expect.anything());
     expect(screen.getByLabelText('Sell amount')).toHaveValue('2');
     vi.useRealTimers();

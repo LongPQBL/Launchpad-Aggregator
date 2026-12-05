@@ -1,4 +1,5 @@
 import { notFound } from 'next/navigation';
+import { launchpadDefaultCurrency } from '@/api/launchpads';
 import { parseChartRange } from '@/features/chart/ranges';
 import { LiveRefreshIndicator } from '@/components/live-refresh-indicator';
 import { LaunchDetail } from '@/features/launch/launch-detail';
@@ -22,11 +23,20 @@ function isTokenAddress(value: string): boolean {
 export default async function LaunchDetailPage({ params, searchParams }: LaunchDetailPageProps) {
   const { chainId: chainIdParam, tokenAddress } = await params;
   const search = await searchParams;
-  const requestedChartCurrency: 'quote' | 'usd' = search.currency === 'usd' ? 'usd' : 'quote';
+  const explicitChartCurrency: 'quote' | 'usd' | null =
+    search.currency === 'usd' ? 'usd' : search.currency === 'quote' ? 'quote' : null;
   const chartRange = parseChartRange(search.range);
   const showSwapPreview = process.env.NODE_ENV !== 'production' && search.previewSwap === 'true';
   const chainId = parseChainId(chainIdParam);
   if (chainId === null || !isTokenAddress(tokenAddress)) notFound();
+
+  // Start detail-independent queries alongside getLaunchDetail to avoid a full SSR waterfall round-trip.
+  const transactionsPromise = getLaunchTransactions(chainId, tokenAddress).catch(() => null);
+  const poolsPromise = getLaunchPools(chainId, tokenAddress, { excludeOfficial: true }).catch(() => null);
+  const historyPromise = getLaunchHistory(chainId, tokenAddress, chartRange).catch(() => null);
+  const explicitCandlesPromise = explicitChartCurrency !== null
+    ? getLaunchCandles(chainId, tokenAddress, { currency: explicitChartCurrency, range: chartRange }).catch(() => null)
+    : null;
 
   let detail;
   try {
@@ -43,16 +53,17 @@ export default async function LaunchDetailPage({ params, searchParams }: LaunchD
   }
   if (detail === null) notFound();
 
-  const chartCurrency: 'quote' | 'usd' = detail.platform === 'pons' ? 'usd' : requestedChartCurrency;
+  // Default each launchpad to its registered chart currency (e.g. USD for Pons), while honoring an explicit ?currency=quote|usd choice.
+  const chartCurrency: 'quote' | 'usd' = explicitChartCurrency ?? launchpadDefaultCurrency(detail.platform);
 
   const activeV4Venue = findActiveVenue(detail.officialVenues, 'v4_pool');
 
   const [transactions, candles, pools, v4Pool, history] = await Promise.all([
-    getLaunchTransactions(chainId, tokenAddress).catch(() => null),
-    getLaunchCandles(chainId, tokenAddress, { currency: chartCurrency, range: chartRange }).catch(() => null),
-    getLaunchPools(chainId, tokenAddress, { excludeOfficial: true }).catch(() => null),
+    transactionsPromise,
+    explicitCandlesPromise ?? getLaunchCandles(chainId, tokenAddress, { currency: chartCurrency, range: chartRange }).catch(() => null),
+    poolsPromise,
     activeV4Venue ? getPoolDetail(chainId, 'uniswap_v4', activeV4Venue.ref, tokenAddress).catch(() => null) : Promise.resolve(null),
-    getLaunchHistory(chainId, tokenAddress, chartRange).catch(() => null),
+    historyPromise,
   ]);
   const hasPendingTrade = transactions?.items.some((trade) => trade.usdValueStatus === 'pending') ?? false;
 

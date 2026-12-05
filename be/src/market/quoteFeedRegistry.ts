@@ -1,10 +1,10 @@
 import type { Address } from 'viem';
+import { DEFAULT_CHAIN_ID, getChainConfig } from '../chains/registry.js';
 
-const ASSETS_URL = 'https://api.robinhood.com/rhj/assets';
-// Chainlink's own list of the tokens it bridges (CCIP): it gives the contract address of a crypto token on this chain, which Robinhood's asset directory
-// (stock tokens) does not carry. An address is matched to a feed by the symbol the directory lists for it, never by what a token calls itself on chain.
+// Chainlink's own list of the tokens it bridges (CCIP): it gives the contract address of a crypto token on a chain,
+// which chain-specific asset directories (like Robinhood's stock tokens) do not carry. An address is matched to a
+// feed by the symbol the directory lists for it, never by what a token calls itself on chain.
 const CCIP_TOKENS_URL = 'https://docs.chain.link/api/ccip/v1/tokens?environment=mainnet';
-const FEEDS_URL = 'https://reference-data-directory.vercel.app/feeds-robinhood-mainnet.json';
 const REFRESH_MS = 60 * 60 * 1000;
 const RETRY_MS = 60 * 1000;
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
@@ -14,6 +14,18 @@ interface Asset { tokenSymbol?: unknown; tokenName?: unknown; logoUrl?: unknown;
 interface Feed { name?: unknown; proxyAddress?: unknown }
 export interface RobinhoodAssetMetadata { name: string | null; logoUri: string | null }
 
+export interface QuoteFeedRegistryOptions {
+  chainId?: number;
+  assetsUrl?: string | null;
+  feedsUrl?: string | null;
+}
+
+export interface QuoteFeedRegistry {
+  resolve(address: string): Promise<Address | null>;
+  resolveMetadata(address: string): Promise<RobinhoodAssetMetadata | null>;
+  resolveSymbol(address: string): Promise<string | null>;
+}
+
 function feedSymbol(name: string): string | null {
   // Tokenized-stock feeds are named "Robinhood SYMBOL / USD" or "Robinhood SYMBOL-USD"; crypto
   // quote feeds (ETH, USDG, ...) use the same "SYMBOL / USD" suffix without that prefix.
@@ -21,9 +33,15 @@ function feedSymbol(name: string): string | null {
   return match?.[1]?.toUpperCase() ?? null;
 }
 
-export function createQuoteFeedRegistry(fetchJson: (url: string) => Promise<unknown>, now: () => number = Date.now):
-{ resolve(address: string): Promise<Address | null>; resolveMetadata(address: string): Promise<RobinhoodAssetMetadata | null>;
-  resolveSymbol(address: string): Promise<string | null> } {
+export function createQuoteFeedRegistry(
+  fetchJson: (url: string) => Promise<unknown>,
+  now: () => number = Date.now,
+  options: QuoteFeedRegistryOptions = {},
+): QuoteFeedRegistry {
+  const chainId = options.chainId ?? DEFAULT_CHAIN_ID;
+  const chainConfig = getChainConfig(chainId);
+  const assetsUrl = options.assetsUrl !== undefined ? options.assetsUrl : (chainConfig?.assetDirectoryUrl ?? null);
+  const feedsUrl = options.feedsUrl !== undefined ? options.feedsUrl : (chainConfig?.feedDirectoryUrl ?? null);
   let feeds = new Map<string, Address>();
   let metadata = new Map<string, RobinhoodAssetMetadata>();
   let symbols = new Map<string, string>();
@@ -31,8 +49,15 @@ export function createQuoteFeedRegistry(fetchJson: (url: string) => Promise<unkn
   let inFlight: Promise<void> | null = null;
 
   async function refresh(): Promise<void> {
-    const [assetsResponse, feedsResponse, ccipResponse] = await Promise.all([fetchJson(ASSETS_URL), fetchJson(FEEDS_URL),
-      fetchJson(CCIP_TOKENS_URL).catch(() => null)]);
+    if (!feedsUrl && !assetsUrl) {
+      expiresAt = now() + REFRESH_MS;
+      return;
+    }
+    const [assetsResponse, feedsResponse, ccipResponse] = await Promise.all([
+      assetsUrl ? fetchJson(assetsUrl) : Promise.resolve({ assets: [] }),
+      feedsUrl ? fetchJson(feedsUrl) : Promise.resolve([]),
+      fetchJson(CCIP_TOKENS_URL).catch(() => null),
+    ]);
     if (!assetsResponse || typeof assetsResponse !== 'object' || !('assets' in assetsResponse)
       || !Array.isArray(assetsResponse.assets) || !Array.isArray(feedsResponse)) throw new Error('Invalid quote feed registry response');
     const bySymbol = new Map<string, Address | null>();
@@ -53,7 +78,7 @@ export function createQuoteFeedRegistry(fetchJson: (url: string) => Promise<unkn
         logoUri: typeof asset.logoUrl === 'string' ? asset.logoUrl : null,
       };
       for (const deployment of asset.deployments) {
-        if (deployment.chainId === 4663 && typeof deployment.contractAddress === 'string' && ADDRESS.test(deployment.contractAddress)) {
+        if (deployment.chainId === chainId && typeof deployment.contractAddress === 'string' && ADDRESS.test(deployment.contractAddress)) {
           const key = deployment.contractAddress.toLowerCase();
           if (feed) nextFeeds.set(key, feed);
           nextMetadata.set(key, assetMetadata);
@@ -64,8 +89,9 @@ export function createQuoteFeedRegistry(fetchJson: (url: string) => Promise<unkn
     // Crypto tokens of the CCIP directory on this chain; an address the asset directory already maps keeps its mapping.
     const ccipTokens = (ccipResponse as { data?: Record<string, Record<string, { tokenAddress?: unknown }>> } | null)?.data;
     if (ccipTokens && typeof ccipTokens === 'object') {
+      const chainKey = String(chainId);
       for (const [symbol, chains] of Object.entries(ccipTokens)) {
-        const tokenAddress = chains?.['4663']?.tokenAddress;
+        const tokenAddress = chains?.[chainKey]?.tokenAddress;
         const feed = bySymbol.get(symbol.toUpperCase());
         if (typeof tokenAddress !== 'string' || !ADDRESS.test(tokenAddress) || !feed) continue;
         const key = tokenAddress.toLowerCase();
@@ -112,8 +138,22 @@ export function createQuoteFeedRegistry(fetchJson: (url: string) => Promise<unkn
   };
 }
 
-export const quoteFeedRegistry = createQuoteFeedRegistry(async (url) => {
+async function defaultFetchJson(url: string): Promise<unknown> {
   const response = await fetch(url, { signal: AbortSignal.timeout(3_000) });
   if (!response.ok) throw new Error(`Quote registry request failed: ${response.status}`);
   return response.json();
-});
+}
+
+export const quoteFeedRegistry = createQuoteFeedRegistry(defaultFetchJson);
+
+const registryByChain = new Map<number, QuoteFeedRegistry>([[DEFAULT_CHAIN_ID, quoteFeedRegistry]]);
+
+/** Returns a cached quote/asset directory registry scoped to `chainId` using `CHAIN_CONFIGS`. */
+export function getQuoteFeedRegistryForChain(chainId: number): QuoteFeedRegistry {
+  let registry = registryByChain.get(chainId);
+  if (!registry) {
+    registry = createQuoteFeedRegistry(defaultFetchJson, Date.now, { chainId });
+    registryByChain.set(chainId, registry);
+  }
+  return registry;
+}

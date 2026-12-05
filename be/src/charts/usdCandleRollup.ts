@@ -1,7 +1,29 @@
 import type { PoolClient } from 'pg';
 import { VOLUME_INTERVALS, distinct, finerOf, valuesList } from './volumeRollup.js';
 
-const MAX_PRICE_AGE_SECONDS = 86_400;
+export const MAX_USD_CANDLE_PRICE_AGE_SECONDS = 86_400;
+
+/**
+ * Shared SQL expression for trade USD volume (actual quote traded * historical oracle round).
+ * Shared between the materialized rollup and `listUsdCandles`'s live dirty-bucket overlay so they never drift.
+ */
+export const USD_TRADE_VOLUME_SQL = `CASE WHEN r.answer_raw IS NULL OR r.answer_raw <= 0 OR l.quote_asset_decimals IS NULL
+  OR t.timestamp - r.updated_at < 0 OR t.timestamp - r.updated_at > ${MAX_USD_CANDLE_PRICE_AGE_SECONDS} THEN NULL
+  ELSE t.quote_amount_raw::numeric * r.answer_raw::numeric / power(10::numeric, l.quote_asset_decimals + r.decimals) END`;
+
+/**
+ * Shared SQL expression for per-trade USD spot price: uses the verified on-chain post-trade spot rational
+ * (`price_numerator_raw / price_denominator_raw`, from `sqrtPriceX96` or replayed bonding-curve reserves)
+ * multiplied by the historical oracle round in ONE exact numeric division (no intermediate scale loss,
+ * and completely immune to 99% snipe tax, creator tax, LP/hook fee, and execution slippage spikes).
+ */
+export const USD_TRADE_SPOT_PRICE_SQL = `CASE WHEN r.answer_raw IS NULL OR r.answer_raw <= 0
+  OR l.quote_asset_decimals IS NULL OR l.token_decimals IS NULL OR t.token_amount_raw = 0
+  OR t.price_numerator_raw IS NULL OR t.price_denominator_raw IS NULL
+  OR t.price_numerator_raw::numeric <= 0 OR t.price_denominator_raw::numeric <= 0
+  OR t.timestamp - r.updated_at < 0 OR t.timestamp - r.updated_at > ${MAX_USD_CANDLE_PRICE_AGE_SECONDS} THEN NULL
+  ELSE (t.price_numerator_raw::numeric * r.answer_raw::numeric)
+    / (t.price_denominator_raw::numeric * power(10::numeric, r.decimals)) END`;
 
 interface LaunchMinute { chainId: number; tokenAddress: string; bucketStart: number }
 
@@ -18,9 +40,9 @@ export async function rebuildUsdCandles(client: PoolClient, dirty: readonly Laun
       DELETE FROM launch_usd_candle_buckets b USING keys k WHERE b.chain_id = k.chain_id AND b.token_address = k.token_address
         AND b.bucket_start = k.bucket_start AND b.interval_seconds = ${interval}`, list.params);
     if (interval === 60) {
-      // Same valuation as the trade page: the latest oracle round at or before the trade's (block, log), rejected when it is
-      // from the future or older than 24 h; a zero token amount cannot be priced. The aggregate inside LATERAL keeps each
-      // minute an index range scan instead of a join of every minute with every trade of the token.
+      // Price comes from the trade's verified on-chain spot rational (sqrtPriceX96 / replayed curve reserves) times
+      // the latest oracle round at or before (block, log), rejected when from the future or older than 24 h.
+      // Volume uses the actual quote_amount_raw. The aggregate inside LATERAL keeps each minute an index range scan.
       await client.query(`WITH keys(chain_id, token_address, bucket_start) AS (VALUES ${list.sql})
         INSERT INTO launch_usd_candle_buckets (chain_id, token_address, interval_seconds, bucket_start, open, high, low, close, volume_usd, trade_count, unpriced_count)
         SELECT k.chain_id, k.token_address, 60, k.bucket_start, x.open, x.high, x.low, x.close, x.volume_usd, x.trade_count, x.unpriced_count
@@ -29,29 +51,25 @@ export async function rebuildUsdCandles(client: PoolClient, dirty: readonly Laun
         LEFT JOIN quote_usd_feeds f ON f.chain_id = l.chain_id AND f.quote_asset_address = l.quote_asset_address
           AND f.verification_status = 'verified'
         CROSS JOIN LATERAL (
-          SELECT (array_agg(q.price ORDER BY q.block_number, q.log_index) FILTER (WHERE q.price IS NOT NULL))[1] AS open,
-            max(q.price) AS high, min(q.price) AS low,
-            (array_agg(q.price ORDER BY q.block_number DESC, q.log_index DESC) FILTER (WHERE q.price IS NOT NULL))[1] AS close,
-            coalesce(sum(q.usd), 0) AS volume_usd, count(*)::int AS trade_count, (count(*) FILTER (WHERE q.price IS NULL))::int AS unpriced_count
+          SELECT (array_agg(p.price ORDER BY p.block_number, p.log_index) FILTER (WHERE p.price IS NOT NULL))[1] AS open,
+            max(p.price) AS high, min(p.price) AS low,
+            (array_agg(p.price ORDER BY p.block_number DESC, p.log_index DESC) FILTER (WHERE p.price IS NOT NULL))[1] AS close,
+            coalesce(sum(p.usd), 0) AS volume_usd, count(*)::int AS trade_count,
+            (count(*) FILTER (WHERE p.price IS NULL OR p.usd IS NULL))::int AS unpriced_count
           FROM (
-            SELECT p.block_number, p.log_index, p.usd,
-              CASE WHEN p.usd IS NULL THEN NULL ELSE p.usd * power(10::numeric, l.token_decimals) / p.token_amount_raw::numeric END AS price
-            FROM (
-              SELECT t.block_number, t.log_index, t.token_amount_raw,
-                CASE WHEN r.answer_raw IS NULL OR l.quote_asset_decimals IS NULL OR l.token_decimals IS NULL OR t.token_amount_raw = 0
-                       OR t.timestamp - r.updated_at < 0 OR t.timestamp - r.updated_at > ${MAX_PRICE_AGE_SECONDS} THEN NULL
-                     ELSE t.quote_amount_raw::numeric * r.answer_raw::numeric / power(10::numeric, l.quote_asset_decimals + r.decimals) END AS usd
-              FROM trades t
-              JOIN venues v ON v.id = t.venue_id AND v.official = true
-              LEFT JOIN LATERAL (
-                SELECT answer_raw, decimals, updated_at FROM quote_usd_price_rounds
-                WHERE chain_id = f.chain_id AND feed_address = f.feed_address AND (block_number, log_index) <= (t.block_number, t.log_index)
-                ORDER BY block_number DESC, log_index DESC LIMIT 1
-              ) r ON true
-              WHERE t.chain_id = k.chain_id AND t.token_address = k.token_address
-                AND t.timestamp >= k.bucket_start AND t.timestamp < k.bucket_start + 60
-            ) p
-          ) q
+            SELECT t.block_number, t.log_index,
+              ${USD_TRADE_VOLUME_SQL} AS usd,
+              ${USD_TRADE_SPOT_PRICE_SQL} AS price
+            FROM trades t
+            JOIN venues v ON v.id = t.venue_id AND v.official = true
+            LEFT JOIN LATERAL (
+              SELECT answer_raw, decimals, updated_at FROM quote_usd_price_rounds
+              WHERE chain_id = f.chain_id AND feed_address = f.feed_address AND (block_number, log_index) <= (t.block_number, t.log_index)
+              ORDER BY block_number DESC, log_index DESC LIMIT 1
+            ) r ON true
+            WHERE t.chain_id = k.chain_id AND t.token_address = k.token_address
+              AND t.timestamp >= k.bucket_start AND t.timestamp < k.bucket_start + 60
+          ) p
           HAVING count(*) > 0
         ) x
         ON CONFLICT (chain_id, token_address, interval_seconds, bucket_start) DO UPDATE SET

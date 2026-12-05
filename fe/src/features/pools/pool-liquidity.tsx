@@ -117,11 +117,12 @@ export function PoolDepthChart({ pool, trailing }: { pool: PoolRef & { fee?: num
   const data = loaded.data;
   if (!data.complete || !data.depth || data.price === null) return <Message trailing={trailing}>{unavailableText(data.unavailableReason)}</Message>;
   const spread = data.depth.spreadPercent;
+  const feeLabel = (data.feePips & 0x800000) !== 0 ? 'Dynamic fee' : `Fee tier ${formatLevel(data.feePips / 10_000)}%`;
   return (
     <div>
-      <div className="mb-2 min-h-20"><p className="text-2xl">1 {symbols.token0} = {formatLevel(data.price)} {symbols.token1}</p></div>
+      <div className="mb-2 min-h-20"><p className="text-2xl tabular-nums">1 {symbols.token0} = {formatLevel(data.price)} {symbols.token1}</p></div>
       <DepthView depth={data.depth} price={data.price} baseSymbol={symbols.token0} quoteSymbol={symbols.token1} trailing={trailing}
-        spreadLabel={`Spread ${spread === null ? '—' : formatLevel(spread)}% (Fee tier ${formatLevel(data.feePips / 10_000)}%)`} />
+        spreadLabel={`Spread ${spread === null ? '—' : `${formatLevel(spread)}%`} (${feeLabel})`} />
     </div>
   );
 }

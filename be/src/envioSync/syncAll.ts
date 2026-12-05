@@ -1,5 +1,6 @@
 import type { Pool } from 'pg';
 import { eq } from 'drizzle-orm';
+import { DEFAULT_CHAIN_ID } from '../chains/registry.js';
 import { launches } from '../db/schema.js';
 import { invalidateLaunchVolume } from '../market/launchVolume/store.js';
 import type { Database } from '../db/client.js';
@@ -10,9 +11,10 @@ import { readEnvioProgress, recordEnvioChainProgress } from './envioDb.js';
 import { runTailPass, runHistoryPass, retryUnresolvedEvents, syncSourceCoverage, type SyncReport } from './incrementalSync.js';
 import { repairEnvioWindow, recordRepairOutcome, type RepairReport } from './incrementalRepair.js';
 import { STREAMS, detectEnvioRollback, type Stream } from './incrementalCursor.js';
-import { repairPoolWindow, syncV4PoolPage, updatePoolCoverage, type PoolRepairReport, type PoolSyncPageResult,
+import { listDueUnresolvedStreams } from './unresolvedEvents.js';
+import { detectV4PoolRollback, repairPoolWindow, syncV4PoolPage, updatePoolCoverage, type PoolRepairReport, type PoolSyncPageResult,
   type PoolStream } from '../pools/syncV4Pools.js';
-import { ensureAdditionalPoolSourceAudit, repairV3V2PoolWindow, syncV3V2PoolPage,
+import { detectAdditionalPoolRollback, ensureAdditionalPoolSourceAudit, repairV3V2PoolWindow, syncV3V2PoolPage,
   updateAdditionalPoolCoverage, DEFAULT_ADDITIONAL_POOL_TABLES, type AdditionalPoolStream } from '../pools/syncV3V2Pools.js';
 
 export interface AllSyncTables {
@@ -47,7 +49,8 @@ export function resolveSyncTablesFromEnv(): AllSyncTables {
 }
 
 export async function runAllSyncsOnce(envioPool: Pool, appDb: Database, tables: AllSyncTables, target: SyncTarget = 'staging',
-  options: { updateCoverage?: boolean } = {}) {
+  options: { updateCoverage?: boolean; chainId?: number } = {}) {
+  const chainId = options.chainId ?? DEFAULT_CHAIN_ID;
   const v1Result = target === 'real' ? await syncV1LegacyToReal(envioPool, appDb, tables.v1) : await syncV1LegacyOnce(envioPool, appDb, tables.v1);
   const v2Result = target === 'real' ? await syncV2ToReal(envioPool, appDb, tables.v2) : await syncV2Once(envioPool, appDb, tables.v2);
   const v4Result = target === 'real' ? await syncV4ToReal(envioPool, appDb, tables.v4) : await syncV4Once(envioPool, appDb, tables.v4);
@@ -56,24 +59,31 @@ export async function runAllSyncsOnce(envioPool: Pool, appDb: Database, tables: 
   // staging-target runs are a verification tool, not something coverage should react to (final
   // review, Important 3).
   if (target === 'real') {
-    const { headBlock } = await readEnvioProgress(envioPool, tables.v1.progressTable);
-    await recordEnvioChainProgress(appDb, 4663, headBlock);
+    const { headBlock } = await readEnvioProgress(envioPool, tables.v1.progressTable, chainId);
+    await recordEnvioChainProgress(appDb, chainId, headBlock);
     // Full-table reconciliation can rewrite trades for any launch, so every launch's cached volume is stale.
     const allLaunches = await appDb.select({ chainId: launches.chainId, tokenAddress: launches.tokenAddress })
-      .from(launches).where(eq(launches.chainId, 4663));
+      .from(launches).where(eq(launches.chainId, chainId));
     await invalidateLaunchVolume(appDb, allLaunches, new Date());
   } else if (options.updateCoverage) {
-    const { headBlock } = await readEnvioProgress(envioPool, tables.v1.progressTable);
-    await recordEnvioChainProgress(appDb, 4663, headBlock);
-    await syncSourceCoverage(appDb, 4663, headBlock);
+    const { headBlock } = await readEnvioProgress(envioPool, tables.v1.progressTable, chainId);
+    await recordEnvioChainProgress(appDb, chainId, headBlock);
+    await syncSourceCoverage(appDb, chainId, headBlock);
   }
   return { v1Result, v2Result, v4Result };
+}
+
+export interface EnvioChainProgress {
+  processedBlock: bigint;
+  headBlock: bigint;
 }
 
 export interface IncrementalSyncDeps {
   tables?: Partial<Record<Stream, string>>;
   limit?: number;
   progressTable?: string;
+  /** Optional pre-fetched Envio progress so the sync loop reads `envio.chain_metadata` once per tick instead of 3x. */
+  progress?: EnvioChainProgress;
 }
 
 /**
@@ -86,7 +96,7 @@ export interface IncrementalSyncDeps {
 export async function runIncrementalCycle(
   envioPool: Pool, appDb: Database, chainId: number, deps: IncrementalSyncDeps = {},
 ): Promise<{ tail: SyncReport; history: SyncReport }> {
-  const { processedBlock, headBlock } = await readEnvioProgress(envioPool, deps.progressTable);
+  const { processedBlock, headBlock } = deps.progress ?? await readEnvioProgress(envioPool, deps.progressTable, chainId);
   const limit = deps.limit ?? 500;
   // If Envio's own processed block has rolled back behind a cursor, the normal read range below
   // becomes empty while the cursor's position is still past the new fence — advanceSyncCursor's
@@ -99,11 +109,14 @@ export async function runIncrementalCycle(
   const passInput = { chainId, envioPool, appDb, fence: processedBlock, limit, tables: deps.tables };
   const tail = await runTailPass(passInput);
   const history = await runHistoryPass(passInput);
-  // Without this, a row queued because its dependency hadn't arrived yet is never revisited in
-  // production — only the integration test ever called retryUnresolvedEvents directly (final
-  // review, Critical 1). Run it for every stream each cycle; a stream with nothing due is a cheap
-  // no-op claim.
-  for (const stream of STREAMS) {
+  // Query distinct due streams once (1 query instead of 8 empty-table probes per 250ms tick), preserving
+  // canonical `STREAMS` dependency order (launches before swaps/initialize) and falling back to all streams for mocks.
+  let dueStreams: readonly Stream[] = STREAMS;
+  if (typeof (appDb as unknown as { selectDistinct?: unknown })?.selectDistinct === 'function') {
+    const dueSet = new Set(await listDueUnresolvedStreams(appDb, chainId, new Date()));
+    dueStreams = STREAMS.filter((stream) => dueSet.has(stream));
+  }
+  for (const stream of dueStreams) {
     await retryUnresolvedEvents(envioPool, appDb, { chainId, stream, limit, tables: deps.tables });
   }
   // Without this, the API's per-launch coverage/backfilling status and officialVolume24h stay
@@ -118,13 +131,17 @@ export interface RepairCycleDeps {
   tables?: Partial<Record<Stream, string>>;
   depth?: bigint;
   progressTable?: string;
+  progress?: EnvioChainProgress;
 }
 
 // All-V4 discovery keeps its own cursor and trade tables so it never changes the official Pons feed.
 export async function runPoolCatalogCycle(envioPool: Pool, appDb: Database, chainId: number,
-  deps: { limit?: number; progressTable?: string; tables?: Partial<Record<PoolStream, string>> } = {},
+  deps: { limit?: number; progressTable?: string; tables?: Partial<Record<PoolStream, string>>; progress?: EnvioChainProgress } = {},
 ): Promise<PoolSyncPageResult[]> {
-  const { processedBlock } = await readEnvioProgress(envioPool, deps.progressTable);
+  const { processedBlock } = deps.progress ?? await readEnvioProgress(envioPool, deps.progressTable, chainId);
+  if (await detectV4PoolRollback(appDb, chainId, processedBlock)) {
+    await repairPoolWindow(envioPool, appDb, { chainId, fence: processedBlock, depth: 500n, tables: deps.tables });
+  }
   const results: PoolSyncPageResult[] = [];
   for (const lane of ['tail', 'history'] as const) {
     for (const stream of ['initialize', 'swap'] as const) {
@@ -137,17 +154,21 @@ export async function runPoolCatalogCycle(envioPool: Pool, appDb: Database, chai
 }
 
 export async function runPoolCatalogRepairCycle(envioPool: Pool, appDb: Database, chainId: number,
-  deps: { depth?: bigint; progressTable?: string; tables?: Partial<Record<PoolStream, string>> } = {},
+  deps: { depth?: bigint; progressTable?: string; tables?: Partial<Record<PoolStream, string>>; progress?: EnvioChainProgress } = {},
 ): Promise<PoolRepairReport> {
-  const { processedBlock } = await readEnvioProgress(envioPool, deps.progressTable);
+  const { processedBlock } = deps.progress ?? await readEnvioProgress(envioPool, deps.progressTable, chainId);
   return repairPoolWindow(envioPool, appDb, { chainId, fence: processedBlock,
     depth: deps.depth ?? 500n, tables: deps.tables });
 }
 
 /** V3/V2 raw streams use independent cursors. API visibility stays behind the source parity audit. */
 export async function runAdditionalPoolCatalogCycle(envioPool: Pool, appDb: Database, chainId: number,
-  deps: { limit?: number; progressTable?: string } = {}) {
-  const { processedBlock } = await readEnvioProgress(envioPool, deps.progressTable);
+  deps: { limit?: number; progressTable?: string; progress?: EnvioChainProgress } = {}) {
+  const { processedBlock } = deps.progress ?? await readEnvioProgress(envioPool, deps.progressTable, chainId);
+  if (await detectAdditionalPoolRollback(appDb, chainId, processedBlock)) {
+    await Promise.all((['uniswap_v3', 'uniswap_v2'] as const).map((source) =>
+      repairV3V2PoolWindow(envioPool, appDb, { chainId, source, fence: processedBlock, depth: 500n })));
+  }
   await ensureAdditionalPoolSourceAudit(appDb, chainId);
   const results = [];
   for (const lane of ['tail', 'history'] as const) {
@@ -161,8 +182,8 @@ export async function runAdditionalPoolCatalogCycle(envioPool: Pool, appDb: Data
 }
 
 export async function runAdditionalPoolCatalogRepairCycle(envioPool: Pool, appDb: Database, chainId: number,
-  deps: { depth?: bigint; progressTable?: string } = {}) {
-  const { processedBlock } = await readEnvioProgress(envioPool, deps.progressTable);
+  deps: { depth?: bigint; progressTable?: string; progress?: EnvioChainProgress } = {}) {
+  const { processedBlock } = deps.progress ?? await readEnvioProgress(envioPool, deps.progressTable, chainId);
   return Promise.all((['uniswap_v3', 'uniswap_v2'] as const).map((source) => repairV3V2PoolWindow(
     envioPool, appDb, { chainId, source, fence: processedBlock, depth: deps.depth ?? 500n })));
 }
@@ -181,7 +202,7 @@ export async function additionalPoolRawTablesReady(envioPool: Pool): Promise<boo
  */
 export async function runRepairCycle(envioPool: Pool, appDb: Database, chainId: number, deps: RepairCycleDeps = {}): Promise<RepairReport> {
   try {
-    const { processedBlock } = await readEnvioProgress(envioPool, deps.progressTable);
+    const { processedBlock } = deps.progress ?? await readEnvioProgress(envioPool, deps.progressTable, chainId);
     const report = await repairEnvioWindow(envioPool, appDb, { chainId, fence: processedBlock, depth: deps.depth ?? 500n, tables: deps.tables });
     await recordRepairOutcome(appDb, chainId, new Date(), null);
     return report;

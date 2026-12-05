@@ -1,10 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { getPonsFactorySources } from '../launchpads/pons/sourceRegistry.js';
-import { validateLaunchSourceConfig } from './sourceRegistryCheck.js';
+import { configuredFactoryHandlerPaths, validateLaunchSourceConfig } from './sourceRegistryCheck.js';
 
 const config = readFileSync(new URL('../../../envio/config.yaml', import.meta.url), 'utf8');
-const handlers = readFileSync(new URL('../../../envio/src/EventHandlers.ts', import.meta.url), 'utf8');
+const handlerPaths = configuredFactoryHandlerPaths(config);
+const handlers = handlerPaths.map((relativePath) => readFileSync(new URL(`../../../envio/${relativePath}`, import.meta.url), 'utf8')).join('\n');
+const coreHandlers = readFileSync(new URL('../../../envio/src/EventHandlersCore.ts', import.meta.url), 'utf8');
 const sources = getPonsFactorySources();
 
 describe('Pons launch source registry', () => {
@@ -15,7 +17,9 @@ describe('Pons launch source registry', () => {
     expect(sources.every((s) => s.enabled && s.registryVersion === 1)).toBe(true);
     expect(sources[0]?.launchTopic).toBe(sources[1]?.launchTopic);
     expect(sources[2]?.launchTopic).not.toBe(sources[0]?.launchTopic);
+    expect(handlerPaths.length).toBeGreaterThan(0);
     expect(validateLaunchSourceConfig(sources, config, handlers)).toEqual([]);
+    expect(validateLaunchSourceConfig(sources, config, coreHandlers)).toEqual([]);
   });
 
   it('rejects a duplicated or unconfigured factory', () => {

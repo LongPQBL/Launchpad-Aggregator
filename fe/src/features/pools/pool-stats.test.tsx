@@ -41,4 +41,11 @@ describe('PoolStats', () => {
       priceInQuote="0.0001" poolBalances={null} displayed={token('0xaaaa000000000000000000000000000000aaaa', 'SANTACOIN')} other={token('0x0000000000000000000000000000000000000000', 'ETH')} />);
     expect(screen.getByText('$102.3')).toBeInTheDocument();
   });
+
+  it('shows "—" for 24H fees when the V4 dynamic-fee flag bit is set', () => {
+    render(<PoolStats protocol="uniswap_v4" poolAddress={poolAddress} fee={0x800000} tvlUsd="65600" volume24hUsd="34100" createdTimestamp={null}
+      priceInQuote="0.0001" poolBalances={null} displayed={token('0xaaaa000000000000000000000000000000aaaa', 'SANTACOIN')} other={token('0x0000000000000000000000000000000000000000', 'ETH')} />);
+    const fees = screen.getByText('24H fees').nextElementSibling;
+    expect(fees).toHaveTextContent('—');
+  });
 });

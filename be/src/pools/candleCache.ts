@@ -16,7 +16,13 @@ function affected(dirty: readonly DirtyKey[]): CandleKey[] {
     const key = { ...row, intervalSeconds, bucketStart };
     keys.set(`${row.chainId}:${row.protocol}:${row.poolId}:${intervalSeconds}:${bucketStart}`, key);
   }
-  return [...keys.values()];
+  // Canonical ascending order guarantees deterministic row lock acquisition if multiple workers overlap coarse buckets.
+  return [...keys.values()].sort((a, b) =>
+    a.chainId - b.chainId
+    || a.protocol.localeCompare(b.protocol)
+    || a.poolId.localeCompare(b.poolId)
+    || a.intervalSeconds - b.intervalSeconds
+    || a.bucketStart - b.bucketStart);
 }
 
 async function rebuild(client: PoolClient, key: CandleKey): Promise<void> {
@@ -54,25 +60,41 @@ export async function refreshDirtyPoolCandles(pool: Pool, limit = 100): Promise<
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    // Process newest dirty buckets first (matching market/candleCache.ts) so live pool charts never starve behind historical backfills.
     const claimed = await client.query(`SELECT chain_id,protocol,pool_id,bucket_start FROM pool_candle_dirty_buckets
-      ORDER BY bucket_start,chain_id,protocol,pool_id LIMIT $1 FOR UPDATE SKIP LOCKED`, [limit]);
+      ORDER BY bucket_start DESC,chain_id,protocol,pool_id LIMIT $1 FOR UPDATE SKIP LOCKED`, [limit]);
     const dirty: DirtyKey[] = claimed.rows.map((row) => ({ chainId: Number(row.chain_id),
       protocol: String(row.protocol), poolId: String(row.pool_id), bucketStart: Number(row.bucket_start) }));
+    if (dirty.length === 0) {
+      await client.query('COMMIT');
+      return 0;
+    }
     for (const key of affected(dirty)) await rebuild(client, key);
     await rebuildPoolVolume(client, dirty);
-    for (const row of dirty) await client.query(`DELETE FROM pool_candle_dirty_buckets
-      WHERE chain_id=$1 AND protocol=$2 AND pool_id=$3 AND bucket_start=$4`,
-    [row.chainId, row.protocol, row.poolId, row.bucketStart]);
+    await client.query(`DELETE FROM pool_candle_dirty_buckets d
+      USING unnest($1::int[], $2::text[], $3::text[], $4::int[]) AS k(chain_id, protocol, pool_id, bucket_start)
+      WHERE d.chain_id = k.chain_id AND d.protocol = k.protocol AND d.pool_id = k.pool_id AND d.bucket_start = k.bucket_start`,
+    [dirty.map((r) => r.chainId), dirty.map((r) => r.protocol), dirty.map((r) => r.poolId), dirty.map((r) => r.bucketStart)]);
     // Only recent buckets are live activity (a backfill re-dirties old ones by the thousand); NOTIFY arrives once this commit makes the candles readable.
     const recentAfter = Math.floor(Date.now() / 1000) - 2 * 60 * 60;
-    const pools = new Map(dirty.filter((row) => row.bucketStart >= recentAfter).map((row) => [`${row.chainId}:${row.protocol}:${row.poolId.toLowerCase()}`, row]));
-    for (const row of pools.values()) {
-      // The pool's currencies let the pages of the tokens it holds (their all-pools Volume and TVL) reload too.
-      const catalog = await client.query('SELECT currency0, currency1 FROM pool_catalog WHERE chain_id=$1 AND protocol=$2 AND pool_id=$3',
-        [row.chainId, row.protocol, row.poolId.toLowerCase()]);
-      const tokens = catalog.rows[0] ? [String(catalog.rows[0].currency0).toLowerCase(), String(catalog.rows[0].currency1).toLowerCase()] : [];
-      await client.query('SELECT pg_notify($1, $2)', ['launchpad_events',
-        JSON.stringify({ type: 'pool.changed', chainId: row.chainId, poolId: row.poolId.toLowerCase(), ...(tokens.length ? { poolTokens: tokens } : {}) })]);
+    const pools = [...new Map(dirty.filter((row) => row.bucketStart >= recentAfter).map((row) => [`${row.chainId}:${row.protocol}:${row.poolId.toLowerCase()}`, row])).values()];
+    if (pools.length > 0) {
+      const catalog = await client.query(`SELECT c.chain_id, c.protocol, c.pool_id, c.currency0, c.currency1
+        FROM pool_catalog c
+        JOIN unnest($1::int[], $2::text[], $3::text[]) AS k(chain_id, protocol, pool_id)
+          ON c.chain_id = k.chain_id AND c.protocol = k.protocol AND c.pool_id = k.pool_id`,
+      [pools.map((p) => p.chainId), pools.map((p) => p.protocol), pools.map((p) => p.poolId.toLowerCase())]);
+      const tokensByPool = new Map<string, string[]>();
+      for (const row of catalog.rows) {
+        tokensByPool.set(`${Number(row.chain_id)}:${String(row.protocol)}:${String(row.pool_id).toLowerCase()}`,
+          [String(row.currency0).toLowerCase(), String(row.currency1).toLowerCase()]);
+      }
+      for (const row of pools) {
+        const poolId = row.poolId.toLowerCase();
+        const tokens = tokensByPool.get(`${row.chainId}:${row.protocol}:${poolId}`) ?? [];
+        await client.query('SELECT pg_notify($1, $2)', ['launchpad_events',
+          JSON.stringify({ type: 'pool.changed', chainId: row.chainId, poolId, ...(tokens.length ? { poolTokens: tokens } : {}) })]);
+      }
     }
     await client.query('COMMIT');
     return dirty.length;

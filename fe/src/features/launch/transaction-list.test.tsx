@@ -151,7 +151,7 @@ describe('TransactionList', () => {
       tokenSymbol="DELTA" quoteAsset={quoteAsset} />);
     expect(screen.getByText('523.13')).toBeInTheDocument();
     expect(screen.getByText('<0.01')).toBeInTheDocument();
-    expect(screen.getByText('$<0.01')).toBeInTheDocument();
+    expect(screen.getByText('<$0.01')).toBeInTheDocument();
   });
 
   it('prefixes a priced USD value with $, without affecting the quote-amount column', () => {

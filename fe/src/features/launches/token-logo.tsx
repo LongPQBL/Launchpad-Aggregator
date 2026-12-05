@@ -2,6 +2,7 @@
 
 import Image from 'next/image';
 import { useState } from 'react';
+import { chainIcon, chainName } from '@/api/chains';
 import { resolveLogoUrl } from '@/api/ipfs';
 import { cn } from '@/lib/utils';
 
@@ -60,13 +61,15 @@ export function TokenLogo({ logoUri, symbol, chainId, size = 'default' }: TokenL
   const badgeSize = size === 'detail' ? 'h-[23px] w-[23px] group-data-[compact=true]:h-[17px] group-data-[compact=true]:w-[17px]' : size === 'large' ? 'h-5 w-5' : size === 'small' ? 'h-2.5 w-2.5' : size === 'transaction' ? 'h-3 w-3' : size === 'swap' ? 'h-3 w-3' : 'h-4 w-4';
   const badgeBorder = size === 'swap' ? 'border' : 'border-2';
 
+  const badgeIcon = chainId === undefined ? undefined : chainIcon(chainId);
+
   return (
     <span className={`relative inline-flex ${logoSize} shrink-0`}>
       <TokenImage logoUri={logoUri} symbol={symbol} className={`${logoSize} rounded-full`} />
-      {chainId === 4663 && (
+      {badgeIcon && chainId !== undefined && (
         <Image
-          src="/images/chains/robinhood-chain.png"
-          alt="Robinhood Chain"
+          src={badgeIcon}
+          alt={chainName(chainId)}
           aria-hidden="true"
           width={16}
           height={16}

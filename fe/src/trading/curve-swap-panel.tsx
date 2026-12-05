@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { type Address, formatUnits, zeroAddress } from 'viem';
 import { useAccount, useBalance, usePublicClient, useReadContract } from 'wagmi';
-import { robinhoodChain } from '@/wallet/config';
+import { chainName, DEFAULT_CHAIN_ID } from '@/api/chains';
 import { openWalletDialog } from '@/wallet/open-wallet-dialog';
 import { curveTradeAbi } from './curveAbi';
 import { erc20Abi } from './erc20Abi';
@@ -40,6 +40,8 @@ export interface CurveSwapPanelProps {
   quoteAsset: { address: Address; symbol: string | null; decimals: number };
   explorerBase: string | null;
   usdPrices?: UsdPrices;
+  chainId?: number;
+  targetChainName?: string;
 }
 
 interface PanelToken {
@@ -51,13 +53,15 @@ interface PanelToken {
 
 export function CurveSwapPanel({
   curveAddress, tokenAddress, tokenDecimals, tokenSymbol, tokenLogoUri, quoteAsset, explorerBase, usdPrices,
+  chainId: targetChainIdProp, targetChainName,
 }: CurveSwapPanelProps) {
+  const targetChainId = targetChainIdProp ?? DEFAULT_CHAIN_ID;
   // 'buy' = quote asset -> launched token (curve.buy); 'sell' = launched token -> quote (curve.sell).
   const [direction, setDirection] = useState<'buy' | 'sell'>('buy');
   const { address: account, chainId, isConnected } = useAccount();
   const { settings, update } = useTradeSettings();
   const isNativeQuote = quoteAsset.address === zeroAddress;
-  const isWrongChain = chainId !== robinhoodChain.id;
+  const isWrongChain = chainId !== targetChainId;
 
   const launched: PanelToken = { address: tokenAddress, symbol: tokenSymbol ?? null, decimals: tokenDecimals, logoUri: tokenLogoUri ?? null };
   // The launch detail does not carry a quote-asset logo today, so the selector shows a letter avatar.
@@ -65,69 +69,77 @@ export function CurveSwapPanel({
   const tokenIn = direction === 'buy' ? quoteTok : launched;
   const tokenOut = direction === 'buy' ? launched : quoteTok;
 
-  const client = usePublicClient({ chainId: robinhoodChain.id });
+  const client = usePublicClient({ chainId: targetChainId });
   // No dependence on the connected account: the reverse quote simulates as a synthetic account.
   const solve = useMemo(
     () => (client
-      ? makeCurveReverseSolve(client, { curveAddress, direction, tokenAddress, quoteAssetAddress: quoteAsset.address, isNativeQuote })
+      ? makeCurveReverseSolve(client, { curveAddress, direction, tokenAddress, quoteAssetAddress: quoteAsset.address, isNativeQuote, chainId: targetChainId })
       : null),
-    [client, curveAddress, direction, tokenAddress, quoteAsset.address, isNativeQuote],
+    [client, curveAddress, direction, tokenAddress, quoteAsset.address, isNativeQuote, targetChainId],
   );
   const amounts = useSwapAmounts({
     tokenInDecimals: tokenIn.decimals,
     tokenOutDecimals: tokenOut.decimals,
     solve,
-    solveKey: `curve:${curveAddress}:${direction}`,
+    solveKey: `${targetChainId}:curve:${curveAddress}:${direction}`,
   });
   const amountIn = amounts.amountIn;
 
-  // Balance of whatever is being sold: native ETH when buying with a native quote, otherwise an
+  // Balance of whatever is being sold: native coin when buying with a native quote, otherwise an
   // ERC20 balanceOf on the quote asset (buy) or the launched token (sell).
   const sellsNative = direction === 'buy' && isNativeQuote;
-  const nativeBalance = useBalance({ address: account, query: { enabled: sellsNative && Boolean(account) } });
+  const nativeBalance = useBalance({
+    address: account,
+    chainId: targetChainId,
+    query: { enabled: sellsNative && Boolean(account) },
+  });
   const { data: tokenInBalance } = useReadContract({
     address: tokenIn.address,
     abi: erc20Abi,
     functionName: 'balanceOf',
     args: account ? [account] : undefined,
+    chainId: targetChainId,
     query: { enabled: !sellsNative && Boolean(account) },
   });
-  const allowance = useTokenAllowance(sellsNative ? undefined : tokenIn.address, sellsNative ? undefined : curveAddress);
+  const allowance = useTokenAllowance(sellsNative ? undefined : tokenIn.address, sellsNative ? undefined : curveAddress, targetChainId);
+  const useWalletQuote = Boolean(account && !isWrongChain);
   const walletQuote = useCurveQuote({
-    curveAddress,
+    curveAddress: useWalletQuote ? curveAddress : undefined,
     direction,
     amountIn,
     recipient: account,
     nativeValue: sellsNative ? amountIn : undefined,
+    chainId: targetChainId,
   });
-  // No wallet: simulate as a synthetic funded account, so a visitor still sees what a trade would return.
+  // No wallet (or connected on another chain): simulate as a synthetic funded account on targetChainId.
   const syntheticQuote = useSyntheticCurveQuote({
-    curveAddress, direction, amountIn, tokenAddress, quoteAssetAddress: quoteAsset.address, isNativeQuote, enabled: !account,
+    curveAddress, direction, amountIn, tokenAddress, quoteAssetAddress: quoteAsset.address, isNativeQuote, enabled: !useWalletQuote, chainId: targetChainId,
   });
-  const quote = account ? walletQuote : syntheticQuote;
+  const quote = useWalletQuote ? walletQuote : syntheticQuote;
   // The curve holds the token reserve, so the transfer probe uses the amounts for this quote.
   const tokenWarning = useTokenFeeWarning([
     { ...launched, amount: tokenIn.address === launched.address ? amountIn : quote.outputAmount },
     { ...quoteTok, amount: tokenIn.address === quoteTok.address ? amountIn : quote.outputAmount },
-  ], curveAddress);
+  ], curveAddress, targetChainId);
   const probeIn = probeAmount(amountIn);
   const walletProbeQuote = useCurveQuote({
-    curveAddress,
+    curveAddress: useWalletQuote ? curveAddress : undefined,
     direction,
     amountIn: probeIn ?? 0n,
     recipient: account,
     nativeValue: sellsNative && probeIn !== null ? probeIn : undefined,
+    chainId: targetChainId,
   });
   const syntheticProbeQuote = useSyntheticCurveQuote({
-    curveAddress, direction, amountIn: probeIn ?? 0n, tokenAddress, quoteAssetAddress: quoteAsset.address, isNativeQuote, enabled: !account,
+    curveAddress, direction, amountIn: probeIn ?? 0n, tokenAddress, quoteAssetAddress: quoteAsset.address, isNativeQuote, enabled: !useWalletQuote, chainId: targetChainId,
   });
-  const probeQuote = account ? walletProbeQuote : syntheticProbeQuote;
+  const probeQuote = useWalletQuote ? walletProbeQuote : syntheticProbeQuote;
   // Price impact = how much worse this trade's rate is than a small (1%) probe quote's rate, which sits on the marginal price.
   const impact = describePriceImpact(priceImpactBps({ amountIn, output: quote.outputAmount, probeIn, probeOut: probeQuote.outputAmount }), 'curve');
   const impactAck = usePriceImpactAck(amountIn, impact.level);
-  const submission = useTradeSubmission();
-  const canBatch = useCanBatchCalls(settings.oneClickTradeOptIn);
-  const paymasterCapable = usePaymasterCapability();
+  const submission = useTradeSubmission(targetChainId);
+  const canBatch = useCanBatchCalls(settings.oneClickTradeOptIn, targetChainId);
+  const paymasterCapable = usePaymasterCapability(targetChainId);
   const isSubmitting = submission.status === 'pending' || submission.status === 'confirming';
 
   const sellBalance = isConnected ? (sellsNative ? nativeBalance.data?.value : tokenInBalance) : undefined;
@@ -146,7 +158,7 @@ export function CurveSwapPanel({
   }, [submission.status, allowance]);
 
   function submitTrade() {
-    if (amountIn === 0n || !account || quote.outputAmount === null) return;
+    if (isWrongChain || amountIn === 0n || !account || quote.outputAmount === null) return;
     // minTokensOut when buying, minQuoteOut when selling.
     const minOut = applySlippage(quote.outputAmount, settings.slippageBps, 'curve');
     const tradeCall = direction === 'buy'
@@ -176,7 +188,7 @@ export function CurveSwapPanel({
   const priceFor = (token: PanelToken) => usdPriceFor(usdPrices, token.address);
   const fixedSelector = (token: PanelToken, menuPlacement: 'above' | 'below' = 'below') => {
     const option = { key: token.address, symbol: token.symbol ?? '—', logoUri: token.logoUri };
-    return <TokenSelector options={[option]} selected={option} onSelect={() => {}} chainId={robinhoodChain.id} menuPlacement={menuPlacement} />;
+    return <TokenSelector options={[option]} selected={option} onSelect={() => {}} chainId={targetChainId} menuPlacement={menuPlacement} />;
   };
 
   return (
@@ -215,6 +227,8 @@ export function CurveSwapPanel({
             actionBlocked={impactAck.blocked}
             actionLabel="Swap"
             onAction={submitTrade}
+            targetChainId={targetChainId}
+            targetChainName={targetChainName ?? chainName(targetChainId)}
           />
           <TradeStatus status={submission.status} txHash={submission.txHash} errorMessage={submission.errorMessage} explorerBase={explorerBase} />
         </>}

@@ -55,7 +55,7 @@ export async function rebuildLaunchVolume(client: PoolClient, dirty: readonly La
           SELECT q.venue_kind, coalesce(sum(q.usd), 0) AS volume_usd, count(*)::int AS trade_count, (count(*) FILTER (WHERE q.usd IS NULL))::int AS unpriced_count
           FROM (
             SELECT v.kind AS venue_kind,
-              CASE WHEN r.answer_raw IS NULL OR l.quote_asset_decimals IS NULL OR t.timestamp - r.updated_at < 0
+              CASE WHEN r.answer_raw IS NULL OR r.answer_raw <= 0 OR l.quote_asset_decimals IS NULL OR t.timestamp - r.updated_at < 0
                      OR t.timestamp - r.updated_at > ${MAX_PRICE_AGE_SECONDS} THEN NULL
                    ELSE t.quote_amount_raw::numeric * r.answer_raw::numeric / power(10::numeric, l.quote_asset_decimals + r.decimals) END AS usd
             FROM trades t
@@ -115,9 +115,9 @@ export async function rebuildPoolVolume(client: PoolClient, dirty: readonly Pool
             sum(q.usd1) AS sum1, (count(*) FILTER (WHERE q.usd1 IS NULL))::int AS unpriced1
           FROM (
             SELECT
-              CASE WHEN r0.answer_raw IS NULL OR pt.timestamp - r0.updated_at < 0 OR pt.timestamp - r0.updated_at > ${MAX_PRICE_AGE_SECONDS} THEN NULL
+              CASE WHEN r0.answer_raw IS NULL OR r0.answer_raw <= 0 OR pt.timestamp - r0.updated_at < 0 OR pt.timestamp - r0.updated_at > ${MAX_PRICE_AGE_SECONDS} THEN NULL
                    ELSE abs(pt.amount0_raw::numeric) * r0.answer_raw::numeric / power(10::numeric, r0.decimals) END AS usd0,
-              CASE WHEN r1.answer_raw IS NULL OR pt.timestamp - r1.updated_at < 0 OR pt.timestamp - r1.updated_at > ${MAX_PRICE_AGE_SECONDS} THEN NULL
+              CASE WHEN r1.answer_raw IS NULL OR r1.answer_raw <= 0 OR pt.timestamp - r1.updated_at < 0 OR pt.timestamp - r1.updated_at > ${MAX_PRICE_AGE_SECONDS} THEN NULL
                    ELSE abs(pt.amount1_raw::numeric) * r1.answer_raw::numeric / power(10::numeric, r1.decimals) END AS usd1
             FROM pool_trades pt
             LEFT JOIN LATERAL (

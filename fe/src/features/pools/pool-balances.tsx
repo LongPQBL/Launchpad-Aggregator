@@ -2,18 +2,18 @@
 
 import { type Address, formatUnits, zeroAddress } from 'viem';
 import { useBalance, useReadContract } from 'wagmi';
+import { DEFAULT_CHAIN_ID } from '@/api/chains';
 import type { PoolSummary } from '@/api/client';
 import { erc20Abi } from '@/trading/erc20Abi';
-import { robinhoodChain } from '@/wallet/config';
 import { RollingText } from '@/components/percent-change';
 
 const compactAmount = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 2 });
 
-function useSideBalance(poolAddress: Address, token: { address: Address; decimals: number | null }, enabled: boolean) {
+function useSideBalance(chainId: number, poolAddress: Address, token: { address: Address; decimals: number | null }, enabled: boolean) {
   const isNative = token.address.toLowerCase() === zeroAddress;
-  const native = useBalance({ address: poolAddress, chainId: robinhoodChain.id, query: { enabled: enabled && isNative } });
+  const native = useBalance({ address: poolAddress, chainId, query: { enabled: enabled && isNative } });
   const erc20 = useReadContract({
-    address: token.address, abi: erc20Abi, functionName: 'balanceOf', args: [poolAddress], chainId: robinhoodChain.id,
+    address: token.address, abi: erc20Abi, functionName: 'balanceOf', args: [poolAddress], chainId,
     query: { enabled: enabled && !isNative },
   });
   const raw = isNative ? native.data?.value : erc20.data;
@@ -21,6 +21,7 @@ function useSideBalance(poolAddress: Address, token: { address: Address; decimal
 }
 
 export interface PoolBalancesProps {
+  chainId?: number;
   protocol: string;
   poolAddress: Address;
   displayed: { address: Address; symbol: string | null; decimals: number | null };
@@ -37,12 +38,12 @@ function amountFromRaw(raw: bigint | string, decimals: number | null): number | 
   } catch { return null; }
 }
 
-export function PoolBalances({ protocol, poolAddress, displayed, other, priceInQuote, poolBalances }: PoolBalancesProps) {
+export function PoolBalances({ chainId = DEFAULT_CHAIN_ID, protocol, poolAddress, displayed, other, priceInQuote, poolBalances }: PoolBalancesProps) {
   const decimalsKnown = displayed.decimals !== null && other.decimals !== null;
   // The API reads every pool type (V4 lens, V3 balances, V2 reserves); the browser reads a V3 / V2 pool itself only when the API had no answer.
   const enabled = protocol !== 'uniswap_v4' && decimalsKnown && !poolBalances;
-  const onchainDisplayedAmount = useSideBalance(poolAddress, displayed, enabled);
-  const onchainOtherAmount = useSideBalance(poolAddress, other, enabled);
+  const onchainDisplayedAmount = useSideBalance(chainId, poolAddress, displayed, enabled);
+  const onchainOtherAmount = useSideBalance(chainId, poolAddress, other, enabled);
 
   if (!decimalsKnown) {
     return <p className="text-sm text-muted-foreground">Pool balances unavailable: token decimals unknown</p>;

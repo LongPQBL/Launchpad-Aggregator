@@ -1,7 +1,7 @@
 'use client';
 
+import { chainName, DEFAULT_CHAIN_ID } from '@/api/chains';
 import { Button } from '@/components/ui/button';
-import { robinhoodChain } from '@/wallet/config';
 import { requestWalletNetworkSwitch } from '@/wallet/open-wallet-dialog';
 import { resolveTradeButton, type QuoteState } from './trade-button-state';
 
@@ -39,6 +39,7 @@ export interface ApproveOrActionButtonProps {
   // True while a severe price impact has not been acknowledged: the action stays visible but cannot be pressed.
   actionBlocked?: boolean;
   onAction: () => void;
+  targetChainId?: number;
   targetChainName?: string;
 }
 
@@ -51,7 +52,9 @@ export interface ApproveOrActionButtonProps {
 // paragraph for those same three conditions above this button.
 export function ApproveOrActionButton(props: ApproveOrActionButtonProps) {
   const { needsApproval, amountIn, approveAmount, isWrongChain, hasInsufficientBalance, tokenInSymbol, canBatchApprove,
-    quoteState, isConnected, balanceKnown, onConnect, isSubmitting, allowance, actionLabel, actionBlocked = false, onAction, targetChainName = 'Robinhood Chain' } = props;
+    quoteState, isConnected, balanceKnown, onConnect, isSubmitting, allowance, actionLabel, actionBlocked = false, onAction,
+    targetChainId = DEFAULT_CHAIN_ID, targetChainName } = props;
+  const resolvedChainName = targetChainName ?? chainName(targetChainId);
   const state = resolveTradeButton({ isConnected, isWrongChain, amountIn, quoteState, balanceKnown, hasInsufficientBalance,
     needsApproval, canBatchApprove: Boolean(canBatchApprove), tokenInSymbol });
   const approveError = allowance.approveError && (
@@ -63,7 +66,7 @@ export function ApproveOrActionButton(props: ApproveOrActionButtonProps) {
   }
   if (state.kind === 'switch-network') {
     return <Button type="button" className="h-14 rounded-[20px] cursor-pointer bg-brand text-base text-brand-foreground hover:bg-brand-hover"
-      onClick={() => requestWalletNetworkSwitch(robinhoodChain.id)}>Switch to {targetChainName}</Button>;
+      onClick={() => requestWalletNetworkSwitch(targetChainId)}>Switch to {resolvedChainName}</Button>;
   }
   if (state.kind === 'approve') {
     return (

@@ -44,32 +44,46 @@ export async function ensureEnvioReadIndexes(
   const created: string[] = [];
   const skippedMissingTables: string[] = [];
   if ((options.waitForEnvio ?? true) && !(await envioStorageReady(envioPool))) return { created, skippedMissingTables: [...tables] };
-  for (const table of tables) {
-    const { schema, name } = splitTable(table);
-    const exists = await envioPool.query('SELECT to_regclass($1) IS NOT NULL AS present', [`${quote(schema)}.${quote(name)}`]);
-    if (!exists.rows[0]?.present) { skippedMissingTables.push(table); continue; }
-    const columns = await envioPool.query(
-      `SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2`, [schema, name]);
-    const have = new Set(columns.rows.map((row: { column_name: string }) => row.column_name));
-    const wanted: Array<{ suffix: string; columns: string[] }> = [];
-    if (['chainId', 'blockNumber', 'logIndex', 'id'].every((column) => have.has(column))) {
-      wanted.push({ suffix: 'page', columns: ['chainId', 'blockNumber', 'logIndex', 'id'] });
+  // Use a dedicated connection with an extended statement_timeout so large CONCURRENTLY builds on Envio Cloud
+  // never get cancelled by the pool's 60s query timeout (leaving invalid indexes behind).
+  const client = await envioPool.connect();
+  try {
+    await client.query(`SET statement_timeout = '10min'`);
+    for (const table of tables) {
+      const { schema, name } = splitTable(table);
+      const exists = await client.query('SELECT to_regclass($1) IS NOT NULL AS present', [`${quote(schema)}.${quote(name)}`]);
+      if (!exists.rows[0]?.present) { skippedMissingTables.push(table); continue; }
+      const columns = await client.query(
+        `SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2`, [schema, name]);
+      const have = new Set(columns.rows.map((row: { column_name: string }) => row.column_name));
+      const wanted: Array<{ suffix: string; columns: string[] }> = [];
+      if (['chainId', 'blockNumber', 'logIndex', 'id'].every((column) => have.has(column))) {
+        wanted.push({ suffix: 'page', columns: ['chainId', 'blockNumber', 'logIndex', 'id'] });
+      }
+      if (['chainId', 'txHash', 'logIndex'].every((column) => have.has(column))) {
+        wanted.push({ suffix: 'tx', columns: ['chainId', 'txHash', 'logIndex'] });
+      }
+      if (['chainId', 'pairAddress', 'txHash', 'logIndex'].every((column) => have.has(column))) {
+        wanted.push({ suffix: 'pair_tx', columns: ['chainId', 'pairAddress', 'txHash', 'logIndex'] });
+      }
+      for (const { suffix, columns: indexColumns } of wanted) {
+        const indexName = `sync_${name.toLowerCase()}_${suffix}`;
+        // A build that was cancelled leaves an invalid index that IF NOT EXISTS would keep; drop it CONCURRENTLY so Envio writes are never blocked.
+        const state = await client.query(
+          `SELECT i.indisvalid FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE n.nspname = $1 AND c.relname = $2`, [schema, indexName]);
+        if (state.rows[0] && !state.rows[0].indisvalid) {
+          await client.query(`DROP INDEX CONCURRENTLY IF EXISTS ${quote(schema)}.${quote(indexName)}`);
+        }
+        if (state.rows[0]?.indisvalid) continue;
+        await client.query(
+          `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${quote(indexName)} ON ${quote(schema)}.${quote(name)} (${indexColumns.map(quote).join(', ')})`);
+        created.push(`${schema}.${indexName}`);
+      }
     }
-    if (['chainId', 'txHash', 'logIndex'].every((column) => have.has(column))) {
-      wanted.push({ suffix: 'tx', columns: ['chainId', 'txHash', 'logIndex'] });
-    }
-    for (const { suffix, columns: indexColumns } of wanted) {
-      const indexName = `sync_${name.toLowerCase()}_${suffix}`;
-      // A build that was cancelled leaves an invalid index that IF NOT EXISTS would keep; start over from a clean one.
-      const state = await envioPool.query(
-        `SELECT i.indisvalid FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid JOIN pg_namespace n ON n.oid = c.relnamespace
-         WHERE n.nspname = $1 AND c.relname = $2`, [schema, indexName]);
-      if (state.rows[0] && !state.rows[0].indisvalid) await envioPool.query(`DROP INDEX ${quote(schema)}.${quote(indexName)}`);
-      if (state.rows[0]?.indisvalid) continue;
-      await envioPool.query(
-        `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${quote(indexName)} ON ${quote(schema)}.${quote(name)} (${indexColumns.map(quote).join(', ')})`);
-      created.push(`${schema}.${indexName}`);
-    }
+  } finally {
+    await client.query('RESET statement_timeout').catch(() => undefined);
+    client.release();
   }
   return { created, skippedMissingTables };
 }

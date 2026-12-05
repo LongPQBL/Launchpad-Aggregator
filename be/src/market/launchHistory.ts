@@ -7,8 +7,10 @@ import { readCurrentPoolTvl } from '../pools/tvlCapture.js';
 
 import type { UsdPriceClient } from './usdPricing.js';
 import { pickPricedSide } from '../pools/history.js';
+import { sumUsdValues } from '../pools/valuation.js';
 
 function trimFractionZeros(value: string): string {
+  if (/[eE]/.test(value)) return value;
   return value.includes('.') ? value.replace(/\.?0+$/, '') : value;
 }
 
@@ -28,38 +30,51 @@ interface HoldingPool {
 
 // How many pools' queries run at once while building a token's history.
 const POOL_READ_CONCURRENCY = 8;
-// The latest bucket's TVL is read from the chain, one pool per read; 4 at a time made 167 pools take ~40 rounds.
-const CURRENT_TVL_BATCH = 16;
+// The latest bucket's TVL is read from the chain, one pool per read; 6 at a time balances latency and RPC 429 headroom.
+const CURRENT_TVL_BATCH = 6;
 
-async function loadSince(pool: Pool, chainId: number, protocol: string, poolId: string): Promise<number | null> {
-  const result = await pool.query(`SELECT
-      (SELECT min(t.timestamp) FROM pool_trades t WHERE t.chain_id = $1 AND t.protocol = $2 AND t.pool_id = $3) AS first_trade,
+/** Batch load earliest observed timestamp (first trade or first hourly TVL snapshot) for all pools in ONE SQL query. */
+async function loadSinceBatch(pool: Pool, chainId: number, pools: readonly { protocol: string; poolId: string }[]): Promise<Map<string, number | null>> {
+  const result = new Map<string, number | null>();
+  if (pools.length === 0) return result;
+  const queried = await pool.query(`SELECT k.protocol, k.pool_id,
+      (SELECT min(t.timestamp) FROM pool_trades t WHERE t.chain_id = $1 AND t.protocol = k.protocol AND t.pool_id = k.pool_id) AS first_trade,
       (SELECT extract(epoch FROM min(b.last_captured_at))::bigint FROM pool_tvl_buckets b
-        WHERE b.chain_id = $1 AND b.protocol = $2 AND b.pool_id = $3 AND b.interval_seconds = 3600) AS first_snapshot`, [chainId, protocol, poolId]);
-  const known = [result.rows[0]?.first_trade, result.rows[0]?.first_snapshot].filter((value) => value !== null && value !== undefined).map(Number);
-  return known.length === 0 ? null : Math.min(...known);
+        WHERE b.chain_id = $1 AND b.protocol = k.protocol AND b.pool_id = k.pool_id AND b.interval_seconds = 3600) AS first_snapshot
+    FROM unnest($2::text[], $3::text[]) AS k(protocol, pool_id)`,
+  [chainId, pools.map((p) => p.protocol), pools.map((p) => p.poolId)]);
+  for (const row of queried.rows) {
+    const known = [row.first_trade, row.first_snapshot].filter((value) => value !== null && value !== undefined).map(Number);
+    result.set(`${String(row.protocol)}:${String(row.pool_id)}`, known.length === 0 ? null : Math.min(...known));
+  }
+  return result;
 }
 
 /** Every verified pool holding the token plus the launch's official pools, even one the pool catalog does not list (its currencies are then unknown). */
 async function loadHoldingPools(pool: Pool, chainId: number, token: string): Promise<HoldingPool[]> {
-  const catalog = await pool.query(`SELECT c.protocol, c.pool_id, c.currency0, c.currency1, c.fee, c.tick_spacing, c.hooks, c.coverage_status,
-      EXISTS (SELECT 1 FROM venues ov WHERE ov.chain_id = c.chain_id AND ov.token_address = $2 AND ov.official = true
-        AND ov.kind IN ('v4_pool','v3_pool') AND lower(ov.ref) = c.pool_id) AS official
-    FROM pool_members m JOIN pool_catalog c ON c.chain_id = m.chain_id AND c.protocol = m.protocol AND c.pool_id = m.pool_id
-    WHERE m.chain_id = $1 AND m.token_address = $2 AND c.verified = true`, [chainId, token]);
-  const holding: HoldingPool[] = [];
-  for (const row of catalog.rows) {
-    holding.push({ protocol: String(row.protocol), poolId: String(row.pool_id), currency0: String(row.currency0), currency1: String(row.currency1),
-      fee: Number(row.fee), tickSpacing: Number(row.tick_spacing), hooks: String(row.hooks),
-      caughtUp: row.coverage_status === 'caught_up', official: Boolean(row.official), since: await loadSince(pool, chainId, String(row.protocol), String(row.pool_id)) });
-  }
-  const officialRows = await pool.query(`SELECT DISTINCT kind, lower(ref) AS ref FROM venues
-    WHERE chain_id = $1 AND token_address = $2 AND official = true AND kind IN ('v4_pool','v3_pool')`, [chainId, token]);
+  const [catalog, officialRows] = await Promise.all([
+    pool.query(`SELECT c.protocol, c.pool_id, c.currency0, c.currency1, c.fee, c.tick_spacing, c.hooks, c.coverage_status,
+        EXISTS (SELECT 1 FROM venues ov WHERE ov.chain_id = c.chain_id AND ov.token_address = $2 AND ov.official = true
+          AND ov.kind IN ('v4_pool','v3_pool') AND lower(ov.ref) = c.pool_id) AS official
+      FROM pool_members m JOIN pool_catalog c ON c.chain_id = m.chain_id AND c.protocol = m.protocol AND c.pool_id = m.pool_id
+      WHERE m.chain_id = $1 AND m.token_address = $2 AND c.verified = true`, [chainId, token]),
+    pool.query(`SELECT DISTINCT kind, lower(ref) AS ref FROM venues
+      WHERE chain_id = $1 AND token_address = $2 AND official = true AND kind IN ('v4_pool','v3_pool')`, [chainId, token]),
+  ]);
+  const holding: HoldingPool[] = catalog.rows.map((row) => ({
+    protocol: String(row.protocol), poolId: String(row.pool_id), currency0: String(row.currency0), currency1: String(row.currency1),
+    fee: Number(row.fee), tickSpacing: Number(row.tick_spacing), hooks: String(row.hooks),
+    caughtUp: row.coverage_status === 'caught_up', official: Boolean(row.official), since: null,
+  }));
   for (const row of officialRows.rows) {
     const protocol = row.kind === 'v4_pool' ? 'uniswap_v4' : 'uniswap_v3';
     if (holding.some((holder) => holder.protocol === protocol && holder.poolId === row.ref)) continue;
     holding.push({ protocol, poolId: String(row.ref), currency0: '', currency1: '', fee: null, tickSpacing: null, hooks: null,
-      caughtUp: true, official: true, since: await loadSince(pool, chainId, protocol, String(row.ref)) });
+      caughtUp: true, official: true, since: null });
+  }
+  const sinceByPool = await loadSinceBatch(pool, chainId, holding);
+  for (const holder of holding) {
+    holder.since = sinceByPool.get(`${holder.protocol}:${holder.poolId}`) ?? null;
   }
   return holding;
 }
@@ -114,7 +129,7 @@ export async function readLaunchHistory(pool: Pool, options: {
     if (liveStarts.length > 0) {
       const live = await pool.query(`WITH valued AS (
         SELECT d.bucket_start,
-          CASE WHEN r.answer_raw IS NULL OR l.quote_asset_decimals IS NULL OR t.timestamp - r.updated_at < 0
+          CASE WHEN r.answer_raw IS NULL OR r.answer_raw <= 0 OR l.quote_asset_decimals IS NULL OR t.timestamp - r.updated_at < 0
             OR t.timestamp - r.updated_at > 86400 THEN NULL
             ELSE t.quote_amount_raw::numeric * r.answer_raw::numeric / power(10::numeric, l.quote_asset_decimals + r.decimals) END AS usd
         FROM unnest($3::bigint[]) AS d(bucket_start)
@@ -141,7 +156,7 @@ export async function readLaunchHistory(pool: Pool, options: {
   let complete = options.complete && await isRollupBackfilled(pool, 'launch_volume') && pending.rowCount === 0;
   const tvlByBucket = new Map<number, string>();
   let allPools: { poolCount: number; unvaluedPools: number } | null = null;
-  const otherVolume = new Map<number, { tradeCount: number; usd: number | null }>();
+  const otherVolume = new Map<number, { tradeCount: number; usd: string | null }>();
 
   if (options.venueKind === undefined) {
     const holding = await loadHoldingPools(pool, options.chainId, token);
@@ -163,18 +178,18 @@ export async function readLaunchHistory(pool: Pool, options: {
     const others = valued.flatMap((holder) => (holder.side && !holder.official ? [{ ...holder, side: holder.side }] : []));
     if (others.length > 0 && !(await isRollupBackfilled(pool, 'pool_volume'))) complete = false;
     const volumeReads = await mapWithConcurrency(others, POOL_READ_CONCURRENCY, async (holder) => {
-      const perPool = new Map<number, { tradeCount: number; usd: number | null }>();
+      const perPool = new Map<number, { tradeCount: number; usd: string | null }>();
       const rows = await pool.query(`SELECT bucket_start::bigint AS bucket, trade_count, unpriced${holder.side.side} AS unpriced,
           (usd_scaled${holder.side.side} / power(10::numeric, $6::int))::text AS volume_usd
         FROM pool_volume_buckets b WHERE b.chain_id = $1 AND b.protocol = $2 AND b.pool_id = $3 AND b.interval_seconds = $4
-          AND b.bucket_start >= $5 AND b.bucket_start < ${last + step}
+          AND b.bucket_start >= $5 AND b.bucket_start < $7
           AND NOT EXISTS (SELECT 1 FROM pool_candle_dirty_buckets d WHERE d.chain_id=b.chain_id AND d.protocol=b.protocol
             AND d.pool_id=b.pool_id AND d.bucket_start >= b.bucket_start AND d.bucket_start < b.bucket_start + b.interval_seconds)`,
-      [options.chainId, holder.protocol, holder.poolId, step, first, holder.side.decimals]);
+      [options.chainId, holder.protocol, holder.poolId, step, first, holder.side.decimals, last + step]);
       for (const row of rows.rows) {
         const bucket = Number(row.bucket);
         perPool.set(bucket, { tradeCount: Number(row.trade_count),
-          usd: Number(row.unpriced) > 0 || row.volume_usd === null ? null : Number(row.volume_usd) });
+          usd: Number(row.unpriced) > 0 || row.volume_usd === null ? null : String(row.volume_usd) });
       }
       const dirtyStarts = (await pool.query(`SELECT bucket_start FROM (
         SELECT DISTINCT (bucket_start / $4::bigint) * $4::bigint AS bucket_start
@@ -188,7 +203,7 @@ export async function readLaunchHistory(pool: Pool, options: {
         const quoteAddress = holder.side.side === 0 ? holder.currency0 : holder.currency1;
         const live = await pool.query(`WITH valued AS (
           SELECT d.bucket_start,
-            CASE WHEN r.answer_raw IS NULL OR pt.timestamp-r.updated_at < 0 OR pt.timestamp-r.updated_at > 86400 THEN NULL
+            CASE WHEN r.answer_raw IS NULL OR r.answer_raw <= 0 OR pt.timestamp-r.updated_at < 0 OR pt.timestamp-r.updated_at > 86400 THEN NULL
               ELSE abs(pt.amount${holder.side.side}_raw::numeric) * r.answer_raw::numeric / power(10::numeric, r.decimals + $5::int) END AS usd
           FROM unnest($4::bigint[]) AS d(bucket_start)
           JOIN pool_trades pt ON pt.chain_id=$1 AND pt.protocol=$2 AND pt.pool_id=$3
@@ -201,9 +216,9 @@ export async function readLaunchHistory(pool: Pool, options: {
           (count(*) FILTER (WHERE usd IS NULL))::int AS unpriced FROM valued GROUP BY bucket_start`,
         [options.chainId, holder.protocol, holder.poolId, liveStarts, holder.side.decimals, step, quoteAddress]);
         for (const row of live.rows) perPool.set(Number(row.bucket_start), { tradeCount: Number(row.trade_count),
-          usd: Number(row.unpriced) > 0 ? null : Number(row.volume_usd) });
+          usd: Number(row.unpriced) > 0 ? null : String(row.volume_usd) });
         for (const bucket of liveStarts) if (!live.rows.some((row) => Number(row.bucket_start) === bucket)) {
-          perPool.set(bucket, { tradeCount: 0, usd: 0 });
+          perPool.set(bucket, { tradeCount: 0, usd: '0' });
         }
       }
       return { perPool, dirty: dirtyStarts.length > 0 };
@@ -213,9 +228,9 @@ export async function readLaunchHistory(pool: Pool, options: {
       const { perPool, dirty } = volumeReads[index]!;
       if (dirty) complete = false;
       for (const [bucket, value] of perPool) {
-        const total = otherVolume.get(bucket) ?? { tradeCount: 0, usd: 0 };
+        const total = otherVolume.get(bucket) ?? { tradeCount: 0, usd: '0' };
         total.tradeCount += value.tradeCount;
-        total.usd = total.usd === null || value.usd === null ? null : total.usd + value.usd;
+        total.usd = total.usd === null || value.usd === null ? null : sumUsdValues([total.usd, value.usd]);
         otherVolume.set(bucket, total);
       }
     });
@@ -233,33 +248,37 @@ export async function readLaunchHistory(pool: Pool, options: {
           ) x ORDER BY bucket, captured_at DESC`, [options.chainId, holder.protocol, holder.poolId, step, first, last + step]);
       return rows;
     });
-    const perPool: Array<{ since: number | null; values: Map<number, number> }> = valued.map((holder, index) => ({
-      since: holder.since, values: new Map(tvlReads[index]!.rows.map((row) => [Number(row.bucket), Number(row.tvl_usd)])),
+    const perPool: Array<{ since: number | null; values: Map<number, string> }> = valued.map((holder, index) => ({
+      since: holder.since, values: new Map(tvlReads[index]!.rows.map((row) => [Number(row.bucket), String(row.tvl_usd)])),
     }));
     for (let bucket = first; bucket <= last; bucket += step) {
       // A pool counts from the bucket in which it first shows signs of life; earlier buckets are not nulled by it.
       const counted = perPool.filter((entry) => entry.since !== null && entry.since < bucket + step);
       if (counted.length === 0 || counted.some((entry) => !entry.values.has(bucket))) continue;
-      tvlByBucket.set(bucket, trimFractionZeros(String(counted.reduce((sum, entry) => sum + entry.values.get(bucket)!, 0))));
+      tvlByBucket.set(bucket, trimFractionZeros(sumUsdValues(counted.map((entry) => entry.values.get(bucket)!))));
     }
     if (options.rpcClient && Math.abs(Math.floor(Date.now() / 1000) - options.asOf) <= 5 && holding.length > 0) {
-      let total = 0;
-      let available = unvalued === 0;
-      for (let index = 0; index < valued.length; index += CURRENT_TVL_BATCH) {
-        const current = await Promise.all(valued.slice(index, index + CURRENT_TVL_BATCH).map((holder) =>
-          holder.fee === null || holder.tickSpacing === null || holder.hooks === null ? Promise.resolve(null)
-            : readCurrentPoolTvl(pool, options.rpcClient!, {
+      const allReadable = unvalued === 0 && valued.every((h) => h.fee !== null && h.tickSpacing !== null && h.hooks !== null);
+      if (!allReadable) {
+        tvlByBucket.delete(last);
+      } else {
+        const liveTvls: string[] = [];
+        let available = true;
+        for (let index = 0; index < valued.length && available; index += CURRENT_TVL_BATCH) {
+          const current = await Promise.all(valued.slice(index, index + CURRENT_TVL_BATCH).map((holder) =>
+            readCurrentPoolTvl(pool, options.rpcClient!, {
               chain_id: options.chainId, protocol: holder.protocol as 'uniswap_v4' | 'uniswap_v3' | 'uniswap_v2',
               pool_id: holder.poolId, currency0: holder.currency0, currency1: holder.currency1,
-              fee: holder.fee, tick_spacing: holder.tickSpacing, hooks: holder.hooks,
+              fee: holder.fee!, tick_spacing: holder.tickSpacing!, hooks: holder.hooks!,
             }, options.asOf).catch(() => null)));
-        for (const value of current) {
-          if (value === null) available = false;
-          else total += Number(value.tvlUsd);
+          for (const value of current) {
+            if (value === null) { available = false; break; }
+            liveTvls.push(value.tvlUsd);
+          }
         }
+        if (available) tvlByBucket.set(last, trimFractionZeros(sumUsdValues(liveTvls)));
+        else tvlByBucket.delete(last);
       }
-      if (available && Number.isFinite(total)) tvlByBucket.set(last, trimFractionZeros(String(total)));
-      else tvlByBucket.delete(last);
     }
   }
 
@@ -270,9 +289,9 @@ export async function readLaunchHistory(pool: Pool, options: {
     const hasRows = official !== undefined || other !== undefined;
     let volumeUsd: string | null;
     if (!hasRows) volumeUsd = complete ? '0' : null;
-    else if ((official && official.volumeUsd === null) || (other && other.usd === null)) volumeUsd = null;
+    else if ((official && official.exact === null) || (other && other.usd === null)) volumeUsd = null;
     else if (!other) volumeUsd = official!.exact === null ? null : trimFractionZeros(official!.exact);
-    else volumeUsd = trimFractionZeros(String((official?.volumeUsd ?? 0) + (other.usd ?? 0)));
+    else volumeUsd = trimFractionZeros(sumUsdValues([...(official?.exact ? [official.exact] : []), ...(other.usd ? [other.usd] : [])]));
     items.push({ day: bucket, tradeCount: (official?.tradeCount ?? 0) + (other?.tradeCount ?? 0), volumeUsd, tvlUsd: tvlByBucket.get(bucket) ?? null });
   }
   return { items, complete, intervalSeconds: step, ...(allPools ?? {}) };

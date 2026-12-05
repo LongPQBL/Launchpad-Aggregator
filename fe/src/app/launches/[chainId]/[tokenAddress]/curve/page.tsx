@@ -26,6 +26,10 @@ export default async function CurveDetailPage({ params, searchParams }: CurveDet
   const chainId = parseChainId(chainIdParam);
   if (chainId === null || !isTokenAddress(tokenAddress)) notFound();
 
+  // Start curve-scoped transactions & history alongside detail/summary to avoid a full SSR waterfall.
+  const transactionsPromise = getLaunchTransactions(chainId, tokenAddress, { venue: 'curve' }).catch(() => null);
+  const historyPromise = getLaunchHistory(chainId, tokenAddress, chartRange, 'curve').catch(() => null);
+
   let detail;
   let summary;
   try {
@@ -44,9 +48,9 @@ export default async function CurveDetailPage({ params, searchParams }: CurveDet
   // While the launch is still on its curve every trade is a curve trade, so the launch-wide USD candles are the curve's own.
   const chartCurrency: 'quote' | 'usd' = summary.active ? 'usd' : 'quote';
   const [transactions, candles, history] = await Promise.all([
-    getLaunchTransactions(chainId, tokenAddress, { venue: 'curve' }).catch(() => null),
+    transactionsPromise,
     getLaunchCandles(chainId, tokenAddress, { currency: chartCurrency, range: chartRange, ...(chartCurrency === 'quote' ? { venue: 'curve' as const } : {}) }).catch(() => null),
-    getLaunchHistory(chainId, tokenAddress, chartRange, 'curve').catch(() => null),
+    historyPromise,
   ]);
 
   return (

@@ -4,6 +4,10 @@ import * as schema from './schema.js';
 
 export function createDatabase(connectionString: string) {
   const pool = new Pool({ connectionString });
+  // Node-postgres emits 'error' on idle client disconnects (NAT reset, PG failover); without a listener Node exits.
+  pool.on('error', (error) => {
+    console.error('App DB idle pool error (will reconnect):', error instanceof Error ? error.message : String(error));
+  });
   return { pool, db: drizzle(pool, { schema }) };
 }
 

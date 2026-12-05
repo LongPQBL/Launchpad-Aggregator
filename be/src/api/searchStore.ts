@@ -1,8 +1,9 @@
 import type { Pool } from 'pg';
-import type { UsdPriceClient } from '../market/usdPricing.js';
-import { readPoolStats } from '../pools/stats.js';
+import { resolveChainClient, type RpcClientProvider } from '../chains/clients.js';
+import { getChainConfig } from '../chains/registry.js';
+import { readPoolRollingVolume } from '../pools/stats.js';
 import { createTokenMetadataResolver } from '../pools/tokenMetadata.js';
-import { quoteFeedRegistry } from '../market/quoteFeedRegistry.js';
+import { getQuoteFeedRegistryForChain } from '../market/quoteFeedRegistry.js';
 import { readLaunchStats } from './launchStatsStore.js';
 import { ttlMemo } from './ttlMemo.js';
 import { launchCoverageSql, readSafeHead } from '../coverage/launchCoverageSql.js';
@@ -37,18 +38,34 @@ function escapeLike(value: string): string {
 const ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
 const POOL_ID_PATTERN = /^0x[0-9a-fA-F]{64}$/;
 
-export function createSearchStore(pool: Pool, rpcClient?: UsdPriceClient): SearchStore {
-  const resolver = rpcClient ? createTokenMetadataResolver(rpcClient, quoteFeedRegistry) : undefined;
-  const metadata = async (address: string, symbol: string | null, logoUri: string | null) => {
+export function createSearchStore(pool: Pool, rpcClient?: RpcClientProvider): SearchStore {
+  const clientFor = (chainId: number) => resolveChainClient(rpcClient, chainId);
+  const resolversByChain = new Map<number, ReturnType<typeof createTokenMetadataResolver>>();
+  const resolverFor = (chainId: number) => {
+    let resolver = resolversByChain.get(chainId);
+    if (!resolver) {
+      const client = clientFor(chainId);
+      if (!client) return undefined;
+      resolver = createTokenMetadataResolver(client, getQuoteFeedRegistryForChain(chainId));
+      resolversByChain.set(chainId, resolver);
+    }
+    return resolver;
+  };
+  const metadata = async (chainId: number, address: string, symbol: string | null, logoUri: string | null) => {
     if (symbol) return { symbol, logoUri };
-    if (!resolver) return { symbol: address === '0x0000000000000000000000000000000000000000' ? 'ETH' : null, logoUri };
+    const resolver = resolverFor(chainId);
+    if (!resolver) {
+      const nativeSymbol = getChainConfig(chainId)?.nativeSymbol ?? 'ETH';
+      return { symbol: address === '0x0000000000000000000000000000000000000000' ? nativeSymbol : null, logoUri };
+    }
     try { const resolved = await resolver.resolve(address); return { symbol: resolved.symbol, logoUri: logoUri ?? resolved.logoUri }; }
     catch { return { symbol: null, logoUri }; }
   };
+  // Read ONLY 24h rolling volume from DB rollups (no live RPC getPoolTVL/totalSupply/latestRoundData calls).
   const poolVolume = ttlMemo(async (_key: string, hit: SearchPoolHit) => {
     try {
-      return (await readPoolStats(pool, { chainId: hit.chainId, protocol: hit.protocol, poolId: hit.poolId },
-        hit.launchToken.address, Math.floor(Date.now() / 1000), { rpcClient })).volume24hUsd;
+      return await readPoolRollingVolume(pool, { chainId: hit.chainId, protocol: hit.protocol, poolId: hit.poolId },
+        { seconds: 86_400, end: Math.floor(Date.now() / 1000), rpcClient: clientFor(hit.chainId) });
     } catch { return null; }
   }, 30_000);
   return {
@@ -60,19 +77,29 @@ export function createSearchStore(pool: Pool, rpcClient?: UsdPriceClient): Searc
       const lowered = query.toLowerCase();
       const tokenAddress = ADDRESS_PATTERN.test(query) ? lowered : null;
       const poolId = ADDRESS_PATTERN.test(query) || POOL_ID_PATTERN.test(query) ? lowered : null;
-      const safeHead = await readSafeHead(pool);
+      const singleChainId = chainIds && chainIds.length === 1 ? chainIds[0]! : null;
+      const safeHead = singleChainId !== null ? await readSafeHead(pool, singleChainId) : null;
 
       // Exact symbol first, then prefix matches, then anything containing the text; newest first within a tier.
       const matchRank = `CASE WHEN lower(l.symbol) = $4 THEN 0 WHEN l.symbol ILIKE $3 OR l.name ILIKE $3 THEN 1 ELSE 2 END`;
       const launchMatch = `(l.name ILIKE $1 OR l.symbol ILIKE $1 OR l.token_address = $5)`;
 
-      const [tokens, pools] = await Promise.all([
-        pool.query(`SELECT l.chain_id, l.token_address, l.name, l.symbol, l.logo_uri, l.platform,
+      const tokenQuery = singleChainId !== null
+        ? pool.query(`SELECT l.chain_id, l.token_address, l.name, l.symbol, l.logo_uri, l.platform,
             ${launchCoverageSql(7)} AS coverage_complete FROM launches l
           WHERE ($8::boolean OR ${launchMatch}) AND ($6::integer[] IS NULL OR l.chain_id = ANY($6))
           ORDER BY CASE WHEN $8::boolean THEN 0 ELSE ${matchRank} END, l.launch_block DESC, l.chain_id, l.token_address
           LIMIT $2 OFFSET $9`,
-        [contains, limit, prefix, lowered, tokenAddress, chainIds ?? null, safeHead?.toString() ?? null, browsing, offset]),
+        [contains, limit, prefix, lowered, tokenAddress, chainIds ?? null, safeHead?.toString() ?? null, browsing, offset])
+        : pool.query(`SELECT l.chain_id, l.token_address, l.name, l.symbol, l.logo_uri, l.platform,
+            ${launchCoverageSql('per_chain')} AS coverage_complete FROM launches l
+          WHERE ($7::boolean OR ${launchMatch}) AND ($6::integer[] IS NULL OR l.chain_id = ANY($6))
+          ORDER BY CASE WHEN $7::boolean THEN 0 ELSE ${matchRank} END, l.launch_block DESC, l.chain_id, l.token_address
+          LIMIT $2 OFFSET $8`,
+        [contains, limit, prefix, lowered, tokenAddress, chainIds ?? null, browsing, offset]);
+
+      const [tokens, pools] = await Promise.all([
+        tokenQuery,
         pool.query(`SELECT * FROM (SELECT DISTINCT ON (pc.chain_id, pc.protocol, pc.pool_id)
             pc.chain_id, pc.protocol, pc.pool_id, pc.fee, pc.hooks, pc.currency0, pc.currency1, pc.block_number AS sort_block,
             l.token_address, l.name, l.symbol, l.logo_uri,
@@ -116,8 +143,8 @@ export function createSearchStore(pool: Pool, rpcClient?: UsdPriceClient): Searc
       }
       await Promise.all(poolHits.map(async (hit) => {
         const [currency0, currency1, volume] = await Promise.all([
-          metadata(hit.currency0, hit.currency0Symbol, hit.currency0LogoUri),
-          metadata(hit.currency1, hit.currency1Symbol, hit.currency1LogoUri),
+          metadata(hit.chainId, hit.currency0, hit.currency0Symbol, hit.currency0LogoUri),
+          metadata(hit.chainId, hit.currency1, hit.currency1Symbol, hit.currency1LogoUri),
           poolVolume(`${hit.chainId}:${hit.protocol}:${hit.poolId}`, hit),
         ]);
         hit.currency0Symbol = currency0.symbol ?? hit.currency0Symbol;

@@ -27,6 +27,15 @@ export async function earliestUnresolvedBlock(db: DbOrTx, chainId: number, strea
   return row?.blockNumber ?? null;
 }
 
+/** Distinct streams that currently have at least one due unresolved event — avoids 8 serial empty-table probes per tick. */
+export async function listDueUnresolvedStreams(db: DbOrTx, chainId: number, now: Date): Promise<Stream[]> {
+  const rows = await db.selectDistinct({ stream: unresolvedEvents.stream }).from(unresolvedEvents).where(and(
+    eq(unresolvedEvents.chainId, chainId),
+    or(isNull(unresolvedEvents.nextRetryAt), lte(unresolvedEvents.nextRetryAt, now)),
+  ));
+  return rows.map((row) => row.stream as Stream);
+}
+
 /** Due rows for one stream, oldest first. A single retry worker is assumed — no row locking. */
 export async function claimDueUnresolvedEvents(
   db: DbOrTx, chainId: number, stream: Stream, now: Date, limit: number,

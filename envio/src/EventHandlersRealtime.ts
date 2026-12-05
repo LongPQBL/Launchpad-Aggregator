@@ -1,10 +1,12 @@
 import { indexer } from "envio";
 
-// This no-seed realtime deployment replays launch/factory discovery history to rebuild
-// KnownLaunchToken/RelevantPool registries. It stores app rows and reads pool activity from
-// the captured current head block onward; earlier history is discovery-only.
-const HANDOFF_BLOCK = 111794110n;
-const isAtOrAfterHandoff = (blockNumber: bigint | number) => BigInt(blockNumber) >= HANDOFF_BLOCK;
+// Standalone realtime deployment (no external seed required):
+// - Sparse factory/pool creation & lifecycle events are stored from deployment start blocks so every
+//   existing Pons token, lifecycle phase (bonding curve vs graduated), and V2/V3/V4 pool exists before
+//   live trades arrive (zero orphaned realtime swaps).
+// - Heavy swap/trade/sync streams (PonsV3Pool, PonsV2Curve, UniswapV4PoolManagerRealtime,
+//   UniswapV3Pool, UniswapV2Pair) start at block 120,700,000 (~10M blocks behind live head) in
+//   envio/config.yaml and continue indexing live realtime without an end block.
 
 function knownLaunchTokenId(chainId: number, tokenAddress: string): string {
   return `${chainId}-${tokenAddress.toLowerCase()}`;
@@ -44,21 +46,19 @@ async function isIndexedLaunch(context: KnownLaunchTokenReader, chainId: number,
 indexer.onEvent(
   { contract: "PonsV1LegacyFactory", event: "TokenLaunched" },
   async ({ event, context }) => {
-    if (isAtOrAfterHandoff(event.block.number)) {
-      context.RawLaunch.set({
-        id: `${event.chainId}-${event.block.hash}-${event.transaction.hash}-${event.logIndex}`,
-        chainId: event.chainId,
-        tokenAddress: event.params.token.toLowerCase(),
-        deployerAddress: event.params.deployer.toLowerCase(),
-        pairTokenAddress: event.params.pairToken.toLowerCase(),
-        poolAddress: event.params.pool.toLowerCase(),
-        factoryAddress: event.srcAddress.toLowerCase(),
-        blockNumber: BigInt(event.block.number),
-        blockHash: event.block.hash,
-        txHash: event.transaction.hash,
-        logIndex: event.logIndex,
-      });
-    }
+    context.RawLaunch.set({
+      id: `${event.chainId}-${event.block.hash}-${event.transaction.hash}-${event.logIndex}`,
+      chainId: event.chainId,
+      tokenAddress: event.params.token.toLowerCase(),
+      deployerAddress: event.params.deployer.toLowerCase(),
+      pairTokenAddress: event.params.pairToken.toLowerCase(),
+      poolAddress: event.params.pool.toLowerCase(),
+      factoryAddress: event.srcAddress.toLowerCase(),
+      blockNumber: BigInt(event.block.number),
+      blockHash: event.block.hash,
+      txHash: event.transaction.hash,
+      logIndex: event.logIndex,
+    });
     context.KnownLaunchToken.set({
       id: knownLaunchTokenId(event.chainId, event.params.token),
       chainId: event.chainId,
@@ -81,21 +81,19 @@ indexer.contractRegister(
 indexer.onEvent(
   { contract: "PonsV1ActiveFactory", event: "TokenLaunched" },
   async ({ event, context }) => {
-    if (isAtOrAfterHandoff(event.block.number)) {
-      context.RawLaunch.set({
-        id: `${event.chainId}-${event.block.hash}-${event.transaction.hash}-${event.logIndex}`,
-        chainId: event.chainId,
-        tokenAddress: event.params.token.toLowerCase(),
-        deployerAddress: event.params.deployer.toLowerCase(),
-        pairTokenAddress: event.params.pairToken.toLowerCase(),
-        poolAddress: event.params.pool.toLowerCase(),
-        factoryAddress: event.srcAddress.toLowerCase(),
-        blockNumber: BigInt(event.block.number),
-        blockHash: event.block.hash,
-        txHash: event.transaction.hash,
-        logIndex: event.logIndex,
-      });
-    }
+    context.RawLaunch.set({
+      id: `${event.chainId}-${event.block.hash}-${event.transaction.hash}-${event.logIndex}`,
+      chainId: event.chainId,
+      tokenAddress: event.params.token.toLowerCase(),
+      deployerAddress: event.params.deployer.toLowerCase(),
+      pairTokenAddress: event.params.pairToken.toLowerCase(),
+      poolAddress: event.params.pool.toLowerCase(),
+      factoryAddress: event.srcAddress.toLowerCase(),
+      blockNumber: BigInt(event.block.number),
+      blockHash: event.block.hash,
+      txHash: event.transaction.hash,
+      logIndex: event.logIndex,
+    });
     context.KnownLaunchToken.set({
       id: knownLaunchTokenId(event.chainId, event.params.token),
       chainId: event.chainId,
@@ -137,20 +135,18 @@ indexer.onEvent(
 indexer.onEvent(
   { contract: "PonsV2Factory", event: "TokenLaunchedV2" },
   async ({ event, context }) => {
-    if (isAtOrAfterHandoff(event.block.number)) {
-      context.RawLaunchV2.set({
-        id: `${event.chainId}-${event.block.hash}-${event.transaction.hash}-${event.logIndex}`,
-        chainId: event.chainId,
-        tokenAddress: event.params.token.toLowerCase(),
-        curveAddress: event.params.curve.toLowerCase(),
-        deployerAddress: event.params.deployer.toLowerCase(),
-        pairTokenAddress: event.params.pairToken.toLowerCase(),
-        blockNumber: BigInt(event.block.number),
-        blockHash: event.block.hash,
-        txHash: event.transaction.hash,
-        logIndex: event.logIndex,
-      });
-    }
+    context.RawLaunchV2.set({
+      id: `${event.chainId}-${event.block.hash}-${event.transaction.hash}-${event.logIndex}`,
+      chainId: event.chainId,
+      tokenAddress: event.params.token.toLowerCase(),
+      curveAddress: event.params.curve.toLowerCase(),
+      deployerAddress: event.params.deployer.toLowerCase(),
+      pairTokenAddress: event.params.pairToken.toLowerCase(),
+      blockNumber: BigInt(event.block.number),
+      blockHash: event.block.hash,
+      txHash: event.transaction.hash,
+      logIndex: event.logIndex,
+    });
     context.KnownLaunchToken.set({
       id: knownLaunchTokenId(event.chainId, event.params.token),
       chainId: event.chainId,
@@ -162,7 +158,6 @@ indexer.onEvent(
 indexer.onEvent(
   { contract: "PonsV2Factory", event: "LaunchSwept" },
   async ({ event, context }) => {
-    if (!isAtOrAfterHandoff(event.block.number)) return;
     if (!await isIndexedLaunch(context, event.chainId, event.params.token)) return;
     context.RawLifecycleTransition.set({
       id: `${event.chainId}-${event.block.hash}-${event.transaction.hash}-${event.logIndex}`,
@@ -181,7 +176,6 @@ indexer.onEvent(
 indexer.onEvent(
   { contract: "PonsV2Factory", event: "PoolGraduated" },
   async ({ event, context }) => {
-    if (!isAtOrAfterHandoff(event.block.number)) return;
     if (!await isIndexedLaunch(context, event.chainId, event.params.token)) return;
     context.RawLifecycleTransition.set({
       id: `${event.chainId}-${event.block.hash}-${event.transaction.hash}-${event.logIndex}`,
@@ -200,7 +194,6 @@ indexer.onEvent(
 indexer.onEvent(
   { contract: "PonsV2Factory", event: "LaunchGraduationRescued" },
   async ({ event, context }) => {
-    if (!isAtOrAfterHandoff(event.block.number)) return;
     if (!await isIndexedLaunch(context, event.chainId, event.params.token)) return;
     context.RawLifecycleTransition.set({
       id: `${event.chainId}-${event.block.hash}-${event.transaction.hash}-${event.logIndex}`,
@@ -302,7 +295,6 @@ indexer.onEvent(
       chainId: event.chainId,
       poolId: event.params.id.toLowerCase(),
     });
-    if (!isAtOrAfterHandoff(event.block.number)) return;
     context.RawV4Initialize.set({
       id: `${event.chainId}-${event.block.hash}-${event.transaction.hash}-${event.logIndex}`,
       chainId: event.chainId,
@@ -366,7 +358,7 @@ indexer.onEvent({ contract: "UniswapV3Factory", event: "PoolCreated" }, async ({
     chainId: event.chainId,
     address: event.params.pool.toLowerCase(),
   });
-  if (isAtOrAfterHandoff(event.block.number)) context.RawV3PoolCreated.set({
+  context.RawV3PoolCreated.set({
     id: `${event.chainId}-${event.block.hash}-${event.transaction.hash}-${event.logIndex}`,
     chainId: event.chainId, factoryAddress: event.srcAddress.toLowerCase(),
     poolAddress: event.params.pool.toLowerCase(), token0: event.params.token0.toLowerCase(),
@@ -399,7 +391,7 @@ indexer.onEvent({ contract: "UniswapV2Factory", event: "PairCreated" }, async ({
     chainId: event.chainId,
     address: event.params.pair.toLowerCase(),
   });
-  if (isAtOrAfterHandoff(event.block.number)) context.RawV2PairCreated.set({
+  context.RawV2PairCreated.set({
     id: `${event.chainId}-${event.block.hash}-${event.transaction.hash}-${event.logIndex}`,
     chainId: event.chainId, factoryAddress: event.srcAddress.toLowerCase(),
     pairAddress: event.params.pair.toLowerCase(), token0: event.params.token0.toLowerCase(),

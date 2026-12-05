@@ -301,7 +301,7 @@ describe('LaunchDetail', () => {
     expect(terms.map((term) => term.textContent)).toEqual(['TVL', 'Market cap', 'FDV', '1 day volume', '52W High', '52W Low']);
     expect(terms[0]).toHaveClass('text-sm');
     expect(definitions[0]).toHaveClass('text-2xl');
-    expect(definitions.map((definition) => definition.textContent)).toEqual(['$1.2K', '$269.2', '$269.2', '$10.4', '$0.080', '$0.0010']);
+    expect(definitions.map((definition) => definition.textContent)).toEqual(['$1.2K', '$269.2', '$269.2', '$10.4', '$0.08', '$0.001']);
     const statLabels = terms.map((el) => el.textContent);
     expect(statLabels).toEqual(['TVL', 'Market cap', 'FDV', '1 day volume', '52W High', '52W Low']);
   });
@@ -479,7 +479,7 @@ describe('LaunchDetail', () => {
       />,
     );
 
-    expect(screen.getByTestId('official-price')).toHaveTextContent('$0.11');
+    expect(screen.getByTestId('official-price')).toHaveTextContent('$0.113');
     expect(screen.getByTestId('official-price')).toHaveClass('text-2xl');
   });
 
@@ -500,7 +500,7 @@ describe('LaunchDetail', () => {
     expect(screen.getByTestId('official-price')).toHaveTextContent('0.000000160 ROBIN');
 
     act(() => { handler({ seriesData: new Map() }); });
-    expect(screen.getByTestId('official-price')).toHaveTextContent('$0.11');
+    expect(screen.getByTestId('official-price')).toHaveTextContent('$0.113');
   });
 
   it('falls back to the quote-denominated price above the chart when priceUsd is unavailable', () => {

@@ -2,7 +2,7 @@
 
 import { useState, type ReactNode } from 'react';
 import type { CandlePage } from '@/api/client';
-import { formatPrice, formatUsd } from '@/api/format';
+import { formatPrice, formatUsdPrice } from '@/api/format';
 import { PercentChange, RollingText } from '@/components/percent-change';
 import type { ChartRangeId } from '@/features/chart/ranges';
 import { OfficialChart, type OfficialChartHoverPoint, type PriceChartStyle, type OfficialChartRange, type OfficialChartSource } from './official-chart';
@@ -27,6 +27,7 @@ export function OfficialPriceChart({
   coverageStatus,
   currency,
   range,
+  candlesRange,
   onSelectRange,
   tokenSymbol,
   source,
@@ -43,6 +44,7 @@ export function OfficialPriceChart({
   coverageStatus: string;
   currency: 'quote' | 'usd';
   range: ChartRangeId;
+  candlesRange?: ChartRangeId;
   onSelectRange?: (range: ChartRangeId) => void;
   tokenSymbol: string | null;
   source: OfficialChartSource;
@@ -56,11 +58,11 @@ export function OfficialPriceChart({
   const change = visibleRange === null ? null : rangeChangePercent(visibleRange.startClose, hover?.close ?? visibleRange.latestClose);
   const hoverText = hover === null
     ? null
-    : hover.currency === 'usd' ? formatUsd(String(hover.close), 2) : formatPrice(String(hover.close), quoteSymbol);
+    : hover.currency === 'usd' ? formatUsdPrice(String(hover.close)) : formatPrice(String(hover.close), quoteSymbol);
 
   return (
     <div>
-      <p data-testid="official-price" className="mb-2 text-2xl">
+      <p data-testid="official-price" className="mb-2 text-2xl tabular-nums">
         <RollingText text={hoverText ?? priceText} value={hover?.close ?? priceValue} />
         {hover === null && priceStale && <span className="ml-2 text-xs text-muted-foreground">(stale price)</span>}
         {change !== null && <span data-testid="official-price-change" className="ml-2 text-sm"><PercentChange value={change} /></span>}
@@ -74,6 +76,7 @@ export function OfficialPriceChart({
           coverageStatus={coverageStatus}
           currency={currency}
           range={range}
+          candlesRange={candlesRange}
           onSelectRange={onSelectRange}
           tokenSymbol={tokenSymbol}
           source={source}

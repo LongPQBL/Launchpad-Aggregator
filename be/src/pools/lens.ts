@@ -1,8 +1,7 @@
 import { parseAbi, type Address } from 'viem';
+import { DEFAULT_CHAIN_ID, getChainContracts } from '../chains/registry.js';
 import type { UsdPriceClient } from '../market/usdPricing.js';
 
-const POOL_MANAGER = '0x8366a39cc670b4001a1121b8f6a443a643e40951' as Address;
-const RESERVES_LENS = '0x0000001b173C3bbF3984D417d8614E3eed34865B' as Address;
 const LENS_GAS_LIMITS = [30_000_000n, 150_000_000n] as const;
 const lensAbi = parseAbi([
   'struct PoolKey { address currency0; address currency1; uint24 fee; int24 tickSpacing; address hooks; }',
@@ -31,19 +30,23 @@ function hasStandardAccounting(result: object): boolean {
   return noOwnFunds && (value.hookPermissions & LIQUIDITY_CHANGING_FLAGS) === 0;
 }
 
-export interface LensPoolKey { currency0: string; currency1: string; fee: number; tick_spacing: number; hooks: string }
+export interface LensPoolKey { chainId?: number; currency0: string; currency1: string; fee: number; tick_spacing: number; hooks: string }
 export interface LensSnapshot { blockNumber: bigint; coreAmount0: bigint; coreAmount1: bigint; sqrtPriceX96: bigint }
 
 /** Core reserves + spot price of a V4 pool from the reserves lens at `atBlock` (default: the current block); null if unavailable or invalid. */
 export async function readLensSnapshot(client: UsdPriceClient | undefined, catalog: LensPoolKey, atBlock?: bigint,
   onReadFailure?: () => void): Promise<LensSnapshot | null> {
   if (!client || (atBlock === undefined && !client.getBlockNumber)) return null;
+  const chainId = catalog.chainId ?? client.chain?.id ?? DEFAULT_CHAIN_ID;
+  if (client.chain !== undefined && client.chain.id !== chainId) return null;
+  const contracts = getChainContracts(chainId);
+  if (!contracts?.v4PoolManager || !contracts?.v4ReservesLens) return null;
   const blockNumber = atBlock ?? await client.getBlockNumber!().catch(() => { onReadFailure?.(); return null; });
   if (blockNumber === null) return null;
   // The lens walks the pool's initialized ticks, so a very fine tick spacing (1) can need far more than 30M gas.
   // Try the cheap limit first and retry once with a larger one; a pool that still reverts is unavailable.
   for (const gas of LENS_GAS_LIMITS) {
-    const snapshot = await readLensOnce(client, catalog, blockNumber, gas);
+    const snapshot = await readLensOnce(client, contracts.v4PoolManager, contracts.v4ReservesLens, catalog, blockNumber, gas);
     if (snapshot !== undefined) return snapshot;
   }
   onReadFailure?.();
@@ -51,10 +54,11 @@ export async function readLensSnapshot(client: UsdPriceClient | undefined, catal
 }
 
 /** undefined = the call itself failed (retry with more gas); null = it answered but the pool is not standard/valid. */
-async function readLensOnce(client: UsdPriceClient, catalog: LensPoolKey, blockNumber: bigint, gas: bigint): Promise<LensSnapshot | null | undefined> {
+async function readLensOnce(client: UsdPriceClient, poolManager: Address, reservesLens: Address, catalog: LensPoolKey,
+  blockNumber: bigint, gas: bigint): Promise<LensSnapshot | null | undefined> {
   try {
-    const result = await client.readContract({ address: RESERVES_LENS, abi: lensAbi, functionName: 'getPoolTVL',
-      args: [POOL_MANAGER, { currency0: catalog.currency0 as Address, currency1: catalog.currency1 as Address,
+    const result = await client.readContract({ address: reservesLens, abi: lensAbi, functionName: 'getPoolTVL',
+      args: [poolManager, { currency0: catalog.currency0 as Address, currency1: catalog.currency1 as Address,
         fee: catalog.fee, tickSpacing: catalog.tick_spacing, hooks: catalog.hooks as Address }],
       blockNumber, gas });
     if (!result || typeof result !== 'object' || !('coreAmount0' in result) || !('coreAmount1' in result)

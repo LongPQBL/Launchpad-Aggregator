@@ -1,11 +1,12 @@
 import { ChevronRight } from '@/components/chevron-right';
 import Link from 'next/link';
 import { chainExplorerBase, chainName } from '@/api/chains';
-import { displayName, displaySymbol, formatPrice, formatUsd, formatUsdCompact, tvlTooltip } from '@/api/format';
+import { launchpadDocsUrl, launchpadName } from '@/api/launchpads';
+import { displayName, displaySymbol, formatPrice, formatUsdCompact, formatUsdPrice, tvlTooltip } from '@/api/format';
 import { findActiveVenue, type CandlePage, type LaunchDetail as LaunchDetailData, type PoolHistory, type PoolPage, type PoolSummary, type TransactionPage } from '@/api/client';
 import { Card, CardContent, CardHeader } from '@/components/ui/card';
 import { Tabs } from '@/components/ui/tabs';
-import { launchpadName, LaunchpadIcon } from '@/features/launches/launchpad-icon';
+import { LaunchpadIcon } from '@/features/launches/launchpad-icon';
 import { TokenLogo } from '@/features/launches/token-logo';
 import { AboutSection } from './about-section';
 import { HeaderActions } from './header-actions';
@@ -51,7 +52,7 @@ export function LaunchDetail({ detail, transactions, candles, pools, v4Pool = nu
 
   // The USD price is the headline figure (matches the reference design); a launch whose USD oracle
   // isn't resolved yet falls back to the quote-denominated price rather than showing nothing.
-  const priceText = detail.priceUsd !== null ? formatUsd(detail.priceUsd, 2)
+  const priceText = detail.priceUsd !== null ? formatUsdPrice(detail.priceUsd)
     : detail.priceQuote !== null ? formatPrice(detail.priceQuote, detail.quoteAsset.symbol) : '—';
 
   const activeCurveVenue = detail.lifecycleStatus === 'trading'
@@ -68,17 +69,18 @@ export function LaunchDetail({ detail, transactions, candles, pools, v4Pool = nu
   // condition to add beyond effectiveToBlock — the curve-vs-V4 distinction already lives in
   // activeCurveVenue's own lifecycleStatus === 'trading' gate above.
   const activeV4Venue = findActiveVenue(detail.officialVenues, 'v4_pool');
-  const ponsPrimaryVenue = detail.platform !== 'pons' ? undefined
-    : activeCurveVenue ? {
-      kind: 'curve' as const,
-      chainId: detail.chainId,
-      token: { address: detail.tokenAddress, symbol: displaySymbol(detail.symbol), logoUri: detail.logoUri },
-      quoteSymbol: displaySymbol(detail.quoteAsset.symbol),
-      volume24hUsd: detail.officialVolume24hUsd,
-      launchTimestamp: detail.launchTimestamp === null ? null : Number(detail.launchTimestamp),
-    }
-      : activeV4Venue ? { kind: 'pool' as const, pool: v4Pool, poolId: activeV4Venue.ref, protocol: 'uniswap_v4' }
-        : activeV3Venue ? { kind: 'pool' as const, pool: null, poolId: activeV3Venue.ref, protocol: 'uniswap_v3' }
+  const docsUrl = launchpadDocsUrl(detail.platform);
+  const primaryVenue = activeCurveVenue ? {
+    kind: 'curve' as const,
+    chainId: detail.chainId,
+    platform: detail.platform,
+    token: { address: detail.tokenAddress, symbol: displaySymbol(detail.symbol), logoUri: detail.logoUri },
+    quoteSymbol: displaySymbol(detail.quoteAsset.symbol),
+    volume24hUsd: detail.officialVolume24hUsd,
+    launchTimestamp: detail.launchTimestamp === null ? null : Number(detail.launchTimestamp),
+  }
+    : activeV4Venue ? { kind: 'pool' as const, pool: v4Pool, poolId: activeV4Venue.ref, protocol: 'uniswap_v4', platform: detail.platform }
+      : activeV3Venue ? { kind: 'pool' as const, pool: null, poolId: activeV3Venue.ref, protocol: 'uniswap_v3', platform: detail.platform }
         : null;
 
   // V4SwapPanel's tokenA/tokenB props are a presentation default (which side starts as "being
@@ -113,12 +115,17 @@ export function LaunchDetail({ detail, transactions, candles, pools, v4Pool = nu
                 <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
                   <CopyableTokenAddress address={detail.tokenAddress} copyLabel="Copy header token address" addressClassName="!text-base" />
                   <p className="flex flex-wrap items-center gap-1 text-sm text-muted-foreground">
-                  {detail.platform === 'pons' ? (
-                    <a href="https://docs.ponsfamily.com/" target="_blank" rel="noreferrer noopener" className="inline-flex items-center gap-1">
+                  {docsUrl ? (
+                    <a href={docsUrl} target="_blank" rel="noreferrer noopener" className="inline-flex items-center gap-1">
                       <LaunchpadIcon platform={detail.platform} />
                       {launchpadName(detail.platform)}
                     </a>
-                  ) : <span>{launchpadName(detail.platform)}</span>}
+                  ) : (
+                    <span className="inline-flex items-center gap-1">
+                      <LaunchpadIcon platform={detail.platform} />
+                      {launchpadName(detail.platform)}
+                    </span>
+                  )}
                   <span>· {detail.protocolVersion} · {chainName(detail.chainId)}
                   </span>
                   </p>
@@ -150,7 +157,7 @@ export function LaunchDetail({ detail, transactions, candles, pools, v4Pool = nu
                 initialRange={chartRange}
                 tokenSymbol={detail.symbol}
                 source={{ launch: { chainId: detail.chainId, tokenAddress: detail.tokenAddress } }}
-                showCurrencyToggle={detail.platform !== 'pons'}
+                showCurrencyToggle={true}
               />
             </CardContent>
           </Card>
@@ -159,12 +166,12 @@ export function LaunchDetail({ detail, transactions, candles, pools, v4Pool = nu
             <section aria-label="Stats">
           <h2 className="text-2xl">Stats</h2>
           <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-4 sm:grid-cols-3">
-            {detail.tvlUnavailableReason === 'bonding_curve' ? null : <div title={tvlTooltip(detail)}><dt className="text-sm text-muted-foreground">TVL</dt><dd className="mt-0.5 text-2xl"><RollingText text={formatUsdCompact(detail.tvlUsd, 1)} value={detail.tvlUsd} flash /></dd></div>}
-            <div><dt className="text-sm text-muted-foreground">Market cap</dt><dd className="mt-0.5 text-2xl"><RollingText text={formatUsdCompact(detail.marketCapUsd, 1)} value={detail.marketCapUsd} flash /></dd></div>
-            <div><dt className="text-sm text-muted-foreground">FDV</dt><dd className="mt-0.5 text-2xl"><RollingText text={formatUsdCompact(detail.fdvUsd, 1)} value={detail.fdvUsd} flash /></dd></div>
-            <div><dt className="text-sm text-muted-foreground">1 day volume</dt><dd className="mt-0.5 text-2xl"><RollingText text={formatUsdCompact(detail.officialVolume24hUsd, 1)} value={detail.officialVolume24hUsd} flash /></dd></div>
-            <div><dt className="text-sm text-muted-foreground">52W High</dt><dd className="mt-0.5 text-2xl"><RollingText text={formatUsd(detail.week52HighUsd, 2)} value={detail.week52HighUsd} flash /></dd></div>
-            <div><dt className="text-sm text-muted-foreground">52W Low</dt><dd className="mt-0.5 text-2xl"><RollingText text={formatUsd(detail.week52LowUsd, 2)} value={detail.week52LowUsd} flash /></dd></div>
+            {detail.tvlUnavailableReason === 'bonding_curve' ? null : <div title={tvlTooltip(detail)}><dt className="text-sm text-muted-foreground">TVL</dt><dd className="mt-0.5 text-2xl tabular-nums"><RollingText text={formatUsdCompact(detail.tvlUsd, 1)} value={detail.tvlUsd} flash /></dd></div>}
+            <div><dt className="text-sm text-muted-foreground">Market cap</dt><dd className="mt-0.5 text-2xl tabular-nums"><RollingText text={formatUsdCompact(detail.marketCapUsd, 1)} value={detail.marketCapUsd} flash /></dd></div>
+            <div><dt className="text-sm text-muted-foreground">FDV</dt><dd className="mt-0.5 text-2xl tabular-nums"><RollingText text={formatUsdCompact(detail.fdvUsd, 1)} value={detail.fdvUsd} flash /></dd></div>
+            <div><dt className="text-sm text-muted-foreground">1 day volume</dt><dd className="mt-0.5 text-2xl tabular-nums"><RollingText text={formatUsdCompact(detail.officialVolume24hUsd, 1)} value={detail.officialVolume24hUsd} flash /></dd></div>
+            <div><dt className="text-sm text-muted-foreground">52W High</dt><dd className="mt-0.5 text-2xl tabular-nums"><RollingText text={formatUsdPrice(detail.week52HighUsd)} value={detail.week52HighUsd} flash /></dd></div>
+            <div><dt className="text-sm text-muted-foreground">52W Low</dt><dd className="mt-0.5 text-2xl tabular-nums"><RollingText text={formatUsdPrice(detail.week52LowUsd)} value={detail.week52LowUsd} flash /></dd></div>
               </dl>
             </section>
 
@@ -197,6 +204,8 @@ export function LaunchDetail({ detail, transactions, candles, pools, v4Pool = nu
               <Card className="border-0 bg-transparent">
                 <CardContent className="px-px pt-4">
                   <CurveSwapPanel
+                    chainId={detail.chainId}
+                    targetChainName={chainName(detail.chainId)}
                     curveAddress={activeCurveVenue.ref as `0x${string}`}
                     tokenAddress={detail.tokenAddress as `0x${string}`}
                     tokenDecimals={detail.tokenDecimals}
@@ -213,6 +222,8 @@ export function LaunchDetail({ detail, transactions, candles, pools, v4Pool = nu
               <Card className="border-0 bg-transparent">
                 <CardContent className="px-px pt-4">
                   <SwapPanel
+                    chainId={detail.chainId}
+                    targetChainName={chainName(detail.chainId)}
                     poolAddress={activeV3Venue.ref as `0x${string}`}
                     tokenA={{ address: detail.tokenAddress as `0x${string}`, symbol: displaySymbol(detail.symbol), decimals: detail.tokenDecimals, logoUri: detail.logoUri }}
                     tokenB={{ address: detail.quoteAsset.address as `0x${string}`, symbol: detail.quoteAsset.symbol, decimals: detail.quoteAsset.decimals, logoUri: null }}
@@ -226,6 +237,8 @@ export function LaunchDetail({ detail, transactions, candles, pools, v4Pool = nu
               <Card className="border-0 bg-transparent">
                 <CardContent className="px-px pt-4">
                   <V4SwapPanel
+                    chainId={detail.chainId}
+                    targetChainName={chainName(detail.chainId)}
                     poolKey={{ currency0: v4Pool.currency0 as `0x${string}`, currency1: v4Pool.currency1 as `0x${string}`,
                       fee: v4Pool.fee, tickSpacing: v4Pool.tickSpacing, hooks: v4Pool.hooks as `0x${string}` }}
                     tokenA={v4LaunchTokenIsCurrency0
@@ -275,7 +288,7 @@ export function LaunchDetail({ detail, transactions, candles, pools, v4Pool = nu
                 content: (
                       <PoolList page={pools ?? null} error={pools == null} tokenAddress={detail.tokenAddress} chainId={detail.chainId}
                     displayedToken={{ address: detail.tokenAddress, symbol: displaySymbol(detail.symbol), logoUri: detail.logoUri }}
-                    primaryVenue={ponsPrimaryVenue} />
+                    primaryVenue={primaryVenue} />
                 ),
               },
             ]}

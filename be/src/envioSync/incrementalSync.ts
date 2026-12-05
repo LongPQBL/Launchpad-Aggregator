@@ -5,7 +5,7 @@ import type { Database, DbOrTx } from '../db/client.js';
 import type { Launch, LifecycleStatus, Venue, VenueKind } from '../domain/types.js';
 import { launches, venues, trades, lifecycleTransitions, sources, launchCurveReserves } from '../db/schema.js';
 import { claimSyncCursor, advanceSyncCursor, STREAMS, type Stream, type Lane, type CursorPosition, type SyncCursor } from './incrementalCursor.js';
-import { readRawPage, readRawRowById, readRawRowByTxLog } from './incrementalPage.js';
+import { readRawPage, readRawRowById, readRawRowsByTxLogBatch } from './incrementalPage.js';
 import { claimDueUnresolvedEvents, earliestUnresolvedBlock, enqueueUnresolvedEvent, settleUnresolvedEvent } from './unresolvedEvents.js';
 import { notifyChanged, type ChangeNotification } from './notifyChanges.js';
 import { getPonsFactorySources, type FactorySource } from '../launchpads/pons/sourceRegistry.js';
@@ -420,6 +420,10 @@ async function applyV4Initialize(tx: DbOrTx, chainId: number, raw: Record<string
     id: venue.id, chainId: venue.chainId, tokenAddress: venue.tokenAddress, kind: venue.kind, ref: venue.ref,
     sourceId: venue.sourceId, sourceLogId: null, effectiveFromBlock: venue.effectiveFromBlock, official: venue.official,
   }).onConflictDoNothing();
+  // Persist the verified V4 pool fee and tickSpacing onto `launches` so TVL/lens reads have them directly
+  // without depending on `pool_catalog` having synced the same Initialize event first.
+  await tx.update(launches).set({ v4PoolFee: row.fee, v4TickSpacing: row.tickSpacing })
+    .where(and(eq(launches.chainId, chainId), eq(launches.tokenAddress, venue.tokenAddress)));
   changes.push({ kind: 'launch.changed', chainId, tokenAddress: venue.tokenAddress });
   return 'applied';
 }
@@ -466,7 +470,7 @@ export interface ApplyPageInput {
   limit: number;
   tables?: Partial<Record<Stream, string>>;
 }
-export interface ApplyPageResult { applied: number; unresolved: number; cursor: SyncCursor }
+export interface ApplyPageResult { applied: number; unresolved: number; skipped: number; cursor: SyncCursor }
 
 const TAIL_SEED_DEPTH = 500n;
 
@@ -495,11 +499,13 @@ export async function applyEnvioPage(envioPool: Pool, appDb: Database, input: Ap
   const changes: ChangeNotification[] = [];
   let applied = 0;
   let unresolved = 0;
+  let skipped = 0;
   await appDb.transaction(async (tx) => {
     openTradeScope(tx);
     for (const raw of page.rows) {
       const outcome = await applyRow(tx, input.chainId, input.stream, raw, newQuoteAssets, changes);
       if (outcome === 'applied') applied += 1;
+      else if (outcome === 'skipped') skipped += 1;
       else if (outcome === 'unresolved') {
         unresolved += 1;
         await enqueueUnresolvedEvent(tx, {
@@ -527,7 +533,7 @@ export async function applyEnvioPage(envioPool: Pool, appDb: Database, input: Ap
       .catch(() => { /* best-effort; a later launch sharing the same quote asset will enqueue again */ });
   }
   const next = await claimSyncCursor(appDb, key);
-  return { applied, unresolved, cursor: next };
+  return { applied, unresolved, skipped, cursor: next };
 }
 
 export function isBeforeIndexedWindow(blockNumber: unknown, indexedFrom: bigint | null = indexedFromBlockFromEnv()): boolean {
@@ -685,8 +691,15 @@ export async function readConfirmedSourceBlock(pool: Pool, chainId: number, stre
 // guards against ever moving a source backward across cycles.
 // Only a source whose completeness flips (confirmed crosses the head in either direction) changes any
 // launch's cached volume; routine progress without a flip does not enqueue recomputation.
-export async function advanceSourceCoverage(db: DbOrTx, idOrPrefix: { id: string } | { prefix: string }, confirmed: bigint, headBlock: bigint): Promise<void> {
-  const target = 'id' in idOrPrefix ? sql`id = ${idOrPrefix.id}` : sql`id LIKE ${idOrPrefix.prefix}`;
+export async function advanceSourceCoverage(
+  db: DbOrTx,
+  idOrPrefix: { id: string } | { prefix: string },
+  confirmed: bigint,
+  headBlock: bigint,
+  chainId?: number,
+): Promise<void> {
+  const idMatch = 'id' in idOrPrefix ? sql`id = ${idOrPrefix.id}` : sql`id LIKE ${idOrPrefix.prefix}`;
+  const target = chainId !== undefined ? sql`chain_id = ${chainId} AND ${idMatch}` : idMatch;
   const toleratedHead = (headBlock > COVERAGE_HEAD_TOLERANCE_BLOCKS
     ? headBlock - COVERAGE_HEAD_TOLERANCE_BLOCKS : 0n).toString();
   const confirmedText = confirmed.toString();
@@ -710,22 +723,56 @@ export async function advanceSourceCoverage(db: DbOrTx, idOrPrefix: { id: string
 }
 
 export async function syncSourceCoverage(appDb: Database, chainId: number, headBlock: bigint): Promise<void> {
-  const v1Confirmed = await confirmedSourceBlock(appDb, chainId, ['v1-launch', 'v1-swap'], 'history');
+  // Batch-read all history-lane cursors and earliest unresolved gaps once (2 queries instead of ~24 per 250ms tick).
+  const [cursorResult, gapResult] = await Promise.all([
+    appDb.$client.query(
+      `SELECT stream, processed_watermark FROM envio_sync_cursors WHERE chain_id = $1 AND lane = 'history' AND stream = ANY($2::text[])`,
+      [chainId, STREAM_ORDER],
+    ),
+    appDb.$client.query(
+      `SELECT stream, min(block_number) AS earliest FROM unresolved_events WHERE chain_id = $1 AND stream = ANY($2::text[]) GROUP BY stream`,
+      [chainId, STREAM_ORDER],
+    ),
+  ]);
+  const watermarkByStream = new Map<string, bigint>();
+  for (const row of cursorResult.rows as { stream: string; processed_watermark: string | null }[]) {
+    if (row.processed_watermark !== null) watermarkByStream.set(row.stream, BigInt(row.processed_watermark));
+  }
+  const gapByStream = new Map<string, bigint>();
+  for (const row of gapResult.rows as { stream: string; earliest: string }[]) {
+    gapByStream.set(row.stream, BigInt(row.earliest));
+  }
+  const confirmedFor = (streams: readonly Stream[]): bigint | null => {
+    let min: bigint | null = null;
+    for (const stream of streams) {
+      const wm = watermarkByStream.get(stream);
+      if (wm === undefined) return null;
+      const gap = gapByStream.get(stream);
+      let confirmed = gap !== undefined && gap - 1n < wm ? gap - 1n : wm;
+      if (confirmed < 0n) confirmed = 0n;
+      if (min === null || confirmed < min) min = confirmed;
+    }
+    return min;
+  };
+  const v1Confirmed = confirmedFor(['v1-launch', 'v1-swap']);
   if (v1Confirmed !== null) {
     for (const factory of v1Factories) {
+      if (factory.chainId !== chainId) continue;
       for (const id of [factory.id, `${factory.id}-trades`]) {
-        await advanceSourceCoverage(appDb, { id }, v1Confirmed, headBlock);
+        await advanceSourceCoverage(appDb, { id }, v1Confirmed, headBlock, chainId);
       }
     }
   }
-  const v2LaunchConfirmed = await confirmedSourceBlock(appDb, chainId, ['v2-launch'], 'history');
-  if (v2LaunchConfirmed !== null) await advanceSourceCoverage(appDb, { id: v2Factory.id }, v2LaunchConfirmed, headBlock);
-  const v2TradeConfirmed = await confirmedSourceBlock(appDb, chainId, ['v2-launch', 'v2-curve', 'v2-buyback'], 'history');
-  if (v2TradeConfirmed !== null) await advanceSourceCoverage(appDb, { id: 'pons-v2-curve' }, v2TradeConfirmed, headBlock);
-  const v2LifecycleConfirmed = await confirmedSourceBlock(appDb, chainId, ['v2-launch', 'v2-lifecycle'], 'history');
-  if (v2LifecycleConfirmed !== null) await advanceSourceCoverage(appDb, { id: 'pons-v2-lifecycle' }, v2LifecycleConfirmed, headBlock);
-  const v4Confirmed = await confirmedSourceBlock(appDb, chainId, ['v2-launch', 'v2-lifecycle', 'v4-initialize', 'v4-swap'], 'history');
-  if (v4Confirmed !== null) await advanceSourceCoverage(appDb, { prefix: 'pons-v2-v4:%' }, v4Confirmed, headBlock);
+  if (v2Factory.chainId === chainId) {
+    const v2LaunchConfirmed = confirmedFor(['v2-launch']);
+    if (v2LaunchConfirmed !== null) await advanceSourceCoverage(appDb, { id: v2Factory.id }, v2LaunchConfirmed, headBlock, chainId);
+    const v2TradeConfirmed = confirmedFor(['v2-launch', 'v2-curve', 'v2-buyback']);
+    if (v2TradeConfirmed !== null) await advanceSourceCoverage(appDb, { id: 'pons-v2-curve' }, v2TradeConfirmed, headBlock, chainId);
+    const v2LifecycleConfirmed = confirmedFor(['v2-launch', 'v2-lifecycle']);
+    if (v2LifecycleConfirmed !== null) await advanceSourceCoverage(appDb, { id: 'pons-v2-lifecycle' }, v2LifecycleConfirmed, headBlock, chainId);
+    const v4Confirmed = confirmedFor(['v2-launch', 'v2-lifecycle', 'v4-initialize', 'v4-swap']);
+    if (v4Confirmed !== null) await advanceSourceCoverage(appDb, { prefix: 'pons-v2-v4:%' }, v4Confirmed, headBlock, chainId);
+  }
 }
 
 // V1/V4 swap prices (sourceEvent 'Swap') are left null only because the launch's decimals were
@@ -745,33 +792,61 @@ export async function repriceNullPricedTrades(
     .innerJoin(venues, eq(trades.venueId, venues.id))
     .where(and(eq(trades.chainId, launch.chainId), eq(trades.tokenAddress, launch.tokenAddress.toLowerCase()),
       eq(trades.sourceEvent, 'Swap'), isNull(trades.priceNumeratorRaw)));
+  if (rows.length === 0) return 0;
   const tokenIsBase = launch.tokenAddress.toLowerCase() < launch.quoteAsset.address.toLowerCase();
   const q192 = 2n ** 192n;
   const decimalScale = 10n ** BigInt(launch.tokenDecimals);
   const quoteScale = 10n ** BigInt(launch.quoteAsset.decimals);
-  let repriced = 0;
+  // Batch-read Envio raw swaps per table (1 query per venue type instead of N+1).
+  const byTable = new Map<string, { txHash: string; logIndex: number }[]>();
   for (const { trade, venueKind } of rows) {
     const table = venueKind === 'v3_pool' ? tableByStream['v1-swap'] : tableByStream['v4-swap'];
-    const raw = await readRawRowByTxLog(envioPool, table, launch.chainId, trade.txHash, trade.logIndex);
+    const list = byTable.get(table) ?? [];
+    list.push({ txHash: trade.txHash, logIndex: trade.logIndex });
+    byTable.set(table, list);
+  }
+  const REPRICE_CHUNK = 2_000;
+  const rawByKey = new Map<string, Record<string, unknown>>();
+  await Promise.all([...byTable.entries()].map(async ([table, keys]) => {
+    for (let i = 0; i < keys.length; i += REPRICE_CHUNK) {
+      const batch = await readRawRowsByTxLogBatch(envioPool, table, launch.chainId, keys.slice(i, i + REPRICE_CHUNK));
+      for (const [k, v] of batch) rawByKey.set(k, v);
+    }
+  }));
+  const updates: { txHash: string; logIndex: number; num: string; den: string }[] = [];
+  for (const { trade } of rows) {
+    const raw = rawByKey.get(`${trade.txHash.toLowerCase()}:${trade.logIndex}`);
     if (!raw) continue; // a reorg replaced/removed the raw row since this trade was recorded
     const sqrtPriceX96 = BigInt(String(raw.sqrtPriceX96));
     if (sqrtPriceX96 === 0n) continue;
     const sqrtSquared = sqrtPriceX96 * sqrtPriceX96;
     const priceNumeratorRaw = tokenIsBase ? sqrtSquared * decimalScale : q192 * decimalScale;
     const priceDenominatorRaw = tokenIsBase ? q192 * quoteScale : sqrtSquared * quoteScale;
-    const updated = await db.update(trades).set({
-      priceNumeratorRaw: priceNumeratorRaw.toString(), priceDenominatorRaw: priceDenominatorRaw.toString(),
-    }).where(and(eq(trades.chainId, launch.chainId), eq(trades.txHash, trade.txHash), eq(trades.logIndex, trade.logIndex)))
-      .returning({ txHash: trades.txHash });
-    if (updated.length) repriced += 1;
+    updates.push({ txHash: trade.txHash, logIndex: trade.logIndex, num: priceNumeratorRaw.toString(), den: priceDenominatorRaw.toString() });
   }
-  return repriced;
+  if (updates.length === 0) return 0;
+  // Chunked unnest UPDATE (<= 8,001 bind params per 2,000-row chunk, well under PostgreSQL's 65,535 param ceiling).
+  let totalUpdated = 0;
+  for (let i = 0; i < updates.length; i += REPRICE_CHUNK) {
+    const chunk = updates.slice(i, i + REPRICE_CHUNK);
+    const updated = await db.execute(sql`UPDATE trades t
+      SET price_numerator_raw = u.num, price_denominator_raw = u.den
+      FROM unnest(
+        ${sql`ARRAY[${sql.join(chunk.map((u) => sql`${u.txHash}`), sql`, `)}]::text[]`},
+        ${sql`ARRAY[${sql.join(chunk.map((u) => sql`${u.logIndex}`), sql`, `)}]::int[]`},
+        ${sql`ARRAY[${sql.join(chunk.map((u) => sql`${u.num}`), sql`, `)}]::text[]`},
+        ${sql`ARRAY[${sql.join(chunk.map((u) => sql`${u.den}`), sql`, `)}]::text[]`}
+      ) AS u(tx_hash, log_index, num, den)
+      WHERE t.chain_id = ${launch.chainId} AND t.tx_hash = u.tx_hash AND t.log_index = u.log_index`);
+    totalUpdated += Number((updated as { rowCount?: number }).rowCount ?? chunk.length);
+  }
+  return totalUpdated;
 }
 
 export interface SyncReport {
   lane: Lane;
   fence: bigint;
-  results: Partial<Record<Stream, { applied: number; unresolved: number }>>;
+  results: Partial<Record<Stream, { applied: number; unresolved: number; skipped?: number }>>;
 }
 export interface RunPassInput {
   chainId: number;
@@ -788,7 +863,7 @@ async function runPass(lane: Lane, input: RunPassInput): Promise<SyncReport> {
     const result = await applyEnvioPage(input.envioPool, input.appDb, {
       chainId: input.chainId, stream, lane, fence: input.fence, limit: input.limit, tables: input.tables,
     });
-    results[stream] = { applied: result.applied, unresolved: result.unresolved };
+    results[stream] = { applied: result.applied, unresolved: result.unresolved, skipped: result.skipped };
   }
   return { lane, fence: input.fence, results };
 }

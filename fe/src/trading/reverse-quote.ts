@@ -1,4 +1,6 @@
 import { decodeFunctionResult, encodeFunctionData, type Address, type StateOverride } from 'viem';
+import { DEFAULT_CHAIN_ID } from '@/api/chains';
+import { getChainTradingContracts } from './chain-contracts';
 import { curveTradeAbi } from './curveAbi';
 import { guessBuyInput, guessSellInput, readCurveState } from './curve-guess';
 import {
@@ -8,8 +10,8 @@ import { isNoAnswerError } from './rpc-errors';
 import { solveInputForOutput, type QuoteFn } from './solve-input-for-output';
 import { v2PairAbi } from './v2PairAbi';
 import { v2AmountIn } from './v2-math';
-import { V3_QUOTER_ADDRESS, v3QuoterAbi } from './v3QuoterAbi';
-import { V4_QUOTER_ADDRESS, v4QuoterAbi } from './v4QuoterAbi';
+import { v3QuoterAbi } from './v3QuoterAbi';
+import { v4QuoterAbi } from './v4QuoterAbi';
 import type { V4PoolKey } from './v4SwapEncoding';
 
 // "Given the amount I want to receive, what exact-input amount do I need to send?" — one function
@@ -30,20 +32,21 @@ async function callOrNull(run: () => Promise<bigint | null>): Promise<bigint | n
   }
 }
 
-// V3: the deployed QuoterV2 has a real exact-output quote (verified live on chain 4663), so this
-// is a single call and no search.
+// V3: QuoterV2 exposes a real exact-output quote, so this is a single call and no search.
 export function makeV3ReverseSolve(
   client: CallClient,
-  { tokenIn, tokenOut, fee }: { tokenIn: Address; tokenOut: Address; fee: number },
+  { tokenIn, tokenOut, fee, chainId }: { tokenIn: Address; tokenOut: Address; fee: number; chainId?: number },
 ): ReverseSolve {
+  const quoter = getChainTradingContracts(chainId ?? client.chain?.id ?? DEFAULT_CHAIN_ID)?.v3Quoter;
   return async (targetOut) => {
+    if (!quoter) return null;
     const data = encodeFunctionData({
       abi: v3QuoterAbi,
       functionName: 'quoteExactOutputSingle',
       args: [{ tokenIn, tokenOut, amount: targetOut, fee, sqrtPriceLimitX96: 0n }],
     });
     return callOrNull(async () => {
-      const { data: out } = await client.call({ to: V3_QUOTER_ADDRESS, data });
+      const { data: out } = await client.call({ to: quoter, data });
       if (!out) return null;
       return decodeFunctionResult({ abi: v3QuoterAbi, functionName: 'quoteExactOutputSingle', data: out })[0];
     });
@@ -73,9 +76,11 @@ const MAX_UINT128 = (1n << 128n) - 1n;
 // V4: the deployed quoter exposes only exact-input (quoteExactInputSingle), so invert it.
 export function makeV4ReverseSolve(
   client: CallClient,
-  { poolKey, zeroForOne }: { poolKey: V4PoolKey; zeroForOne: boolean },
+  { poolKey, zeroForOne, chainId }: { poolKey: V4PoolKey; zeroForOne: boolean; chainId?: number },
 ): ReverseSolve {
+  const quoter = getChainTradingContracts(chainId ?? client.chain?.id ?? DEFAULT_CHAIN_ID)?.v4Quoter;
   const quote: QuoteFn = async (amountIn) => {
+    if (!quoter) return null;
     return callOrNull(async () => {
       // exactAmount is a uint128; a search probe above that range simply has no quote.
       if (amountIn > MAX_UINT128) return null;
@@ -84,7 +89,7 @@ export function makeV4ReverseSolve(
         functionName: 'quoteExactInputSingle',
         args: [{ poolKey, zeroForOne, exactAmount: amountIn, hookData: '0x' }],
       });
-      const { data: out } = await client.call({ to: V4_QUOTER_ADDRESS, data });
+      const { data: out } = await client.call({ to: quoter, data });
       if (!out) return null;
       return decodeFunctionResult({ abi: v4QuoterAbi, functionName: 'quoteExactInputSingle', data: out })[0];
     });
@@ -98,6 +103,7 @@ export interface CurveReverseParams {
   tokenAddress: Address; // the launched token
   quoteAssetAddress: Address; // ignored when isNativeQuote
   isNativeQuote: boolean;
+  chainId?: number;
 }
 
 // Curve: no quote or exact-output view exists, so invert the real buy()/sell() simulation — it
@@ -109,10 +115,10 @@ export interface CurveReverseParams {
 // The state override a curve simulation needs so the synthetic account can trade: native balance for a native-quoted buy, otherwise the spent
 // token's balance and the curve allowance. null = the token's storage layout could not be found, so there is no answer.
 async function curveSimulationOverride(client: CallClient, params: CurveReverseParams): Promise<StateOverride | null> {
-  const { curveAddress, direction, tokenAddress, quoteAssetAddress, isNativeQuote } = params;
+  const { curveAddress, direction, tokenAddress, quoteAssetAddress, isNativeQuote, chainId } = params;
   if (direction === 'buy' && isNativeQuote) return nativeBalanceOverride(SIMULATION_ACCOUNT);
   const spentToken = direction === 'buy' ? quoteAssetAddress : tokenAddress;
-  const layouts = await discoverErc20Layouts(client, spentToken);
+  const layouts = await discoverErc20Layouts(client, spentToken, chainId);
   return spendStateOverride({ layouts, token: spentToken, owner: SIMULATION_ACCOUNT, spender: curveAddress });
 }
 

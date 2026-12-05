@@ -211,5 +211,5 @@ export function PoolChartPanel({ pool, candles, history, coverageStatus, quoteSy
     matches: (payload: SseEventPayload) => payload.chainId === pool.chainId && payload.poolId === pool.poolId.toLowerCase() };
   return <ChartTypePanel loadHistory={loadHistory} history={history} showTvl initialRange={initialRange} extra={extra} live={live}
     price={candles ? ({ tabs, range, onSelectRange, chartStyle }) => <PoolChart pool={pool} candles={candles} coverageStatus={coverageStatus} quoteSymbol={quoteSymbol} tokenSymbol={tokenSymbol}
-      range={range} onSelectRange={onSelectRange} trailing={tabs} chartStyle={chartStyle} /> : null} />;
+      range={range} candlesRange={initialRange} onSelectRange={onSelectRange} trailing={tabs} chartStyle={chartStyle} /> : null} />;
 }

@@ -1,4 +1,5 @@
 import type { Pool } from 'pg';
+import { isRollupBackfilled } from '../charts/rollupState.js';
 
 const DAY = 86400;
 const MINUTE = 60;
@@ -37,17 +38,30 @@ export async function read52WeekHighLowFromCandles(
   return { high: result.rows[0]?.high ?? null, low: result.rows[0]?.low ?? null, complete: true };
 }
 
-// The 52-week range in USD, from the daily USD candles (each priced at the oracle rate of its own time). A day with an unpriced trade
-// makes the range incomplete, and no daily candle at all means there is nothing to report: neither case becomes a number.
+// The 52-week range in USD, from the daily USD candles (each priced at the oracle rate of its own time). A day with an unpriced trade,
+// an incomplete historical USD candle backfill, or a pending dirty minute in the window makes the range incomplete, and no daily candle at
+// all means nothing to report. Dirty/backfill checks run sequentially BEFORE reading launch_usd_candle_buckets so READ COMMITTED snapshots
+// preserve happens-before ordering with refreshDirtyCandles's atomic rebuild+clear transaction.
 export async function read52WeekHighLowUsd(
   pool: Pool, chainId: number, tokenAddress: string, nowSeconds = Math.floor(Date.now() / 1000),
 ): Promise<CandleHighLow> {
+  if (!Number.isSafeInteger(nowSeconds) || nowSeconds <= 0) throw new Error('Invalid candle high/low time');
+  const token = tokenAddress.toLowerCase();
   const firstDay = Math.floor((nowSeconds - FIFTY_TWO_WEEKS) / DAY) * DAY;
-  const result = await pool.query(`SELECT max(high)::text AS high, min(low)::text AS low, count(*)::int AS days,
+  const lastDay = Math.floor(nowSeconds / DAY) * DAY;
+  const afterLastMinute = (Math.floor(nowSeconds / MINUTE) + 1) * MINUTE;
+  const [backfilled, dirtyStatus] = await Promise.all([
+    isRollupBackfilled(pool, 'launch_usd_candles'),
+    pool.query(`SELECT 1 FROM candle_dirty_buckets WHERE chain_id = $1 AND token_address = $2
+      AND bucket_start >= $3 AND bucket_start < $4 LIMIT 1`, [chainId, token, firstDay, afterLastMinute]),
+  ]);
+  if (!backfilled || (dirtyStatus.rowCount ?? 0) > 0) return { high: null, low: null, complete: false };
+  const result = await pool.query(`SELECT trim_scale(max(high))::text AS high, trim_scale(min(low))::text AS low, count(*)::int AS days,
       coalesce(sum(unpriced_count), 0)::int AS unpriced
-    FROM launch_usd_candle_buckets WHERE chain_id = $1 AND token_address = $2 AND interval_seconds = 86400 AND bucket_start >= $3`,
-  [chainId, tokenAddress.toLowerCase(), firstDay]);
+    FROM launch_usd_candle_buckets WHERE chain_id = $1 AND token_address = $2 AND interval_seconds = 86400
+      AND bucket_start >= $3 AND bucket_start <= $4`,
+  [chainId, token, firstDay, lastDay]);
   const row = result.rows[0];
-  if (!row || row.days === 0 || row.unpriced > 0 || row.high === null) return { high: null, low: null, complete: false };
+  if (!row || row.days === 0 || row.unpriced > 0 || row.high === null || row.low === null) return { high: null, low: null, complete: false };
   return { high: row.high, low: row.low, complete: true };
 }
