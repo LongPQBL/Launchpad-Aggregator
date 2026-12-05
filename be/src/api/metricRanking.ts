@@ -42,11 +42,15 @@ export async function readMetricRankingPage(pool: Pool, input: MetricRankingInpu
     input.status ?? null, input.search ?? null, input.since, input.limit + 1, offset,
     ...(statSort ? [input.limit + 1 + offset] : [])];
   const coverageExpr = input.perChainHead ? launchCoverageSql('per_chain') : launchCoverageSql(params.push(input.headBlock?.toString() ?? null));
+  const inWindowSql = process.env.API_ONLY_IN_WINDOW_ENTITIES === 'true'
+    ? 'AND l.launch_block >= COALESCE((SELECT ecp.indexed_from_block FROM envio_chain_progress ecp WHERE ecp.chain_id = l.chain_id), 0)'
+    : '';
   const filters = `JOIN sources src ON src.id = l.source_id
       LEFT JOIN launch_stats st ON st.chain_id = l.chain_id AND st.token_address = l.token_address
       ${volumeJoinSql}
       WHERE ($1::integer[] IS NULL OR l.chain_id = ANY($1))
         AND ($2::text[] IS NULL OR l.platform = ANY($2))
+        ${inWindowSql}
         AND l.name IS NOT NULL AND l.symbol IS NOT NULL
         AND ($3::text IS NULL OR l.lifecycle_status = $3)
         AND ($4::text IS NULL OR l.name ILIKE '%' || $4 || '%' OR l.symbol ILIKE '%' || $4 || '%')`;

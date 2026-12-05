@@ -19,8 +19,9 @@ const erc20MetadataAbi = parseAbi([
 // A resolved address's metadata is immutable for the process lifetime (an ERC20's name/symbol
 // never change), so this is a plain never-expiring cache.
 const STATIC_BY_CHAIN: Readonly<Record<string, TokenMetadata>> = {
-  // Global Dollar (USDG) on Robinhood Chain is in no asset directory this app reads; its logo is bundled with the web app (by chain + address, never by symbol).
+  // Global Dollar (USDG) and Wrapped Ether (WETH) on Robinhood Chain are not in the stock asset directory; bundle by chain + address, never by symbol.
   '4663:0x5fc5360d0400a0fd4f2af552add042d716f1d168': { symbol: 'USDG', name: 'Global Dollar', logoUri: '/images/tokens/usdg.png' },
+  '4663:0x0bd7d308f8e1639fab988df18a8011f41eacad73': { symbol: 'WETH', name: 'Wrapped Ether', logoUri: '/images/tokens/eth.svg' },
 };
 
 function nativeMetadataForChain(chainId: number): TokenMetadata {
@@ -59,6 +60,12 @@ export function createTokenMetadataResolver(rpcClient: UsdPriceClient, assetRegi
       if (!pending) {
         pending = resolveUncached(address as Address);
         cache.set(lower, pending);
+        // Never poison the process cache permanently on a transient RPC outage/429 that leaves every field null.
+        void pending.then((meta) => {
+          if (meta.name === null && meta.symbol === null && meta.logoUri === null && cache.get(lower) === pending) {
+            cache.delete(lower);
+          }
+        });
       }
       return pending;
     },

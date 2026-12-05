@@ -45,7 +45,11 @@ export interface PoolApiStore {
   listPoolHistory?(key: PoolKey, window: { intervalSeconds: number; buckets: number }): Promise<{ items: PoolDayHistory[]; complete: boolean; intervalSeconds?: number }>;
 }
 
-const POOL_SUMMARY_CONCURRENCY = 10;
+const POOL_SUMMARY_CONCURRENCY = 6;
+
+function onlyInWindowEntities(): boolean {
+  return process.env.API_ONLY_IN_WINDOW_ENTITIES === 'true';
+}
 
 async function mapWithConcurrency<T, R>(items: readonly T[], concurrency: number, mapper: (item: T) => Promise<R>): Promise<R[]> {
   const results = new Array<R>(items.length);
@@ -62,24 +66,26 @@ async function mapWithConcurrency<T, R>(items: readonly T[], concurrency: number
 
 interface Row { chain_id: number; protocol: PoolKey['protocol']; pool_id: string; currency0: string; currency1: string;
   fee: number; tick_spacing: number; hooks: string; block_number: string; log_index: number;
-  launch_token_address: string | null; pons_designated: boolean }
+  launch_token_address: string | null; pons_designated: boolean; sort_tvl_usd: string }
 const supportedSourceSql = `(p.protocol='uniswap_v4' OR EXISTS (SELECT 1 FROM pool_source_audits a
   WHERE a.chain_id=p.chain_id AND a.protocol=p.protocol AND a.status='complete'))`;
 
-function decodeCursor(value: string): { block: bigint; log: number; chain: number; protocol: string; poolId: string } {
+function decodeCursor(value: string): { tvl: string; block: bigint; log: number; chain: number; protocol: string; poolId: string } {
   try {
     const raw: unknown = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
-    if (!Array.isArray(raw) || raw.length !== 5 || typeof raw[0] !== 'string' || !/^\d+$/.test(raw[0])
-      || !Number.isSafeInteger(raw[1]) || raw[1] < 0 || !Number.isSafeInteger(raw[2]) || raw[2] < 1
-      || !['uniswap_v4', 'uniswap_v3', 'uniswap_v2'].includes(raw[3])
-      || typeof raw[4] !== 'string' || !(raw[3] === 'uniswap_v4'
-        ? /^0x[0-9a-f]{64}$/.test(raw[4]) : /^0x[0-9a-f]{40}$/.test(raw[4]))) throw new Error('bad');
-    return { block: BigInt(raw[0]), log: raw[1] as number, chain: raw[2] as number,
-      protocol: raw[3], poolId: raw[4] };
+    if (!Array.isArray(raw) || raw.length !== 6
+      || typeof raw[0] !== 'string' || !/^-?\d+(?:\.\d+)?$/.test(raw[0])
+      || typeof raw[1] !== 'string' || !/^\d+$/.test(raw[1])
+      || !Number.isSafeInteger(raw[2]) || raw[2] < 0 || !Number.isSafeInteger(raw[3]) || raw[3] < 1
+      || !['uniswap_v4', 'uniswap_v3', 'uniswap_v2'].includes(raw[4])
+      || typeof raw[5] !== 'string' || !(raw[4] === 'uniswap_v4'
+        ? /^0x[0-9a-f]{64}$/.test(raw[5]) : /^0x[0-9a-f]{40}$/.test(raw[5]))) throw new Error('bad');
+    return { tvl: raw[0], block: BigInt(raw[1]), log: raw[2] as number, chain: raw[3] as number,
+      protocol: raw[4], poolId: raw[5] };
   } catch { throw new Error('Invalid pool cursor'); }
 }
 function encodeCursor(row: Row): string {
-  return Buffer.from(JSON.stringify([String(row.block_number), Number(row.log_index), Number(row.chain_id),
+  return Buffer.from(JSON.stringify([String(row.sort_tvl_usd), String(row.block_number), Number(row.log_index), Number(row.chain_id),
     row.protocol, row.pool_id])).toString('base64url');
 }
 
@@ -136,13 +142,25 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
   async function createdTimestamp(chainId: number, block: string): Promise<number | null> {
     const cacheKey = `${chainId}:${block}`;
     if (blockTimeCache.has(cacheKey)) return blockTimeCache.get(cacheKey)!;
-    const client = clientFor(chainId) as (UsdPriceClient & {
-      getBlock?: (args: { blockNumber: bigint }) => Promise<{ timestamp: bigint }> }) | undefined;
     let timestamp: number | null = null;
-    if (client?.getBlock) try {
-      const value = Number((await client.getBlock({ blockNumber: BigInt(block) })).timestamp);
-      if (Number.isSafeInteger(value) && value > 0) timestamp = value;
-    } catch { /* Historical block unavailable; leave age unknown. */ }
+    try {
+      const obs = await pool.query<{ timestamp: string | number }>(
+        'SELECT timestamp FROM observed_blocks WHERE chain_id = $1 AND block_number = $2 LIMIT 1',
+        [chainId, block],
+      );
+      const val = obs.rows[0]?.timestamp;
+      if (val !== undefined && val !== null && Number.isSafeInteger(Number(val)) && Number(val) > 0) {
+        timestamp = Number(val);
+      }
+    } catch { /* fall through to RPC */ }
+    if (timestamp === null) {
+      const client = clientFor(chainId) as (UsdPriceClient & {
+        getBlock?: (args: { blockNumber: bigint }) => Promise<{ timestamp: bigint }> }) | undefined;
+      if (client?.getBlock) try {
+        const value = Number((await client.getBlock({ blockNumber: BigInt(block) })).timestamp);
+        if (Number.isSafeInteger(value) && value > 0) timestamp = value;
+      } catch { /* Historical block unavailable; leave age unknown. */ }
+    }
     if (blockTimeCache.size >= 500) blockTimeCache.clear();
     // RPC errors are transient. Caching null here makes every pool created at that block show no age
     // for the lifetime of the API process, even after the RPC starts answering again.
@@ -224,8 +242,14 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
       AND l.token_address IN (p.currency0,p.currency1)
       ORDER BY CASE WHEN l.token_address=p.currency0 THEN 0 ELSE 1 END LIMIT 1) AS launch_token_address,
     EXISTS (SELECT 1 FROM venues v WHERE v.chain_id=p.chain_id AND v.kind IN ('v4_pool','v3_pool')
-      AND v.ref=p.pool_id AND v.official=true) AS pons_designated
-    FROM pool_catalog p`;
+      AND v.ref=p.pool_id AND v.official=true) AS pons_designated,
+    COALESCE(latest_tvl.tvl_usd::numeric, -1)::text AS sort_tvl_usd
+    FROM pool_catalog p
+    LEFT JOIN LATERAL (
+      SELECT s.tvl_usd FROM pool_tvl_snapshots s
+      WHERE s.chain_id=p.chain_id AND s.protocol=p.protocol AND s.pool_id=p.pool_id AND s.tvl_usd IS NOT NULL
+      ORDER BY s.captured_at DESC LIMIT 1
+    ) latest_tvl ON true`;
   return {
     async listPools(query) {
       if (!Number.isSafeInteger(query.limit) || query.limit < 1 || query.limit > 100) throw new Error('Invalid pool limit');
@@ -233,18 +257,22 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
       if (query.protocol && !supported.includes(query.protocol)) throw new Error('Unsupported pool protocol');
       const cursor = query.cursor ? decodeCursor(query.cursor) : null;
       const args: unknown[] = [query.chainId ?? null, query.tokenAddress ?? null, query.protocol ?? null];
-      if (cursor) args.push(cursor.block.toString(), cursor.log, cursor.chain, cursor.protocol, cursor.poolId);
+      if (cursor) args.push(cursor.tvl, cursor.block.toString(), cursor.log, cursor.chain, cursor.protocol, cursor.poolId);
       args.push(query.limit + 1);
+      const inWindowSql = onlyInWindowEntities()
+        ? 'AND p.block_number >= COALESCE((SELECT ecp.indexed_from_block FROM envio_chain_progress ecp WHERE ecp.chain_id=p.chain_id), 0)'
+        : '';
       const result = await pool.query(`${select}
         WHERE p.verified=true AND ${supportedSourceSql} AND ($1::integer IS NULL OR p.chain_id=$1)
+        ${inWindowSql}
         AND ($2::text IS NULL OR EXISTS (SELECT 1 FROM pool_members m WHERE m.chain_id=p.chain_id
           AND m.protocol=p.protocol AND m.pool_id=p.pool_id AND m.token_address=$2))
         AND ($3::text IS NULL OR p.protocol=$3)
         ${query.hideHighFee ? `AND NOT (p.fee >= ${HIGH_FEE_PIPS} AND p.fee < ${DYNAMIC_FEE_FLAG})` : ''}
         ${query.excludeOfficial ? `AND NOT EXISTS (SELECT 1 FROM venues v WHERE v.chain_id=p.chain_id
           AND v.kind IN ('v4_pool','v3_pool') AND v.ref=p.pool_id AND v.official=true)` : ''}
-        ${cursor ? 'AND (p.block_number,p.log_index,p.chain_id,p.protocol,p.pool_id) < ($4::bigint,$5::integer,$6::integer,$7::text,$8::text)' : ''}
-        ORDER BY p.block_number DESC,p.log_index DESC,p.chain_id DESC,p.protocol DESC,p.pool_id DESC
+        ${cursor ? 'AND (COALESCE(latest_tvl.tvl_usd::numeric, -1),p.block_number,p.log_index,p.chain_id,p.protocol,p.pool_id) < ($4::numeric,$5::bigint,$6::integer,$7::integer,$8::text,$9::text)' : ''}
+        ORDER BY COALESCE(latest_tvl.tvl_usd::numeric, -1) DESC,p.block_number DESC,p.log_index DESC,p.chain_id DESC,p.protocol DESC,p.pool_id DESC
         LIMIT $${args.length}`, args);
       const rows = result.rows as Row[];
       const visible = rows.slice(0, query.limit);

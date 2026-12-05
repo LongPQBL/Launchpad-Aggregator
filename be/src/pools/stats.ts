@@ -3,7 +3,8 @@ import { parseAbi, type Address } from 'viem';
 import { computePriceChange } from '../market/aggregate.js';
 import { multiplyRationalByUsd } from '../market/price.js';
 import { computeFdvUsd, readTotalSupply } from '../market/tokenStats.js';
-import { resolveVerifiedFeed, type QuoteFeed } from '../market/quotePricing/feedRegistry.js';
+import { isDirectOracleFeed } from '../market/quotePricing/derivedReference.js';
+import { resolveVerifiedFeed } from '../market/quotePricing/feedRegistry.js';
 import { valueTradesUsdBatch } from '../market/quotePricing/tradeValuation.js';
 import { readUsdPrice, type UsdPrice, type UsdPriceClient } from '../market/usdPricing.js';
 import { readPoolAmounts } from './poolAmounts.js';
@@ -108,13 +109,16 @@ export async function readPoolRollingVolume(pool: Pool, key: PoolKey,
     { address: catalog.currency1, decimals: decimals1, amount: 'amount1_raw' as const, side: 1 as const },
     { address: catalog.currency0, decimals: decimals0, amount: 'amount0_raw' as const, side: 0 as const },
   ];
-  let selected: ((typeof sides)[number] & { feed: QuoteFeed }) | null = null;
-  for (const side of sides) {
-    if (side.decimals === null) continue;
-    const feed = await resolveVerifiedFeed(pool, key.chainId, side.address);
-    if (feed) { selected = { ...side, feed }; break; }
-  }
-  if (!selected || selected.decimals === null) return null;
+  const resolvedSides = await Promise.all(sides.map(async (side) => ({
+    ...side,
+    feed: side.decimals === null ? null : await resolveVerifiedFeed(pool, key.chainId, side.address),
+  })));
+  // Always prefer a Tier-0 direct oracle over a Tier-1 derived-pool feed when both sides are priced.
+  const selected = resolvedSides.find((s) => s.feed && isDirectOracleFeed(s.feed))
+    ?? resolvedSides.find((s) => s.feed)
+    ?? null;
+  if (!selected || !selected.feed || selected.decimals === null) return null;
+  const selectedFeed = selected.feed;
 
   const firstFullHour = Math.ceil(start / VOLUME_BUCKET_SECONDS) * VOLUME_BUCKET_SECONDS;
   const afterLastFullHour = Math.floor(window.end / VOLUME_BUCKET_SECONDS) * VOLUME_BUCKET_SECONDS;
@@ -122,7 +126,7 @@ export async function readPoolRollingVolume(pool: Pool, key: PoolKey,
   if (start < Math.min(firstFullHour, window.end)) ranges.push([start, Math.min(firstFullHour, window.end)]);
   if (Math.max(firstFullHour, afterLastFullHour) < window.end) ranges.push([Math.max(firstFullHour, afterLastFullHour), window.end]);
   const directValues: string[] = [];
-  const preloadedFeed = new Map([[`${key.chainId}:${selected.address.toLowerCase()}`, selected.feed]]);
+  const preloadedFeed = new Map([[`${key.chainId}:${selected.address.toLowerCase()}`, selectedFeed]]);
   for (const [from, to] of ranges) {
     const result = await pool.query(`SELECT amount0_raw,amount1_raw,sqrt_price_x96,timestamp,block_number,log_index
       FROM pool_trades WHERE chain_id=$1 AND protocol=$2 AND pool_id=$3 AND timestamp >= $4 AND timestamp < $5
@@ -220,7 +224,8 @@ export async function readPoolTrades(pool: Pool, key: PoolKey, displayedToken: s
   ];
   const verified = await Promise.all(sides.map(async (side) => ({ ...side,
     feed: await resolveVerifiedFeed(pool, key.chainId, side.address) })));
-  const pricedSide = verified.find((side) => side.feed && side.decimals !== null);
+  const pricedSide = verified.find((side) => side.feed && side.decimals !== null && isDirectOracleFeed(side.feed))
+    ?? verified.find((side) => side.feed && side.decimals !== null);
   const cursor = query.cursor ? decodeTradeCursor(query.cursor) : null;
   const params: unknown[] = [key.chainId, key.protocol, key.poolId.toLowerCase()];
   const boundary = cursor ? `AND (block_number,log_index,tx_hash) < ($4::bigint,$5::integer,$6::text)` : '';
@@ -362,9 +367,10 @@ export async function readPoolStats(pool: Pool, key: PoolKey, displayedToken: st
     resolveVerifiedFeed(pool, key.chainId, quoteAddress),
     resolveVerifiedFeed(pool, key.chainId, displayed),
   ]);
+  const preferDisplayedDirect = Boolean(displayedFeed && isDirectOracleFeed(displayedFeed) && (!quoteFeed || !isDirectOracleFeed(quoteFeed)));
   let quotePriceReadFailed = false;
   let currentQuoteUsd: UsdPrice | null = null;
-  if (options.rpcClient && quoteFeed) {
+  if (!preferDisplayedDirect && options.rpcClient && quoteFeed) {
     try { currentQuoteUsd = await readUsdPrice(pool, options.rpcClient, key.chainId, quoteAddress, () => asOf * 1000); }
     catch { quotePriceReadFailed = true; }
   }
@@ -373,6 +379,10 @@ export async function readPoolStats(pool: Pool, key: PoolKey, displayedToken: st
   if (currentQuoteUsd === null && options.rpcClient && displayedFeed) {
     try { displayedUsd = await readUsdPrice(pool, options.rpcClient, key.chainId, displayed, () => asOf * 1000); }
     catch { alternateQuoteReadFailed = true; }
+  }
+  if (preferDisplayedDirect && displayedUsd === null && options.rpcClient && quoteFeed) {
+    try { currentQuoteUsd = await readUsdPrice(pool, options.rpcClient, key.chainId, quoteAddress, () => asOf * 1000); }
+    catch { quotePriceReadFailed = true; }
   }
   const poolSnapshot = await readPoolSnapshot(options.rpcClient, key, catalog, displayedIsCurrency0, displayedDecimals, quoteDecimals,
     currentQuoteUsd?.priceUsd ?? null, displayedUsd?.priceUsd ?? null);

@@ -4,6 +4,8 @@ import { enrichPricesOnce, maintainRollingWindows } from '../market/quotePricing
 import { quoteFeedRegistry } from '../market/quoteFeedRegistry.js';
 import { createBlockLocator } from '../chains/blockLocator.js';
 import { syncStockReferenceFeeds } from '../market/quotePricing/stockReference.js';
+import { syncDerivedReferenceFeeds } from '../market/quotePricing/derivedReference.js';
+import { assetDecimals } from '../pools/stats.js';
 
 // Keeps the USD quote feeds resolved and their oracle rounds up to date: resolves pending feed-resolution jobs, backfills the rounds of the
 // rolling window and of any enqueued range (see `npm run -w be prices:backfill-history`). It also prices the tokenized stocks that have no on-chain
@@ -37,6 +39,11 @@ try {
       console.error('price enrichment failed:', error);
       return null;
     });
+    const derived = await syncDerivedReferenceFeeds(pool, robinhood.id, { decimalsOf: (address) => assetDecimals(client, address) }, new Date()).catch((error) => {
+      console.error('derived reference prices failed:', error);
+      return null;
+    });
+    if (derived && (derived.registered > 0 || derived.inserted > 0)) console.log(new Date().toISOString(), 'derived reference', derived);
     console.log(new Date().toISOString(), report);
     for (let waited = 0; waited < intervalSeconds && !stopping; waited += 1) await new Promise((resolve) => setTimeout(resolve, 1000));
   }

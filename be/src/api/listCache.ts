@@ -5,6 +5,7 @@ type Data = ApiDeps['data'];
 
 const MAX_ENTRIES = 64;
 const MIN_RECOMPUTE_MS = 500;
+const GLOBAL_TX_MIN_RECOMPUTE_MS = 150;
 const TRANSACTIONS_TTL_MS = 2_000;
 
 /**
@@ -50,7 +51,7 @@ export function withLaunchListCache(data: Data, events?: ApiEventBus, ttlMs = 1_
   const globalTransactionEntries = new Map<string, { at: number; value: ReturnType<GlobalTxFn> }>();
   events.subscribe((event) => {
     if (event.type !== 'trade.created' && event.type !== 'launch.changed' && event.type !== 'pool.changed' && event.type !== 'coverage.changed') return;
-    for (const [key, entry] of globalTransactionEntries) if (now() - entry.at >= MIN_RECOMPUTE_MS) globalTransactionEntries.delete(key);
+    for (const [key, entry] of globalTransactionEntries) if (now() - entry.at >= GLOBAL_TX_MIN_RECOMPUTE_MS) globalTransactionEntries.delete(key);
   });
   const listAllTransactionsFn = data.listAllTransactions;
   return {

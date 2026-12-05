@@ -1,5 +1,7 @@
 import type { Pool } from 'pg';
 import { DEFAULT_CHAIN_ID } from '../chains/registry.js';
+import { mapWithConcurrency } from '../indexer/concurrency.js';
+import { isDirectOracleFeed } from '../market/quotePricing/derivedReference.js';
 import { resolveVerifiedFeed } from '../market/quotePricing/feedRegistry.js';
 import { calculateTvlUsd } from '../market/tvlValue.js';
 import { readUsdPrice, type UsdPriceClient } from '../market/usdPricing.js';
@@ -29,10 +31,16 @@ export function parseSnapshotConfig(env: Record<string, string | undefined>): Sn
 
 export interface CatalogRow { chain_id: number; protocol: 'uniswap_v4' | 'uniswap_v3' | 'uniswap_v2'; pool_id: string; currency0: string; currency1: string; fee: number; tick_spacing: number; hooks: string }
 
-/** The side of a pool whose asset has a verified USD feed (currency0 first), or null when neither does. */
+/** The side of a pool whose asset has a verified USD feed (preferring Tier-0 direct oracles over Tier-1 derived feeds, currency0 first), or null when neither does. */
 export async function pickQuoteSide(pool: Pool, chainId: number, currency0: string, currency1: string): Promise<string | null> {
-  if (await resolveVerifiedFeed(pool, chainId, currency0)) return currency0;
-  if (await resolveVerifiedFeed(pool, chainId, currency1)) return currency1;
+  const [feed0, feed1] = await Promise.all([
+    resolveVerifiedFeed(pool, chainId, currency0),
+    resolveVerifiedFeed(pool, chainId, currency1),
+  ]);
+  if (feed0 && isDirectOracleFeed(feed0)) return currency0;
+  if (feed1 && isDirectOracleFeed(feed1)) return currency1;
+  if (feed0) return currency0;
+  if (feed1) return currency1;
   return null;
 }
 
@@ -83,18 +91,27 @@ export async function captureTvlSnapshots(pool: Pool, client: UsdPriceClient, no
   log: (message: string, error: unknown) => void = (message, error) => console.error(message, error),
   chainId: number = client.chain?.id ?? DEFAULT_CHAIN_ID,
 ): Promise<{ captured: number; skipped: number }> {
-  const pools = (await pool.query(`SELECT chain_id, protocol, pool_id, currency0, currency1, fee, tick_spacing, hooks
-    FROM pool_catalog WHERE verified=true AND chain_id=$1`, [chainId])).rows as CatalogRow[];
+  // Prioritize pools without any TVL snapshot yet (then oldest snapshot) so fresh pools get TVL quickly.
+  const pools = (await pool.query(`SELECT p.chain_id, p.protocol, p.pool_id, p.currency0, p.currency1, p.fee, p.tick_spacing, p.hooks
+    FROM pool_catalog p
+    LEFT JOIN LATERAL (
+      SELECT captured_at FROM pool_tvl_snapshots s
+      WHERE s.chain_id = p.chain_id AND s.protocol = p.protocol AND s.pool_id = p.pool_id
+      ORDER BY s.captured_at DESC LIMIT 1
+    ) latest ON true
+    WHERE p.verified=true AND p.chain_id=$1
+    ORDER BY latest.captured_at ASC NULLS FIRST, p.block_number DESC`, [chainId])).rows as CatalogRow[];
   let captured = 0;
   let skipped = 0;
-  for (const row of pools) {
+  const concurrency = Math.max(1, Math.min(8, Number(process.env.POOL_TVL_SNAPSHOT_CONCURRENCY ?? 6)));
+  await mapWithConcurrency(pools, concurrency, async (row) => {
     try {
       if (await captureOne(pool, client, row, nowSeconds)) captured += 1; else skipped += 1;
     } catch (error) {
       skipped += 1;
       log(`TVL snapshot failed for pool ${row.pool_id}`, error);
     }
-  }
+  });
   return { captured, skipped };
 }
 

@@ -6,7 +6,7 @@ import { getAddress } from 'viem';
 import { chainExplorerBase } from '@/api/chains';
 import { displaySymbol, formatActivityKind, formatAmount, formatUsdCompact } from '@/api/format';
 import { getAllTransactions, launchHref, type GlobalTransaction } from '@/api/client';
-import { quoteLogoUri } from '@/api/quote-logo';
+import { knownQuoteAsset, quoteLogoUri } from '@/api/quote-logo';
 import { ChainFilter } from '@/components/chain-filter';
 import { PageHeading } from '@/components/page-heading';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
@@ -66,11 +66,13 @@ function SkeletonRows({ count }: { count: number }) {
 }
 
 // One side of a swap: the asset's logo and symbol (or its amount, in the amount columns).
-function AssetSide({ symbol, logoUri, chainId, address }: { symbol: string; logoUri: string | null; chainId: number; address?: string }) {
+function AssetSide({ symbol, logoUri, chainId, address, compact = false }: { symbol: string; logoUri: string | null; chainId: number; address?: string; compact?: boolean }) {
   return (
-    <span className="inline-flex items-center gap-1.5">
-      <span className="text-foreground">{symbol}</span>
-      <TokenLogo logoUri={address ? quoteLogoUri(address, logoUri, chainId) : logoUri} symbol={symbol} chainId={chainId} size="transaction" />
+    <span className="inline-flex min-w-0 items-center gap-1.5 whitespace-nowrap">
+      <span className={cn('text-foreground', compact && 'max-w-[84px] truncate')} title={compact ? symbol : undefined}>{symbol}</span>
+      <span className="shrink-0">
+        <TokenLogo logoUri={address ? quoteLogoUri(address, logoUri, chainId) : logoUri} symbol={symbol} chainId={chainId} size="transaction" />
+      </span>
     </span>
   );
 }
@@ -193,7 +195,7 @@ export function GlobalTransactionList({ transactions, nextCursor: initialCursor,
             // Each row links to its own chain's explorer, so the feed keeps working when a second chain is indexed.
             const explorerBase = chainExplorerBase(row.token.chainId);
             const tokenSymbol = displaySymbol(row.token.symbol);
-            const quoteSymbol = row.quoteAsset.symbol ?? shortAddress(row.quoteAsset.address);
+            const quoteSymbol = row.quoteAsset.symbol ?? knownQuoteAsset(row.token.chainId, row.quoteAsset.address)?.symbol ?? shortAddress(row.quoteAsset.address);
             const tokenSide = { symbol: tokenSymbol, logoUri: row.token.logoUri, chainId: row.token.chainId };
             const quoteSide = { symbol: quoteSymbol, logoUri: row.quoteAsset.logoUri, chainId: row.token.chainId, address: row.quoteAsset.address };
             // A buy pays the quote asset for the launch token; a sell is the reverse. The first amount column is what
@@ -206,7 +208,7 @@ export function GlobalTransactionList({ transactions, nextCursor: initialCursor,
               : <AssetSide {...side} />);
             return (
               <TableRow key={rowKey(row)} className="h-[60px] border-0 hover:bg-transparent">
-                <TableCell className="pl-4 text-base text-muted-foreground" title={new Date(row.timestamp * 1000).toLocaleString('en-US')}>
+                <TableCell className="pl-4 text-base text-muted-foreground tabular-nums whitespace-nowrap" title={new Date(row.timestamp * 1000).toLocaleString('en-US')}>
                   <RollingText text={formatRelativeTime(row.timestamp, now)} />
                 </TableCell>
                 <TableCell className="text-base">
@@ -217,14 +219,14 @@ export function GlobalTransactionList({ transactions, nextCursor: initialCursor,
                     {tokenPart(received)}
                   </span>
                 </TableCell>
-                <TableCell className="text-right text-base">
+                <TableCell className="pr-4 text-right text-base tabular-nums whitespace-nowrap">
                   {row.usdValue === null ? '—' : formatUsdCompact(row.usdValue, 2)}
                 </TableCell>
                 {[[soldAmount, sold], [receivedAmount, received]].map(([amount, side], index) => (
-                  <TableCell key={index} className="text-right text-base">
-                    <span className="inline-flex items-center justify-end gap-1.5">
-                      <span>{formatAmount(amount as string | null)}</span>
-                      <AssetSide {...(side as typeof tokenSide)} />
+                  <TableCell key={index} className="text-right text-base tabular-nums whitespace-nowrap">
+                    <span className="inline-flex max-w-full items-center justify-end gap-1.5 whitespace-nowrap">
+                      <span className="shrink-0">{formatAmount(amount as string | null)}</span>
+                      <AssetSide {...(side as typeof tokenSide)} compact />
                     </span>
                   </TableCell>
                 ))}

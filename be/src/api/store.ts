@@ -521,6 +521,9 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
       const coverageExpr = singleChain !== null
         ? launchCoverageSql(params.push(head?.toString() ?? null))
         : launchCoverageSql('per_chain');
+      const inWindowLaunchSql = process.env.API_ONLY_IN_WINDOW_ENTITIES === 'true'
+        ? 'AND l.launch_block >= COALESCE((SELECT ecp.indexed_from_block FROM envio_chain_progress ecp WHERE ecp.chain_id = l.chain_id), 0)'
+        : '';
       const result = await pool.query(`
         SELECT l.chain_id, l.token_address, l.name, l.symbol, l.platform, l.protocol_version, l.token_decimals,
           l.factory_address, l.quote_asset_address, l.quote_asset_symbol, l.quote_asset_decimals, l.lifecycle_status,
@@ -541,6 +544,7 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
             -- With one chain the order of the (chain, block, tx, log) index is the page's order: an equality on the chain lets the planner walk it
             -- backwards and stop after the page (an = ANY(array) hid that and it read and sorted every launch).
             AND ($10::integer IS NULL OR l.chain_id = $10)
+            ${inWindowLaunchSql}
             AND ($2::bigint IS NULL OR (l.launch_block, l.launch_tx_hash, l.launch_log_index) < ($2::bigint, $3::text, $4::integer))
             AND ($7::text IS NULL OR l.name ILIKE '%' || $7 || '%' OR l.symbol ILIKE '%' || $7 || '%')
             AND l.name IS NOT NULL AND l.symbol IS NOT NULL
@@ -816,6 +820,12 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
       // produces one page of rows. NULLS LAST is not cosmetic: trades_global_order_idx and
       // pool_trades_global_order_idx are declared DESC NULLS LAST, and Postgres only walks an index for an
       // ORDER BY whose null ordering matches it (measured on trades: 39s without, 0.3s with).
+      const inWindowOfficialSql = process.env.API_ONLY_IN_WINDOW_ENTITIES === 'true'
+        ? 'AND l.launch_block >= COALESCE((SELECT ecp.indexed_from_block FROM envio_chain_progress ecp WHERE ecp.chain_id = l.chain_id), 0)'
+        : '';
+      const inWindowPoolSql = process.env.API_ONLY_IN_WINDOW_ENTITIES === 'true'
+        ? 'AND pc.block_number >= COALESCE((SELECT ecp.indexed_from_block FROM envio_chain_progress ecp WHERE ecp.chain_id = pc.chain_id), 0) AND l.launch_block >= COALESCE((SELECT ecp.indexed_from_block FROM envio_chain_progress ecp WHERE ecp.chain_id = l.chain_id), 0)'
+        : '';
       const result = await pool.query(`
         WITH official_page AS (
           SELECT 'official' AS source, t.chain_id, t.token_address, t.venue_id, NULL::text AS protocol, NULL::text AS pool_id,
@@ -827,6 +837,7 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
           JOIN venues v ON v.id = t.venue_id
           JOIN launches l ON l.chain_id = t.chain_id AND l.token_address = t.token_address
           WHERE v.official = true AND ($1::integer[] IS NULL OR t.chain_id = ANY($1))
+            ${inWindowOfficialSql}
             AND ($2::bigint IS NULL OR (t.block_number, t.tx_hash, t.log_index) < ($2::bigint, $3::text, $4::integer))
           ORDER BY t.block_number DESC NULLS LAST, t.tx_hash DESC NULLS LAST, t.log_index DESC NULLS LAST
           LIMIT $5
@@ -850,6 +861,7 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
           ) lt
           JOIN launches l ON l.chain_id = pt.chain_id AND l.token_address = lt.token_address
           WHERE ($1::integer[] IS NULL OR pt.chain_id = ANY($1))
+            ${inWindowPoolSql}
             AND NOT EXISTS (SELECT 1 FROM venues ov WHERE ov.chain_id = pc.chain_id
               AND ov.kind IN ('v4_pool','v3_pool') AND ov.ref = pc.pool_id AND ov.official = true)
             AND ($2::bigint IS NULL OR (pt.block_number, pt.tx_hash, pt.log_index) < ($2::bigint, $3::text, $4::integer))
@@ -867,15 +879,20 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
       // distinct (chainId, address) on this page. The launch token's own decimals come from its launch row.
       const ZERO = '0x0000000000000000000000000000000000000000';
       const poolQuoteAddress = (row: Row): string => (string(row.currency0) === string(row.token_address) ? string(row.currency1) : string(row.currency0));
-      const distinctPoolQuotes = [...new Map(
-        visible.filter((row) => row.source === 'pool').map((row) => {
+      const distinctDecimalsAddresses = [...new Map([
+        ...visible.filter((row) => row.source === 'pool').map((row) => {
           const rowChainId = number(row.chain_id);
           const address = poolQuoteAddress(row);
           return [`${rowChainId}:${address}`, { chainId: rowChainId, address }] as const;
         }),
-      ).values()];
+        ...visible.filter((row) => nullableNumber(row.token_decimals) === null).map((row) => {
+          const rowChainId = number(row.chain_id);
+          const address = string(row.token_address);
+          return [`${rowChainId}:${address}`, { chainId: rowChainId, address }] as const;
+        }),
+      ]).values()];
       const decimalsByChainAddress = new Map<string, number | null>(
-        await Promise.all(distinctPoolQuotes.map(async ({ chainId: rowChainId, address }) =>
+        await Promise.all(distinctDecimalsAddresses.map(async ({ chainId: rowChainId, address }) =>
           [`${rowChainId}:${address}`, await assetDecimals(clientFor(rowChainId), address)] as const)),
       );
 
@@ -896,17 +913,23 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
           quoteDecimals: decimalsByChainAddress.get(`${rowChainId}:${quoteAddress}`) ?? null, quoteSymbol: quoteAddress === ZERO ? nativeSymbol : null };
       });
 
-      // Symbol and logo of each distinct (chainId, quote asset) on this page (cached per address); without an RPC client the
-      // launch's own stored symbol (official rows) stands in and no logo is available.
-      const quoteMeta = new Map<string, { symbol: string | null; logoUri: string | null }>();
-      const distinctQuoteMetaKeys = [...new Map(
-        interpreted.map((i) => [`${i.chainId}:${i.quoteAddress}`, { chainId: i.chainId, address: i.quoteAddress }] as const),
-      ).values()];
-      await Promise.all(distinctQuoteMetaKeys.map(async ({ chainId: rowChainId, address }) => {
+      // Symbol and logo of each distinct (chainId, quote asset) — and any unenriched launch token on this
+      // page — resolved from cache/RPC so recent pool swaps never render blank amounts or raw hex while
+      // background metadata enrichment finishes catching up.
+      const resolvedMeta = new Map<string, { name: string | null; symbol: string | null; logoUri: string | null }>();
+      const distinctMetaKeys = [...new Map([
+        ...interpreted.map((i) => [`${i.chainId}:${i.quoteAddress}`, { chainId: i.chainId, address: i.quoteAddress }] as const),
+        ...visible.filter((row) => nullableString(row.symbol) === null || nullableString(row.name) === null).map((row) => {
+          const rowChainId = number(row.chain_id);
+          const address = string(row.token_address);
+          return [`${rowChainId}:${address}`, { chainId: rowChainId, address }] as const;
+        }),
+      ]).values()];
+      await Promise.all(distinctMetaKeys.map(async ({ chainId: rowChainId, address }) => {
         const resolver = quoteMetadataResolverFor(rowChainId);
         if (!resolver) return;
         const meta = await resolver.resolve(address).catch(() => null);
-        if (meta) quoteMeta.set(`${rowChainId}:${address}`, { symbol: meta.symbol, logoUri: meta.logoUri });
+        if (meta) resolvedMeta.set(`${rowChainId}:${address}`, { name: meta.name, symbol: meta.symbol, logoUri: meta.logoUri });
       }));
       const valuations = await valueTradesUsdBatch(pool, visible.map((row, i) => {
         const info = interpreted[i]!;
@@ -937,20 +960,25 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
 
       return page(rows, query.limit, (row, i) => {
         const info = interpreted[i]!;
-        const tokenDecimals = nullableNumber(row.token_decimals);
+        const tokenAddress = string(row.token_address);
+        const tokenKey = `${info.chainId}:${tokenAddress}`;
+        const tokenMeta = resolvedMeta.get(tokenKey);
+        const tokenDecimals = nullableNumber(row.token_decimals) ?? decimalsByChainAddress.get(tokenKey) ?? null;
         const quoteKey = `${info.chainId}:${info.quoteAddress}`;
         return {
           source: row.source as 'official' | 'pool',
-          token: { chainId: number(row.chain_id), tokenAddress: string(row.token_address), name: nullableString(row.name),
-            symbol: nullableString(row.symbol), logoUri: nullableString(row.logo_uri) },
+          token: { chainId: number(row.chain_id), tokenAddress,
+            name: nullableString(row.name) ?? tokenMeta?.name ?? null,
+            symbol: nullableString(row.symbol) ?? tokenMeta?.symbol ?? null,
+            logoUri: nullableString(row.logo_uri) ?? tokenMeta?.logoUri ?? null },
           venueId: nullableString(row.venue_id),
           pool: row.protocol ? { protocol: string(row.protocol) as 'uniswap_v4' | 'uniswap_v3' | 'uniswap_v2', poolId: string(row.pool_id) } : null,
           blockNumber: string(row.block_number), txHash: string(row.tx_hash),
           logIndex: number(row.log_index), timestamp: number(row.timestamp), side: info.side, activityKind: nullableString(row.activity_kind),
           tokenAmount: tokenDecimals === null ? null : formatUnits(info.tokenAmountRaw, tokenDecimals),
           quoteAmount: info.quoteDecimals === null ? null : formatUnits(info.quoteAmountRaw, info.quoteDecimals),
-          quoteAsset: { address: info.quoteAddress, symbol: quoteMeta.get(quoteKey)?.symbol ?? info.quoteSymbol,
-            logoUri: quoteMeta.get(quoteKey)?.logoUri ?? null },
+          quoteAsset: { address: info.quoteAddress, symbol: resolvedMeta.get(quoteKey)?.symbol ?? info.quoteSymbol,
+            logoUri: resolvedMeta.get(quoteKey)?.logoUri ?? null },
           traderAddress: string(row.trader_address),
           usdValue: valuations[i]!.status === 'priced' ? (valuations[i] as { status: 'priced'; usdValue: string }).usdValue : null,
           usdValueApprox: valuations[i]!.status === 'priced',

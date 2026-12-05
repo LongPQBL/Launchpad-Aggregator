@@ -1,8 +1,9 @@
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 
 const KNOWN_QUOTE_ASSETS: Readonly<Record<string, { symbol: string; logoUri: string }>> = {
-  // Global Dollar (USDG) on Robinhood Chain: matches be/src/pools/tokenMetadata.ts STATIC_BY_CHAIN.
+  // Global Dollar (USDG) and Wrapped Ether (WETH) on Robinhood Chain: matches be/src/pools/tokenMetadata.ts STATIC_BY_CHAIN.
   '4663:0x5fc5360d0400a0fd4f2af552add042d716f1d168': { symbol: 'USDG', logoUri: '/images/tokens/usdg.png' },
+  '4663:0x0bd7d308f8e1639fab988df18a8011f41eacad73': { symbol: 'WETH', logoUri: '/images/tokens/eth.svg' },
 };
 
 export function knownQuoteAsset(chainId: number | undefined, address: string): { symbol: string; logoUri: string } | null {

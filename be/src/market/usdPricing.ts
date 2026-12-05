@@ -1,10 +1,10 @@
-import type { Address } from 'viem';
-import { parseAbi } from 'viem';
+import { formatUnits, parseAbi, type Address } from 'viem';
 import type { Pool } from 'pg';
 import { assertClientMatchesChain } from '../chains/registry.js';
 import { resolveVerifiedFeed } from './quotePricing/feedRegistry.js';
 import { findLatestRound, findRoundAtOrBefore } from './quotePricing/priceRounds.js';
 import { STOCK_REFERENCE_SOURCE } from './quotePricing/stockReference.js';
+import { DERIVED_POOL_SOURCE } from './quotePricing/derivedReference.js';
 
 export interface UsdPriceClient {
   readContract(parameters: { address: Address; abi: readonly unknown[]; functionName: string; args?: readonly unknown[];
@@ -16,10 +16,11 @@ export interface UsdPriceClient {
 
 export interface UsdPrice { priceUsd: number; updatedAt: number; source: 'chainlink' }
 
-// A stock-reference feed has no contract: its price is the newest stored round (see quotePricing/stockReference.ts), subject to the same freshness ceiling.
+// A stock-reference or derived-pool feed has no on-chain aggregator contract: its price is the newest stored round
+// (see quotePricing/stockReference.ts and quotePricing/derivedReference.ts), subject to the same freshness ceiling.
 function priceFromRound(round: { answerRaw: bigint; decimals: number; updatedAt: number } | null, nowMs: number): UsdPrice | null {
-  if (!round) return null;
-  const priceUsd = Number(round.answerRaw) / 10 ** round.decimals;
+  if (!round || round.answerRaw <= 0n) return null;
+  const priceUsd = Number(formatUnits(round.answerRaw, round.decimals));
   if (!Number.isFinite(priceUsd) || priceUsd <= 0 || nowMs - round.updatedAt * 1000 > MAX_PRICE_AGE_MS) return null;
   return { priceUsd, updatedAt: round.updatedAt, source: 'chainlink' };
 }
@@ -98,7 +99,9 @@ export async function readUsdPrice(pool: Pool, client: UsdPriceClient, chainId: 
   const key = `${chainId}:${address}`;
   const feed = await resolveVerifiedFeed(pool, chainId, address);
   if (!feed) return null;
-  if (feed.discoverySource === STOCK_REFERENCE_SOURCE) return priceFromRound(await findLatestRound(pool, chainId, feed.feedAddress), now());
+  if (feed.discoverySource === STOCK_REFERENCE_SOURCE || feed.discoverySource === DERIVED_POOL_SOURCE) {
+    return priceFromRound(await findLatestRound(pool, chainId, feed.feedAddress), now());
+  }
   const cached = cache.get(key);
   if (cached && now() - cached.fetchedAt < CACHE_TTL_MS) return { priceUsd: cached.priceUsd, updatedAt: cached.updatedAt, source: 'chainlink' };
   const failed = failures.get(key);

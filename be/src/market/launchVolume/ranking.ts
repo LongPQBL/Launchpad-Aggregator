@@ -54,6 +54,9 @@ export async function readVolumeRankingPage(pool: Pool, input: VolumeRankPageInp
     cursor !== null, cursor?.rankOrder ?? 0, cursor?.volumeUsd ?? null, cursor?.launchBlock ?? null,
     cursor?.launchTxHash ?? null, cursor?.launchLogIndex ?? null, input.limit + 1,
     ...(input.perChainHead ? [] : [input.headBlock?.toString() ?? null])];
+  const inWindowSql = process.env.API_ONLY_IN_WINDOW_ENTITIES === 'true'
+    ? 'AND l.launch_block >= COALESCE((SELECT ecp.indexed_from_block FROM envio_chain_progress ecp WHERE ecp.chain_id = l.chain_id), 0)'
+    : '';
   const result = await pool.query(`
     SELECT l.chain_id, l.token_address, l.name, l.symbol, l.platform, l.protocol_version, l.token_decimals,
       l.factory_address, l.quote_asset_address, l.quote_asset_symbol, l.quote_asset_decimals, l.lifecycle_status,
@@ -65,6 +68,7 @@ export async function readVolumeRankingPage(pool: Pool, input: VolumeRankPageInp
     FROM launch_volume24h_usd s
     JOIN launches l ON l.chain_id = s.chain_id AND l.token_address = s.token_address
     WHERE ($1::integer[] IS NULL OR l.chain_id = ANY($1)) AND ($2::text[] IS NULL OR l.platform = ANY($2))
+      ${inWindowSql}
       AND l.name IS NOT NULL AND l.symbol IS NOT NULL
       AND ($3::text IS NULL OR l.lifecycle_status = $3)
       AND ($4::text IS NULL OR l.name ILIKE '%' || $4 || '%' OR l.symbol ILIKE '%' || $4 || '%')

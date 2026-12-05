@@ -1,15 +1,138 @@
-import type { Address } from 'viem';
+import { parseAbi, zeroAddress, type Address } from 'viem';
 import type { Database } from '../../db/client.js';
 import type { EnvioReadSource } from '../../envioSync/envioGraphql.js';
 import { mapWithConcurrency } from '../../indexer/concurrency.js';
 import { readV1CoreMetadataOutcomes, readV2CoreMetadataOutcomes } from './coreMetadata.js';
-import { readExtendedTokenMetadataOutcomes, readLaunchTimestamp,
+import { ponsExtendedMetadataAbi, readExtendedTokenMetadataOutcomes, readLaunchTimestamp,
   type BlockReadClient, type ExtendedMetadataReadClient, type ReadOutcome } from './extendedMetadata.js';
-import { claimDueMetadataLaunches, finishCoreMetadataLaunch, finishMetadataLaunch } from './metadataEnrichmentStore.js';
+import { claimDueMetadataLaunches, finishCoreMetadataLaunch, finishMetadataLaunch, type ClaimedMetadataLaunch } from './metadataEnrichmentStore.js';
 import { notifyChanged } from '../../envioSync/notifyChanges.js';
 import { lookupLaunch, repriceNullPricedTrades } from '../../envioSync/incrementalSync.js';
+import { v1GraduationAbi, v1TokenAbi } from './v1/abi.js';
 import type { V1ReadClient } from './v1/state.js';
 import type { V2QuoteClient } from './v2/adapter.js';
+
+const erc20MetadataAbi = parseAbi([
+  'function name() view returns (string)',
+  'function symbol() view returns (string)',
+  'function decimals() view returns (uint8)',
+]);
+
+type MulticallCapableClient = ExtendedMetadataReadClient & BlockReadClient & V1ReadClient & V2QuoteClient & {
+  multicall?(parameters: {
+    contracts: readonly { address: Address; abi: readonly unknown[]; functionName: string; args?: readonly unknown[] }[];
+    allowFailure?: boolean;
+  }): Promise<readonly unknown[]>;
+};
+
+const MULTICALL_CHUNK_SIZE = 200;
+
+function callKey(address: string, functionName: string, args?: readonly unknown[]): string {
+  const argKey = args && args.length > 0 ? args.map((a) => String(a).toLowerCase()).join(',') : '';
+  return `${address.toLowerCase()}:${functionName}:${argKey}`;
+}
+
+async function buildBatchMetadataClient(
+  db: Database,
+  client: MulticallCapableClient,
+  claims: readonly ClaimedMetadataLaunch[],
+): Promise<ExtendedMetadataReadClient & BlockReadClient & V1ReadClient & V2QuoteClient> {
+  const preloadedCalls = new Map<string, { status: 'success'; result: unknown } | { status: 'failure'; error: unknown }>();
+  if (client.multicall && claims.length > 1) {
+    const contracts: { address: Address; abi: readonly unknown[]; functionName: string; args?: readonly unknown[] }[] = [];
+    const queued = new Set<string>();
+    const enqueue = (address: Address, abi: readonly unknown[], functionName: string, args?: readonly unknown[]) => {
+      const key = callKey(address, functionName, args);
+      if (queued.has(key)) return;
+      queued.add(key);
+      contracts.push(args ? { address, abi, functionName, args } : { address, abi, functionName });
+    };
+    for (const claim of claims) {
+      const token = claim.tokenAddress as Address;
+      if (claim.coreMetadataReadState === 'pending') {
+        if (claim.protocolVersion === 'v1') {
+          enqueue(token, v1TokenAbi, 'name');
+          enqueue(token, v1TokenAbi, 'symbol');
+          enqueue(token, v1TokenAbi, 'decimals');
+          enqueue(token, v1TokenAbi, 'liquidityPool');
+          enqueue(claim.factoryAddress as Address, v1GraduationAbi, 'graduationStatus', [token]);
+        } else {
+          enqueue(token, erc20MetadataAbi, 'name');
+          enqueue(token, erc20MetadataAbi, 'symbol');
+          enqueue(token, erc20MetadataAbi, 'decimals');
+          if (claim.quoteAssetSymbol === null && claim.quoteAssetAddress.toLowerCase() !== zeroAddress) {
+            enqueue(claim.quoteAssetAddress as Address, erc20MetadataAbi, 'symbol');
+            enqueue(claim.quoteAssetAddress as Address, erc20MetadataAbi, 'decimals');
+          }
+        }
+      }
+      if (claim.logoReadState === 'pending') enqueue(token, ponsExtendedMetadataAbi, 'logo');
+      if (claim.descriptionReadState === 'pending') enqueue(token, ponsExtendedMetadataAbi, 'description');
+      if (claim.socialsReadState === 'pending') enqueue(token, ponsExtendedMetadataAbi, 'socials');
+    }
+    for (let offset = 0; offset < contracts.length; offset += MULTICALL_CHUNK_SIZE) {
+      const slice = contracts.slice(offset, offset + MULTICALL_CHUNK_SIZE);
+      try {
+        const results = await client.multicall({ contracts: slice, allowFailure: true });
+        for (let i = 0; i < slice.length; i += 1) {
+          const item = slice[i]!;
+          const res = results[i] as { status?: string; result?: unknown; error?: unknown } | undefined;
+          if (!res) continue;
+          const key = callKey(item.address, item.functionName, item.args);
+          if (res.status === 'success') preloadedCalls.set(key, { status: 'success', result: res.result });
+          else preloadedCalls.set(key, { status: 'failure', error: res.error });
+        }
+      } catch {
+        // Transport failure (e.g. 429): leave remaining calls unpreloaded so readOne classifies transport cleanly.
+        break;
+      }
+    }
+  }
+
+  // Pre-load known block timestamps from Postgres observed_blocks and dedupe RPC getBlock per blockNumber.
+  const blockTimestamps = new Map<string, bigint>();
+  const pendingBlocks = [...new Set(claims.filter((c) => c.timestampReadState === 'pending').map((c) => c.launchBlock.toString()))];
+  if (pendingBlocks.length > 0 && claims[0]) {
+    const rows = await db.$client.query<{ block_number: string; timestamp: string | number }>(
+      `SELECT block_number::text AS block_number, timestamp FROM observed_blocks
+       WHERE chain_id = $1 AND block_number = ANY($2::bigint[])`,
+      [claims[0].chainId, pendingBlocks],
+    ).catch(() => ({ rows: [] as { block_number: string; timestamp: string | number }[] }));
+    for (const row of rows.rows) {
+      const ts = Number(row.timestamp);
+      if (Number.isSafeInteger(ts) && ts > 0) blockTimestamps.set(row.block_number, BigInt(ts));
+    }
+  }
+  const inFlightBlocks = new Map<string, Promise<{ timestamp: bigint }>>();
+
+  return {
+    async readContract(parameters: { address: Address; abi: readonly unknown[]; functionName: string; args?: readonly Address[]; blockNumber?: bigint }) {
+      if (parameters.blockNumber === undefined) {
+        const key = callKey(parameters.address, parameters.functionName, parameters.args);
+        const hit = preloadedCalls.get(key);
+        if (hit) {
+          if (hit.status === 'success') return hit.result;
+          throw hit.error ?? new Error(`Multicall failed for ${key}`);
+        }
+      }
+      return client.readContract(parameters);
+    },
+    async getBlock({ blockNumber }) {
+      const key = blockNumber.toString();
+      const cached = blockTimestamps.get(key);
+      if (cached !== undefined) return { timestamp: cached };
+      let pending = inFlightBlocks.get(key);
+      if (!pending) {
+        pending = client.getBlock({ blockNumber }).then((block) => {
+          blockTimestamps.set(key, block.timestamp);
+          return block;
+        }).finally(() => inFlightBlocks.delete(key));
+        inFlightBlocks.set(key, pending);
+      }
+      return pending;
+    },
+  };
+}
 
 export function resolveMetadataBatchLimit(raw: string | undefined): number {
   const limit = raw === undefined ? 10 : Number(raw);
@@ -26,10 +149,11 @@ interface MetadataEnrichmentReport {
 }
 
 export async function enrichMetadataOnce(
-  db: Database, envioPool: EnvioReadSource, client: ExtendedMetadataReadClient & BlockReadClient & V1ReadClient & V2QuoteClient,
+  db: Database, envioPool: EnvioReadSource, client: MulticallCapableClient,
   now: Date, limit = 10,
 ): Promise<MetadataEnrichmentReport> {
   const claims = await claimDueMetadataLaunches(db, now, limit, 600_000);
+  const batchClient = claims.length > 0 ? await buildBatchMetadataClient(db, client, claims) : client;
   let completed = 0;
   let pending = 0;
   let transportFailures = 0;
@@ -42,8 +166,8 @@ export async function enrichMetadataOnce(
     let corePending = false;
     if (claim.coreMetadataReadState === 'pending') {
       const core = claim.protocolVersion === 'v1'
-        ? await readV1CoreMetadataOutcomes(client, claim.tokenAddress as Address, claim.factoryAddress as Address)
-        : await readV2CoreMetadataOutcomes(client, claim.tokenAddress as Address, claim.quoteAssetAddress as Address, claim.quoteAssetSymbol === null);
+        ? await readV1CoreMetadataOutcomes(batchClient, claim.tokenAddress as Address, claim.factoryAddress as Address)
+        : await readV2CoreMetadataOutcomes(batchClient, claim.tokenAddress as Address, claim.quoteAssetAddress as Address, claim.quoteAssetSymbol === null);
       for (const outcome of [core.name, core.symbol, core.decimals, core.graduated, core.quoteAssetSymbol, core.quoteAssetDecimals]) {
         if (outcome.state === 'pending' && outcome.errorKind === 'transport') transportFailures++;
         if (outcome.state === 'pending' && outcome.errorKind === 'unknown') unknownFailures++;
@@ -53,6 +177,11 @@ export async function enrichMetadataOnce(
       // right after a successful save, same as "verified metadata arrives" in the spec's near-
       // realtime design, even if some individual fields (e.g. decimals alone) are still pending.
       if (coreSaved) {
+        // Trigger immediate launch_stats recompute so decimals_unknown clears without waiting for TTL.
+        await db.$client.query(
+          'UPDATE launch_stats SET refresh_requested_at = now() WHERE chain_id = $1 AND token_address = $2',
+          [claim.chainId, claim.tokenAddress],
+        ).catch(() => {});
         await notifyChanged(db, [{ kind: 'launch.changed', chainId: claim.chainId, tokenAddress: claim.tokenAddress }]);
         // Decimals may have just gone from unknown to known — any trade recorded for this launch
         // while they were unknown has a permanently-null price unless repriced now (trades are
@@ -69,9 +198,9 @@ export async function enrichMetadataOnce(
     if (claim.logoReadState === 'pending') functions.push('logo');
     if (claim.descriptionReadState === 'pending') functions.push('description');
     if (claim.socialsReadState === 'pending') functions.push('socials');
-    const extended = await readExtendedTokenMetadataOutcomes(client, claim.tokenAddress as Address, functions);
+    const extended = await readExtendedTokenMetadataOutcomes(batchClient, claim.tokenAddress as Address, functions);
     const timestamp: ReadOutcome<number> = claim.timestampReadState === 'pending'
-      ? await readLaunchTimestamp(client, claim.launchBlock) : { state: 'done', value: null };
+      ? await readLaunchTimestamp(batchClient, claim.launchBlock) : { state: 'done', value: null };
     const results = { ...extended, timestamp };
     for (const outcome of [results.logo, results.description, results.socials, results.timestamp]) {
       if (outcome.state === 'pending' && outcome.errorKind === 'transport') transportFailures++;

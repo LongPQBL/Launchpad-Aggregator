@@ -1,6 +1,6 @@
 import { decodeEventLog, parseAbi, parseAbiItem, type AbiEvent, type Address } from 'viem';
 import type { Pool } from 'pg';
-import { upsertPriceRounds } from './priceRounds.js';
+import { upsertPriceRounds, type PriceRound } from './priceRounds.js';
 import { MAX_PRICE_AGE_SECONDS } from './tradeValuation.js';
 
 export interface BackfillRpcClient {
@@ -9,41 +9,233 @@ export interface BackfillRpcClient {
   getLogs(parameters: { address: Address; fromBlock: bigint; toBlock: bigint; event: AbiEvent }): Promise<readonly {
     blockNumber: bigint; logIndex: number; data: `0x${string}`; topics: readonly `0x${string}`[];
   }[]>;
-  readContract(parameters: { address: Address; abi: readonly unknown[]; functionName: string }): Promise<unknown>;
+  readContract(parameters: { address: Address; abi: readonly unknown[]; functionName: string; args?: readonly unknown[] }): Promise<unknown>;
+  multicall?(parameters: {
+    contracts: readonly { address: Address; abi: readonly unknown[]; functionName: string; args?: readonly unknown[] }[];
+    allowFailure?: boolean;
+  }): Promise<readonly unknown[]>;
 }
 
 const answerUpdatedEvent = parseAbiItem('event AnswerUpdated(int256 indexed current, uint256 indexed roundId, uint256 updatedAt)');
 const decimalsAbi = parseAbi(['function decimals() view returns (uint8)']);
 const aggregatorAbi = parseAbi(['function aggregator() view returns (address)']);
+const roundDataAbi = parseAbi([
+  'function latestRoundData() view returns (uint80 roundId, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound)',
+  'function getRoundData(uint80 _roundId) view returns (uint80 roundId, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound)',
+]);
 
 // A real Robinhood Chain RPC provider rejected a 10,000-block eth_getLogs request with this exact
 // limit (CLAUDE.md, verified live) — a single unchunked call across a wide range (this function's
 // own 24h MAX_PRICE_AGE_SECONDS lookback alone can span far more than 2,000 blocks) would simply
 // fail against that provider (final review, Important 5).
 const MAX_LOG_RANGE_BLOCKS = 2000n;
+// Only engage Chainlink getRoundData() fast-path on wide real-chain windows (> 20k blocks, e.g. 24h on Robinhood = ~345k blocks).
+const ROUND_WALK_THRESHOLD_BLOCKS = 20_000n;
+const ROUND_WALK_BATCH_SIZE = 32;
+const ROUND_WALK_MAX_BATCHES = 16;
+const CHUNK_PACE_MS = 120;
 
 async function getLogsChunked(
   client: BackfillRpcClient, address: Address, fromBlock: bigint, toBlock: bigint, event: AbiEvent,
 ): Promise<Awaited<ReturnType<BackfillRpcClient['getLogs']>>> {
   const chunks: Awaited<ReturnType<BackfillRpcClient['getLogs']>>[] = [];
+  let first = true;
   for (let chunkStart = fromBlock; chunkStart <= toBlock; chunkStart += MAX_LOG_RANGE_BLOCKS) {
+    if (!first && toBlock - fromBlock > ROUND_WALK_THRESHOLD_BLOCKS) {
+      await new Promise((resolve) => setTimeout(resolve, CHUNK_PACE_MS));
+    }
+    first = false;
     const chunkEnd = chunkStart + MAX_LOG_RANGE_BLOCKS - 1n > toBlock ? toBlock : chunkStart + MAX_LOG_RANGE_BLOCKS - 1n;
     chunks.push(await client.getLogs({ address, fromBlock: chunkStart, toBlock: chunkEnd, event }));
   }
   return chunks.flat();
 }
 
-// Binary-searches block numbers for the two unix-second range bounds (viem has no "block at
-// timestamp" RPC call; Chainlink chains don't guarantee one either) — bounded to O(log head) calls.
-async function blockAtOrAfter(client: BackfillRpcClient, targetSeconds: number, head: bigint): Promise<bigint> {
+// Bracketed binary search for block numbers at unix-second bounds. Uses a local linear estimate
+// from head on wide chains so locating a recent timestamp takes ~5-10 RPC calls instead of log2(130M) = 27.
+async function blockAtOrAfter(
+  client: BackfillRpcClient, targetSeconds: number, head: bigint,
+  anchor?: { headTs: number; blocksPerSec: number },
+): Promise<bigint> {
+  if (head <= 0n) return 0n;
   let low = 0n;
   let high = head;
+  if (anchor && anchor.blocksPerSec > 0 && targetSeconds <= anchor.headTs) {
+    const deltaSecs = anchor.headTs - targetSeconds;
+    const estDelta = BigInt(Math.round(deltaSecs * anchor.blocksPerSec));
+    const est = estDelta >= head ? 0n : head - estDelta;
+    let margin = 2048n;
+    let lo = est > margin ? est - margin : 0n;
+    let hi = est + margin < head ? est + margin : head;
+    const loTs = Number((await client.getBlock({ blockNumber: lo })).timestamp);
+    if (loTs < targetSeconds) {
+      low = lo;
+      const hiTs = Number((await client.getBlock({ blockNumber: hi })).timestamp);
+      if (hiTs >= targetSeconds) high = hi;
+      else {
+        while (hi < head) {
+          margin *= 4n;
+          low = hi;
+          hi = hi + margin < head ? hi + margin : head;
+          if (Number((await client.getBlock({ blockNumber: hi })).timestamp) >= targetSeconds) {
+            high = hi;
+            break;
+          }
+        }
+      }
+    } else {
+      high = lo;
+      while (lo > 0n) {
+        margin *= 4n;
+        high = lo;
+        lo = lo > margin ? lo - margin : 0n;
+        if (Number((await client.getBlock({ blockNumber: lo })).timestamp) < targetSeconds) {
+          low = lo;
+          break;
+        }
+      }
+    }
+  }
   while (low < high) {
     const mid = (low + high) / 2n;
     const block = await client.getBlock({ blockNumber: mid });
     if (Number(block.timestamp) < targetSeconds) low = mid + 1n; else high = mid;
   }
   return low;
+}
+
+function decodeAnswerUpdatedLogs(
+  logs: Awaited<ReturnType<BackfillRpcClient['getLogs']>>, aggregatorAddress: Address, decimalsResult: number,
+): PriceRound[] {
+  return logs.map((log) => {
+    const decoded = decodeEventLog({ abi: [answerUpdatedEvent], data: log.data, topics: [...log.topics] as [`0x${string}`, ...`0x${string}`[]], strict: true });
+    if (decoded.args.current <= 0n) throw new Error(`Invalid (non-positive) Chainlink answer for aggregator ${aggregatorAddress}`);
+    return {
+      roundId: decoded.args.roundId, answerRaw: decoded.args.current, decimals: decimalsResult,
+      startedAt: Number(decoded.args.updatedAt), updatedAt: Number(decoded.args.updatedAt),
+      blockNumber: log.blockNumber, logIndex: log.logIndex,
+    };
+  });
+}
+
+function mergeBlockWindows(windows: { from: bigint; to: bigint }[], head: bigint): { from: bigint; to: bigint }[] {
+  if (windows.length === 0) return [];
+  const sorted = windows
+    .map((w) => ({ from: w.from < 0n ? 0n : w.from, to: w.to > head ? head : w.to }))
+    .sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0));
+  const merged: { from: bigint; to: bigint }[] = [];
+  for (const w of sorted) {
+    const prev = merged.at(-1);
+    if (prev && w.from <= prev.to + 1n && w.to - prev.from < MAX_LOG_RANGE_BLOCKS) {
+      if (w.to > prev.to) prev.to = w.to;
+    } else {
+      merged.push({ ...w });
+    }
+  }
+  return merged;
+}
+
+async function fetchRoundsViaChainlinkWalk(
+  client: BackfillRpcClient, feedAddress: Address, aggregatorAddress: Address, decimalsResult: number,
+  effectiveStart: number, rangeEnd: number, head: bigint, anchor: { headTs: number; blocksPerSec: number },
+): Promise<PriceRound[] | null> {
+  let latest: unknown;
+  try {
+    latest = await client.readContract({ address: feedAddress, abi: roundDataAbi, functionName: 'latestRoundData' });
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(latest) || typeof latest[0] !== 'bigint' || typeof latest[1] !== 'bigint' || typeof latest[3] !== 'bigint') {
+    return null;
+  }
+  const latestRoundId = latest[0];
+  const phaseMask = latestRoundId >> 64n;
+  const latestAggRound = latestRoundId & ((1n << 64n) - 1n);
+  if (latestAggRound <= 0n) return null;
+
+  const discovered: { aggRoundId: bigint; updatedAt: number }[] = [];
+  let reachedStart = false;
+  let cursor = latestAggRound;
+
+  const pushTuple = (tuple: unknown): boolean => {
+    if (!Array.isArray(tuple) || typeof tuple[0] !== 'bigint' || typeof tuple[1] !== 'bigint' || typeof tuple[3] !== 'bigint') return false;
+    const updatedAt = Number(tuple[3]);
+    if (!Number.isSafeInteger(updatedAt) || updatedAt <= 0 || tuple[1] <= 0n) return false;
+    const aggRoundId = tuple[0] & ((1n << 64n) - 1n);
+    if (updatedAt <= rangeEnd && updatedAt >= effectiveStart) {
+      discovered.push({ aggRoundId, updatedAt });
+    }
+    if (updatedAt < effectiveStart) {
+      reachedStart = true;
+      return false;
+    }
+    return true;
+  };
+
+  if (!pushTuple(latest)) {
+    if (!reachedStart) return null;
+  } else {
+    cursor = latestAggRound - 1n;
+    for (let batch = 0; batch < ROUND_WALK_MAX_BATCHES && cursor > 0n && !reachedStart; batch += 1) {
+      const count = cursor < BigInt(ROUND_WALK_BATCH_SIZE) ? Number(cursor) : ROUND_WALK_BATCH_SIZE;
+      const contracts = Array.from({ length: count }, (_, idx) => ({
+        address: feedAddress,
+        abi: roundDataAbi,
+        functionName: 'getRoundData' as const,
+        args: [(phaseMask << 64n) | (cursor - BigInt(idx))] as const,
+      }));
+      let batchTuples: (unknown | null)[];
+      if (client.multicall) {
+        const res = await client.multicall({ contracts, allowFailure: true }).catch(() => null);
+        if (!res) return null;
+        batchTuples = res.map((entry) => {
+          const item = entry as { status?: string; result?: unknown } | null;
+          return item && item.status === 'success' ? item.result : null;
+        });
+      } else {
+        batchTuples = await Promise.all(
+          contracts.map((c) => client.readContract({ address: c.address, abi: c.abi, functionName: c.functionName, args: c.args }).catch(() => null)),
+        );
+      }
+      let hitFailureBeforeStart = false;
+      for (const tuple of batchTuples) {
+        if (tuple === null) { hitFailureBeforeStart = true; break; }
+        if (!pushTuple(tuple)) break;
+      }
+      if (hitFailureBeforeStart && !reachedStart) return null;
+      cursor -= BigInt(count);
+    }
+  }
+  if (!reachedStart && cursor > 0n) return null;
+  if (discovered.length === 0) return [];
+
+  // Fetch exact canonical AnswerUpdated logs around each discovered round's estimated block.
+  const halfWindow = 900n;
+  const estWindows = discovered.map(({ updatedAt }) => {
+    const delta = BigInt(Math.round(Math.max(0, anchor.headTs - updatedAt) * anchor.blocksPerSec));
+    const est = delta >= head ? 0n : head - delta;
+    return { from: est > halfWindow ? est - halfWindow : 0n, to: est + halfWindow > head ? head : est + halfWindow };
+  });
+  const merged = mergeBlockWindows(estWindows, head);
+  const byRoundId = new Map<bigint, PriceRound>();
+  for (const w of merged) {
+    const logs = await client.getLogs({ address: aggregatorAddress, fromBlock: w.from, toBlock: w.to, event: answerUpdatedEvent });
+    for (const round of decodeAnswerUpdatedLogs(logs, aggregatorAddress, decimalsResult)) {
+      byRoundId.set(round.roundId, round);
+    }
+  }
+  // If block-time drift placed any round outside its estimated window, locate that round's exact block once.
+  const missed = discovered.filter((d) => !byRoundId.has(d.aggRoundId));
+  for (const m of missed) {
+    const exactBlock = await blockAtOrAfter(client, m.updatedAt, head, anchor);
+    const from = exactBlock > 50n ? exactBlock - 50n : 0n;
+    const to = exactBlock + 50n > head ? head : exactBlock + 50n;
+    const logs = await client.getLogs({ address: aggregatorAddress, fromBlock: from, toBlock: to, event: answerUpdatedEvent });
+    for (const round of decodeAnswerUpdatedLogs(logs, aggregatorAddress, decimalsResult)) {
+      byRoundId.set(round.roundId, round);
+    }
+  }
+  return [...byRoundId.values()];
 }
 
 // `feedAddress` is the PROXY address — the same one callers enqueue jobs under and every read
@@ -61,26 +253,51 @@ export async function backfillRoundsForFeed(
     throw new Error(`Invalid aggregator() response for feed ${feedAddress}`);
   }
   const aggregatorAddress = aggregatorResult as Address;
-  // Widen the window backward by the same freshness ceiling valueTradeUsd enforces — a round
-  // older than that could never be selected anyway, but one within it may be the only round in
-  // force at rangeStart (e.g. a quiet feed whose last update predates this window entirely).
-  const fromBlock = await blockAtOrAfter(client, rangeStart - MAX_PRICE_AGE_SECONDS, head);
-  const toBlock = rangeEnd >= Math.floor(Date.now() / 1000) ? head : await blockAtOrAfter(client, rangeEnd, head);
-  const [logs, decimalsResult] = await Promise.all([
-    getLogsChunked(client, aggregatorAddress, fromBlock, toBlock, answerUpdatedEvent),
+
+  // If a prior completed round_backfill job already covered up to `coveredEnd` inside
+  // `[rangeStart - MAX_PRICE_AGE_SECONDS, rangeStart]`, every round (and its 24h predecessor) up to
+  // `coveredEnd` is already in `quote_usd_price_rounds` — no need to re-scan 24h (~345k blocks) on
+  // every 5-minute rolling window tick.
+  let effectiveStart = rangeStart - MAX_PRICE_AGE_SECONDS;
+  const covered = await pool.query<{ max_end: string | number | null }>(
+    `SELECT MAX(range_end) AS max_end FROM price_jobs
+     WHERE chain_id = $1 AND job_type = 'round_backfill' AND feed_address = $2 AND status = 'done'
+       AND range_end >= $3 AND range_end <= $4`,
+    [chainId, feedAddress.toLowerCase(), effectiveStart, rangeStart],
+  ).catch(() => ({ rows: [] as { max_end: string | number | null }[] }));
+  const maxCoveredEnd = covered.rows[0]?.max_end;
+  if (maxCoveredEnd !== null && maxCoveredEnd !== undefined && Number(maxCoveredEnd) > effectiveStart) {
+    effectiveStart = Math.max(effectiveStart, Number(maxCoveredEnd) - 60);
+  }
+
+  let anchor: { headTs: number; blocksPerSec: number } | undefined;
+  if (head > 10_000n) {
+    const sampleBack = 4096n;
+    const [headBlock, sampleBlock] = await Promise.all([
+      client.getBlock({ blockNumber: head }),
+      client.getBlock({ blockNumber: head - sampleBack }),
+    ]);
+    const headTs = Number(headBlock.timestamp);
+    const dt = headTs - Number(sampleBlock.timestamp);
+    if (dt > 0) anchor = { headTs, blocksPerSec: Number(sampleBack) / dt };
+  }
+
+  const [fromBlock, toBlock, decimalsResult] = await Promise.all([
+    blockAtOrAfter(client, effectiveStart, head, anchor),
+    rangeEnd >= Math.floor(Date.now() / 1000) ? Promise.resolve(head) : blockAtOrAfter(client, rangeEnd, head, anchor),
     client.readContract({ address: aggregatorAddress, abi: decimalsAbi, functionName: 'decimals' }),
   ]);
   if (typeof decimalsResult !== 'number' || !Number.isInteger(decimalsResult) || decimalsResult < 0 || decimalsResult > 255) {
     throw new Error(`Invalid decimals() for aggregator ${aggregatorAddress}`);
   }
-  const rounds = logs.map((log) => {
-    const decoded = decodeEventLog({ abi: [answerUpdatedEvent], data: log.data, topics: [...log.topics] as [`0x${string}`, ...`0x${string}`[]], strict: true });
-    if (decoded.args.current <= 0n) throw new Error(`Invalid (non-positive) Chainlink answer for aggregator ${aggregatorAddress}`);
-    return {
-      roundId: decoded.args.roundId, answerRaw: decoded.args.current, decimals: decimalsResult,
-      startedAt: Number(decoded.args.updatedAt), updatedAt: Number(decoded.args.updatedAt),
-      blockNumber: log.blockNumber, logIndex: log.logIndex,
-    };
-  });
+
+  let rounds: PriceRound[] | null = null;
+  if (anchor && toBlock > fromBlock && toBlock - fromBlock > ROUND_WALK_THRESHOLD_BLOCKS) {
+    rounds = await fetchRoundsViaChainlinkWalk(client, feedAddress, aggregatorAddress, decimalsResult, effectiveStart, rangeEnd, head, anchor);
+  }
+  if (rounds === null) {
+    const logs = await getLogsChunked(client, aggregatorAddress, fromBlock, toBlock, answerUpdatedEvent);
+    rounds = decodeAnswerUpdatedLogs(logs, aggregatorAddress, decimalsResult);
+  }
   return upsertPriceRounds(pool, chainId, feedAddress, rounds);
 }
