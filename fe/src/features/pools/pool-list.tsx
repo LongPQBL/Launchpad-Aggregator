@@ -26,10 +26,16 @@ export type PrimaryLaunchVenue =
 const HIDE_HIGH_FEE_KEY = 'hideHighFeePools';
 
 type PoolSort = 'volume24hUsd' | 'tvlUsd' | 'volume30dUsd' | 'volumeToTvl' | 'age';
-const POOL_SORT_COLUMNS: { label: string; sort: PoolSort; defaultDirection: 'asc' | 'desc'; column: PoolColumnId }[] = [
+const POOL_SORT_COLUMNS: { label: string; sort: PoolSort; defaultDirection: 'asc' | 'desc'; column: PoolColumnId; title?: string }[] = [
   { label: 'TVL', sort: 'tvlUsd', defaultDirection: 'desc', column: 'tvl' },
   { label: '24H Volume', sort: 'volume24hUsd', defaultDirection: 'desc', column: 'volume24h' },
-  { label: '30D Volume', sort: 'volume30dUsd', defaultDirection: 'desc', column: 'volume30d' },
+  {
+    label: '30D Volume',
+    sort: 'volume30dUsd',
+    defaultDirection: 'desc',
+    column: 'volume30d',
+    title: 'Rolling 30-day USD volume. Shows — for pools created before the indexed swap window until 30 full days of swap history are indexed.',
+  },
   { label: '1D Vol/TVL', sort: 'volumeToTvl', defaultDirection: 'desc', column: 'volumeToTvl' },
   { label: 'Age', sort: 'age', defaultDirection: 'asc', column: 'age' },
 ];
@@ -372,11 +378,11 @@ export function PoolList({ page, error = false, tokenAddress, chainId, displayed
         <div role="row" className="md:table-row md:h-10 md:[&>div]:bg-muted [&>div:first-child]:rounded-l-lg [&>div:last-child]:rounded-r-lg">
           <div role="columnheader" style={{ width: poolColumnWidth('index') }} className={cn('text-muted-foreground md:table-cell md:h-10 md:px-4 md:align-middle md:text-sm')}>#</div>
           <div role="columnheader" style={{ width: poolColumnWidth('pool') }} className="text-muted-foreground md:table-cell md:h-10 md:px-4 md:align-middle md:text-sm  ">Pool</div>
-          {POOL_SORT_COLUMNS.map(({ label, sort, defaultDirection, column }) => {
+          {POOL_SORT_COLUMNS.map(({ label, sort, defaultDirection, column, title }) => {
             const active = sortBy === sort;
             return <div key={sort} role="columnheader" style={{ width: poolColumnWidth(column) }} aria-sort={active ? sortDirection === 'asc' ? 'ascending' : 'descending' : undefined}
               className={cn('text-muted-foreground md:table-cell md:h-10 md:px-4 md:align-middle md:text-sm  md:text-right', active && 'text-foreground dark:text-white')}>
-              <button type="button" className={cn('flex items-center gap-1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring', active ? 'text-inherit' : 'text-inherit hover:text-foreground', 'md:ml-auto')}
+              <button type="button" title={title} className={cn('flex items-center gap-1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring', active ? 'text-inherit' : 'text-inherit hover:text-foreground', 'md:ml-auto')}
                 onClick={() => {
                   const direction = active ? sortDirection === 'asc' ? 'desc' : 'asc' : defaultDirection;
                   setSortBy(sort);

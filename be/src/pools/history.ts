@@ -1,5 +1,6 @@
 import type { Pool } from 'pg';
 import { isDirectOracleFeed } from '../market/quotePricing/derivedReference.js';
+import { MAX_PRICE_AGE_SECONDS } from '../market/quotePricing/constants.js';
 import { resolveVerifiedFeed } from '../market/quotePricing/feedRegistry.js';
 import type { UsdPriceClient } from '../market/usdPricing.js';
 import { assetDecimals, readIndexedFromTimestamp, type PoolKey } from './stats.js';
@@ -117,7 +118,7 @@ export async function readPoolHistory(pool: Pool, key: PoolKey, options: { inter
       const quoteAddress = priced.side === 0 ? catalog.currency0 : catalog.currency1;
       const live = await pool.query(`WITH valued AS (
         SELECT d.bucket_start,
-          CASE WHEN r.answer_raw IS NULL OR r.answer_raw <= 0 OR pt.timestamp - r.updated_at < 0 OR pt.timestamp - r.updated_at > 86400 THEN NULL
+          CASE WHEN r.answer_raw IS NULL OR r.answer_raw <= 0 OR pt.timestamp - r.updated_at < 0 OR pt.timestamp - r.updated_at > ${MAX_PRICE_AGE_SECONDS} THEN NULL
             ELSE abs(pt.amount${priced.side}_raw::numeric) * r.answer_raw::numeric / power(10::numeric, r.decimals + $5::int) END AS usd
         FROM unnest($4::bigint[]) AS d(bucket_start)
         JOIN pool_trades pt ON pt.chain_id=$1 AND pt.protocol=$2 AND pt.pool_id=$3

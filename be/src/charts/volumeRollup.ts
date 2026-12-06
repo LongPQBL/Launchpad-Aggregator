@@ -1,9 +1,9 @@
 import type { PoolClient } from 'pg';
+import { MAX_PRICE_AGE_SECONDS } from '../market/quotePricing/constants.js';
 
 // Volume rollups: 60 s buckets are built from the trades of each dirty minute; every coarser interval is
 // rebuilt from the next finer table, so updating today's daily bar never re-reads a day of trades.
 export const VOLUME_INTERVALS = [60, 300, 3600, 14400, 86400] as const;
-const MAX_PRICE_AGE_SECONDS = 86_400;
 
 interface LaunchMinute { chainId: number; tokenAddress: string; bucketStart: number }
 interface PoolMinute { chainId: number; protocol: string; poolId: string; bucketStart: number }

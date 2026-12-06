@@ -4,6 +4,7 @@ import { computePriceChange } from '../market/aggregate.js';
 import { multiplyRationalByUsd } from '../market/price.js';
 import { computeFdvUsd, readTotalSupply } from '../market/tokenStats.js';
 import { isDirectOracleFeed } from '../market/quotePricing/derivedReference.js';
+import { MAX_PRICE_AGE_SECONDS } from '../market/quotePricing/constants.js';
 import { resolveVerifiedFeed } from '../market/quotePricing/feedRegistry.js';
 import { valueTradesUsdBatch } from '../market/quotePricing/tradeValuation.js';
 import { readUsdPrice, type UsdPriceClient } from '../market/usdPricing.js';
@@ -177,7 +178,7 @@ export async function readPoolRollingVolume(pool: Pool, key: PoolKey,
       [scaled, selected.decimals])).rows[0]?.value ?? '0';
     if (dirtyHours.length > 0) {
       const live = await pool.query(`WITH valued AS (
-        SELECT CASE WHEN r.answer_raw IS NULL OR r.answer_raw <= 0 OR pt.timestamp-r.updated_at < 0 OR pt.timestamp-r.updated_at > 86400 THEN NULL
+        SELECT CASE WHEN r.answer_raw IS NULL OR r.answer_raw <= 0 OR pt.timestamp-r.updated_at < 0 OR pt.timestamp-r.updated_at > ${MAX_PRICE_AGE_SECONDS} THEN NULL
           ELSE abs(pt.amount${selected.side}_raw::numeric) * r.answer_raw::numeric / power(10::numeric, r.decimals+$5::int) END AS usd
         FROM pool_trades pt
         JOIN unnest($4::bigint[]) AS d(bucket_start) ON pt.timestamp >= d.bucket_start AND pt.timestamp < d.bucket_start+3600

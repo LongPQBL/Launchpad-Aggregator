@@ -144,4 +144,28 @@ describe('pool volume rollup', () => {
     await rebuild([minute], 'pool');
     expect((await pool.query('SELECT 1 FROM pool_volume_buckets WHERE chain_id = $1', [chainId])).rowCount).toBe(0);
   });
+
+  it('prices swaps within Chainlink 24h heartbeat jitter (<= 86700s) and rejects swaps beyond it', async () => {
+    // Round 1 updated_at is `base - 100`. A swap 86_425s later (25s past 24h) is within MAX_PRICE_AGE_SECONDS (86_700);
+    // a swap 86_701s later exceeds MAX_PRICE_AGE_SECONDS and stays unpriced.
+    const jitterTs = base - 100 + 86_425;
+    const staleTs = base - 100 + 86_701;
+    const jitterMin = Math.floor(jitterTs / 60) * 60;
+    const staleMin = Math.floor(staleTs / 60) * 60;
+    await pool.query(`INSERT INTO pool_trades (chain_id, tx_hash, log_index, protocol, pool_id, block_number, block_hash, timestamp,
+      amount0_raw, amount1_raw, sqrt_price_x96, trader_address, sender_address, fee)
+      VALUES ($1,$2,0,'uniswap_v4',$3,610,$2,$4,$5,'5',$6,$7,$7,3000),
+             ($1,$8,0,'uniswap_v4',$3,611,$8,$9,$5,'5',$6,$7,$7,3000)`,
+    [chainId, `0x${'e9'.repeat(32)}`, poolId, jitterTs, (-e18).toString(), (2n ** 96n).toString(), quote,
+      `0x${'ea'.repeat(32)}`, staleTs]);
+    await rebuild([jitterMin, staleMin], 'pool');
+    const rows = (await pool.query(`SELECT bucket_start::int, unpriced0, usd_scaled0
+      FROM pool_volume_buckets WHERE chain_id = $1 AND interval_seconds = 60 ORDER BY bucket_start`, [chainId])).rows;
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({ bucket_start: jitterMin, unpriced0: 0 });
+    expect(BigInt(String(rows[0]!.usd_scaled0).split('.')[0]!)).toBe(2n * e18);
+    expect(rows[1]).toMatchObject({ bucket_start: staleMin, unpriced0: 1 });
+    await pool.query('DELETE FROM pool_trades WHERE chain_id = $1', [chainId]);
+    await rebuild([jitterMin, staleMin], 'pool');
+  });
 });
