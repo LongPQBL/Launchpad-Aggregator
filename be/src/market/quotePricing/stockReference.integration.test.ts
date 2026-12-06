@@ -205,4 +205,67 @@ describe('syncStockReferenceFeeds', () => {
       await pool.query('DELETE FROM quote_usd_feeds WHERE chain_id = $1 AND quote_asset_address = $2', [CHAIN, asset]);
     }
   });
+
+  it('backfills 1-year daily bars (span=year) when first_trade is older than 90 days', async () => {
+    const asset = '0x000000000000000000000000000000000000e905';
+    const token = '0x000000000000000000000000000000000000a905';
+    const sourceId = `stock-ref-year-src-${CHAIN}`;
+    const venue = `stock-ref-year-venue-${CHAIN}`;
+    const oldTradeTs = NOW - 180 * 86_400; // 180 days ago (> 90d hourly window, < 365d year window)
+    const oldBarBegin = Math.floor((oldTradeTs - 86_400) / 86_400) * 86_400;
+    const requestedUrls: string[] = [];
+    try {
+      await pool.query(
+        `INSERT INTO sources (id, chain_id, version, factory_address, start_block, scanned_to_block, confirmed_to_block, status)
+         VALUES ($1, $2, 'v2', $3, 0, 0, 0, 'caught_up') ON CONFLICT DO NOTHING`,
+        [sourceId, CHAIN, OTHER],
+      );
+      await pool.query(
+        `INSERT INTO quote_usd_feeds (chain_id, quote_asset_address, feed_address, aggregator_address, discovery_source, verification_status, last_checked_at)
+         VALUES ($1, $2, $2, NULL, 'stock-reference', 'verified', now())`,
+        [CHAIN, asset],
+      );
+      await pool.query(
+        `INSERT INTO launches (chain_id, token_address, source_id, name, symbol, token_decimals, platform, protocol_version, factory_address, deployer_address,
+           launch_block, launch_tx_hash, launch_log_index, quote_asset_address, quote_asset_symbol, quote_asset_decimals, lifecycle_status)
+         VALUES ($1, $2, $3, 'YearStock', 'YSTK', 18, 'pons', 'v2', $4, $4, 1, $5, 0, $6, 'AAPL', 18, 'trading')`,
+        [CHAIN, token, sourceId, OTHER, `0x${'c1'.repeat(32)}`, asset],
+      );
+      await pool.query(
+        `INSERT INTO venues (id, chain_id, token_address, kind, ref, source_id, effective_from_block, official)
+         VALUES ($1, $2, $3, 'curve', $3, $4, 1, true)`,
+        [venue, CHAIN, token, sourceId],
+      );
+      await pool.query(
+        `INSERT INTO trades (chain_id, token_address, venue_id, block_number, block_hash, tx_hash, log_index, timestamp,
+           side, token_amount_raw, quote_amount_raw, quote_asset_address, source_event, activity_kind, trader_address)
+         VALUES ($1, $2, $3, $4, $5, $5, 0, $6, 'buy', '1000000000000000000', '1000000000000000000', $7, 'CurveBuy', 'user_trade', $2)`,
+        [CHAIN, token, venue, oldTradeTs, `0x${'c2'.repeat(32)}`, oldTradeTs, asset],
+      );
+      const baseDeps = deps({
+        fetchJson: async (url) => {
+          requestedUrls.push(url);
+          if (url.includes('interval=day&span=year')) {
+            return { results: [{ historicals: [{ begins_at: new Date(oldBarBegin * 1000).toISOString(), close_price: '215.50' }] }] };
+          }
+          return { results: [{ historicals: [] }] };
+        },
+        symbolOf: async (address) => (address.toLowerCase() === asset ? 'AAPL' : null),
+      });
+      await syncStockReferenceFeeds(pool, CHAIN, baseDeps, new Date(NOW * 1000));
+      expect(requestedUrls.some((u) => u.includes('interval=day&span=year'))).toBe(true);
+      const valued = await valueTradeUsd(pool, CHAIN, asset, {
+        timestamp: oldTradeTs, quoteAmountRaw: 10n ** 18n, quoteAssetDecimals: 18,
+        blockNumber: BigInt(oldTradeTs), logIndex: 0,
+      });
+      expect(valued).toEqual({ status: 'priced', usdValue: '215.5' });
+    } finally {
+      await pool.query('DELETE FROM trades WHERE chain_id = $1 AND token_address = $2', [CHAIN, token]);
+      await pool.query('DELETE FROM venues WHERE chain_id = $1 AND id = $2', [CHAIN, venue]);
+      await pool.query('DELETE FROM launches WHERE chain_id = $1 AND token_address = $2', [CHAIN, token]);
+      await pool.query('DELETE FROM sources WHERE id = $1', [sourceId]);
+      await pool.query('DELETE FROM quote_usd_price_rounds WHERE chain_id = $1 AND feed_address = $2', [CHAIN, asset]);
+      await pool.query('DELETE FROM quote_usd_feeds WHERE chain_id = $1 AND quote_asset_address = $2', [CHAIN, asset]);
+    }
+  });
 });

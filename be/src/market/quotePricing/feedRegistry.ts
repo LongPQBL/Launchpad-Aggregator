@@ -80,6 +80,13 @@ export async function upsertQuoteFeed(pool: Pool, feed: {
       [feed.chainId, quoteAsset, feedAddress, feed.aggregatorAddress?.toLowerCase() ?? null, feed.discoverySource,
         feed.verificationStatus, feed.now],
     );
+    if (feed.verificationStatus === 'verified') {
+      await client.query(
+        `UPDATE price_jobs SET status = 'done', lease_id = NULL, lease_until = NULL, last_error = NULL
+         WHERE chain_id = $1 AND job_type = 'feed_resolution' AND quote_asset_address = $2 AND status = 'pending'`,
+        [feed.chainId, quoteAsset],
+      );
+    }
     const before = previous.rows[0];
     const mappingChanged = before === undefined || before.feed_address !== feedAddress || before.verification_status !== feed.verificationStatus;
     if (mappingChanged) {

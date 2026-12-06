@@ -14,7 +14,8 @@ export const STOCK_REFERENCE_SOURCE = 'stock-reference';
 
 const HISTORICALS_URL = 'https://api.robinhood.com/marketdata/historicals/';
 const DECIMALS = 8;
-const HISTORY_SECONDS = 90 * 86_400;
+const HISTORY_SECONDS = 365 * 86_400;
+const HOURLY_HISTORY_SECONDS = 90 * 86_400;
 // `logIndex` is a Postgres integer: the largest value places the round after every trade of the block it is located in.
 const MAX_LOG_INDEX = 2_147_483_647;
 // Synthetic carry-forward rounds occupy `[1e13, 2e13)`, disjoint from small Chainlink aggregator IDs,
@@ -34,8 +35,9 @@ const DOWNSTREAM_MAX_PRICE_AGE_SECONDS = MAX_PRICE_AGE_SECONDS;
 export interface StockBar { begins_at: string; close_price: string }
 export type BlockLocate = (seconds: number) => Promise<{ block: bigint; timestamp: number } | null>;
 // `lookbackSeconds` is how far back a window's bars are stored (the API may return more).
-interface Window { interval: '5minute' | 'hour'; span: 'day' | 'week' | '3month'; barSeconds: number; lookbackSeconds: number }
-const HOURLY_HISTORY: Window = { interval: 'hour', span: '3month', barSeconds: 3600, lookbackSeconds: HISTORY_SECONDS };
+interface Window { interval: '5minute' | 'hour' | 'day'; span: 'day' | 'week' | '3month' | 'year'; barSeconds: number; lookbackSeconds: number }
+const DAILY_YEAR: Window = { interval: 'day', span: 'year', barSeconds: 86_400, lookbackSeconds: HISTORY_SECONDS };
+const HOURLY_HISTORY: Window = { interval: 'hour', span: '3month', barSeconds: 3600, lookbackSeconds: HOURLY_HISTORY_SECONDS };
 const HOURLY_WEEK: Window = { interval: 'hour', span: 'week', barSeconds: 3600, lookbackSeconds: 7 * 86_400 };
 const RECENT_WEEK: Window = { interval: '5minute', span: 'week', barSeconds: 300, lookbackSeconds: 7 * 86_400 };
 const RECENT_DAY: Window = { interval: '5minute', span: 'day', barSeconds: 300, lookbackSeconds: 86_400 };
@@ -176,7 +178,9 @@ async function bridgeMarketClosureGaps(
     const cur = anchors[i]!;
     const next = anchors[i + 1]!;
     const span = next.updatedAt - cur.updatedAt;
-    if (span > CLOSURE_GAP_MIN_SECONDS && span <= CLOSURE_GAP_MAX_SECONDS) {
+    // Consecutive weekday daily bars (86_400s) already sit within DOWNSTREAM_MAX_PRICE_AGE_SECONDS (86_700s),
+    // so interior gaps only need bridging when they exceed downstream freshness (e.g. weekend 48-72h / 24.5h Sat->Sun).
+    if (span > DOWNSTREAM_MAX_PRICE_AGE_SECONDS && span <= CLOSURE_GAP_MAX_SECONDS) {
       gaps.push({ start: cur, endTime: next.updatedAt, isOpenTail: false });
     }
   }
@@ -186,6 +190,17 @@ async function bridgeMarketClosureGaps(
     gaps.push({ start: last, endTime: nowSeconds, isOpenTail: true });
   }
   if (gaps.length === 0) return 0;
+
+  // Load already-stored synthetic carry-forward round IDs so steady-state ticks never re-locate historical weekends.
+  const existingSynthetic = new Set<string>(
+    (await pool.query<{ round_id: string }>(
+      `SELECT round_id::text AS round_id FROM quote_usd_price_rounds
+       WHERE chain_id = $1 AND feed_address = $2 AND updated_at >= $3 AND updated_at <= $4
+         AND round_id >= $5::numeric AND round_id < $6::numeric`,
+      [chainId, feedAddress.toLowerCase(), since, nowSeconds,
+        SYNTHETIC_CARRY_ROUND_ID_OFFSET.toString(), SYNTHETIC_CARRY_ROUND_ID_END.toString()],
+    )).rows.map((r) => String(r.round_id)),
+  );
 
   let historyBars: { end: number; bar: StockBar }[] | null = null;
   const loadHistoryBars = async () => {
@@ -203,9 +218,10 @@ async function bridgeMarketClosureGaps(
   };
 
   const toInsert: PriceRound[] = [];
-  const bars = await loadHistoryBars();
+  const hourlyFloor = nowSeconds - HOURLY_HISTORY_SECONDS;
   for (const gap of gaps) {
-    // 1. Collect any real Robinhood 24/7 hourly bars strictly inside this gap.
+    // 1. Collect any real Robinhood 24/7 hourly bars strictly inside this gap (only when gap overlaps the 90d hourly window).
+    const bars = gap.endTime > hourlyFloor ? await loadHistoryBars() : [];
     const inGap = bars.filter(({ end }) => end > gap.start.updatedAt && end < gap.endTime);
     const barRounds = await barsToRounds(
       inGap.map((b) => b.bar),
@@ -230,13 +246,17 @@ async function bridgeMarketClosureGaps(
       const isLastSegment = i + 1 === chain.length;
       const bTime = isLastSegment ? gap.endTime : chain[i + 1]!.updatedAt;
       const subSpan = bTime - a.updatedAt;
-      if (subSpan <= CLOSURE_GAP_MIN_SECONDS || subSpan > CLOSURE_GAP_MAX_SECONDS) continue;
+      const minGap = gap.isOpenTail && isLastSegment ? CLOSURE_GAP_MIN_SECONDS : DOWNSTREAM_MAX_PRICE_AGE_SECONDS;
+      if (subSpan <= minGap || subSpan > CLOSURE_GAP_MAX_SECONDS) continue;
       const maxTarget = gap.isOpenTail && isLastSegment ? Math.min(bTime - 1, openTailMaxTarget) : bTime - 1;
       for (let t = a.updatedAt + CLOSURE_STEP_SECONDS; t <= maxTarget; t += CLOSURE_STEP_SECONDS) {
-        syntheticTargets.push({ ts: t, answerRaw: a.answerRaw, decimals: a.decimals, startedAt: a.updatedAt });
+        if (!existingSynthetic.has((SYNTHETIC_CARRY_ROUND_ID_OFFSET + BigInt(t)).toString())) {
+          syntheticTargets.push({ ts: t, answerRaw: a.answerRaw, decimals: a.decimals, startedAt: a.updatedAt });
+        }
       }
       const lastEmitted = syntheticTargets[syntheticTargets.length - 1]?.ts ?? a.updatedAt;
-      if (gap.isOpenTail && isLastSegment && bTime - lastEmitted > CLOSURE_GAP_MIN_SECONDS && maxTarget > lastEmitted) {
+      if (gap.isOpenTail && isLastSegment && bTime - lastEmitted > CLOSURE_GAP_MIN_SECONDS && maxTarget > lastEmitted
+        && !existingSynthetic.has((SYNTHETIC_CARRY_ROUND_ID_OFFSET + BigInt(maxTarget)).toString())) {
         syntheticTargets.push({ ts: maxTarget, answerRaw: a.answerRaw, decimals: a.decimals, startedAt: a.updatedAt });
       }
     }
@@ -362,9 +382,10 @@ export async function syncStockReferenceFeeds(pool: Pool, chainId: number, deps:
       report.feeds += 1;
       const oldest = Number(row.oldest);
       const newest = Number(row.newest);
-      // History only reaches back to a day before the first trade that needs a price (older rounds could never value anything), and only as far as the
-      // price API's three months. When an older trade shows up later, the next pass extends the history back to it.
+      // History reaches back to a day before the first trade that needs a price, up to 1 year (daily bars for >90d,
+      // hourly bars within 90d, 5-minute bars for recent trades). When an older trade shows up later, the next pass extends back to it.
       const needFrom = Math.max(nowSeconds - HISTORY_SECONDS, (row.first_trade === null ? nowSeconds : Number(row.first_trade)) - 86_400);
+      const hourlyFloor = nowSeconds - HOURLY_HISTORY_SECONDS;
       const store = async (window: Window, from: number, to: number) => {
         const bars = (await fetchBars(deps, symbol, window)).filter((bar) => {
           const end = Math.floor(Date.parse(bar.begins_at) / 1000) + window.barSeconds;
@@ -372,7 +393,15 @@ export async function syncStockReferenceFeeds(pool: Pool, chainId: number, deps:
         });
         report.inserted += await upsertPriceRounds(pool, chainId, row.feed_address, await barsToRounds(bars, window.barSeconds, nowSeconds, from, cachedLocate));
       };
-      if (oldest === 0 || oldest > needFrom + 2 * 3600) await store(HOURLY_HISTORY, needFrom, oldest === 0 ? nowSeconds : oldest);
+      if (needFrom < hourlyFloor && (oldest === 0 || oldest > needFrom + 2 * 86_400)) {
+        const dailyTo = oldest === 0 ? hourlyFloor : Math.min(oldest, hourlyFloor);
+        if (dailyTo > needFrom) await store(DAILY_YEAR, needFrom, dailyTo);
+      }
+      const hourlyFrom = Math.max(needFrom, hourlyFloor);
+      if (oldest === 0 || oldest > hourlyFrom + 2 * 3600) {
+        const hourlyTo = oldest === 0 ? nowSeconds : oldest;
+        if (hourlyTo > hourlyFrom) await store(HOURLY_HISTORY, hourlyFrom, hourlyTo);
+      }
       const recent = newest > 0 && nowSeconds - newest > 6 * 3600 ? RECENT_WEEK : RECENT_DAY;
       await store(recent, Math.max(newest, needFrom, nowSeconds - recent.lookbackSeconds), nowSeconds);
       report.inserted += await bridgeMarketClosureGaps(pool, chainId, row.feed_address, symbol, nowSeconds, deps, cachedLocate, false);

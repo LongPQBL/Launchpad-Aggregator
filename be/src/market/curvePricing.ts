@@ -496,6 +496,7 @@ export async function applyCurvePricingOnce(pool: Pool, envioPool: EnvioReadSour
       let afterLogIndex: number;
       let fromScratch = false;
       let useLatestAnchor = false;
+      let useGraduatedExecutionFallback = false;
       let anchorBlock: bigint | null = null;
       let launchInitialSupply: bigint | undefined;
       const historyStart = historyStartBlockFromEnv();
@@ -523,6 +524,11 @@ export async function applyCurvePricingOnce(pool: Pool, envioPool: EnvioReadSour
           if (sweepBlock === null && isHistoricalStateUnavailable(error) && client.getBlockNumber) {
             useLatestAnchor = true;
             reserves = { quote: 0n, token: 0n };
+          } else if (sweepBlock !== null && isHistoricalStateUnavailable(error)) {
+            // Non-archive RPC fallback for permanently closed (swept/graduated) V2 curves whose launchBlock state was pruned:
+            // use each canonical event's exact BigInt execution price (`quoteAmountRaw / tokenAmountRaw`) directly instead of failing forever.
+            useGraduatedExecutionFallback = true;
+            reserves = { quote: 0n, token: 0n };
           } else {
             throw error;
           }
@@ -530,11 +536,25 @@ export async function applyCurvePricingOnce(pool: Pool, envioPool: EnvioReadSour
       }
       const dueTrades = await readDueTrades(pool, launch.chainId, launch.tokenAddress, afterBlock, afterLogIndex);
       if (dueTrades.length === 0) return;
-      const feeTaxByTrade = await readFeeTaxBatch(pool, envioPool, tables.rawCurveTradeTable, launch.chainId,
-        dueTrades.filter((trade) => trade.sourceEvent !== 'BuybackLocked'));
+      const feeTaxByTrade = useGraduatedExecutionFallback
+        ? new Map<string, { feeRaw: bigint; taxRaw: bigint }>()
+        : await readFeeTaxBatch(pool, envioPool, tables.rawCurveTradeTable, launch.chainId,
+          dueTrades.filter((trade) => trade.sourceEvent !== 'BuybackLocked'));
       let updates: { txHash: string; logIndex: number; priceNumeratorRaw: string; priceDenominatorRaw: string }[] = [];
       const last = dueTrades[dueTrades.length - 1]!;
-      if (useLatestAnchor) {
+      if (useGraduatedExecutionFallback) {
+        for (const trade of dueTrades) {
+          const exec = curveTradeExecutionPrice(trade.quoteAmountRaw, trade.tokenAmountRaw, launch.tokenDecimals, launch.quoteAssetDecimals);
+          if (exec) {
+            updates.push({
+              txHash: trade.txHash,
+              logIndex: trade.logIndex,
+              priceNumeratorRaw: exec.priceNumeratorRaw.toString(),
+              priceDenominatorRaw: exec.priceDenominatorRaw.toString(),
+            });
+          }
+        }
+      } else if (useLatestAnchor) {
         const anchored = await priceActiveCurveFromLatestReserves(client, launch, dueTrades, feeTaxByTrade, undefined, { preWindow: isPreWindow });
         anchorBlock = anchored.anchorBlock;
         reserves = anchored.reserves;
@@ -573,8 +593,15 @@ export async function applyCurvePricingOnce(pool: Pool, envioPool: EnvioReadSour
         }
         if (fromScratch) {
           if (sweepBlock !== null && last.blockNumber >= sweepBlock) {
-            // Nothing to compare when the sweep is in the launch block itself (no earlier state exists).
-            if (sweepBlock - 1n >= launch.launchBlock) await assertReplayMatchesChain(client, launch, beforeSweep ?? reserves, sweepBlock - 1n);
+            // Nothing to compare when the sweep is in the launch block itself (no earlier state exists);
+            // on pruned non-archive RPCs, accept the replay when sweepBlock - 1 state is no longer retained.
+            if (sweepBlock - 1n >= launch.launchBlock) {
+              try {
+                await assertReplayMatchesChain(client, launch, beforeSweep ?? reserves, sweepBlock - 1n);
+              } catch (error) {
+                if (!isHistoricalStateUnavailable(error)) throw error;
+              }
+            }
           } else {
             try {
               await assertReplayMatchesChain(client, launch, reserves, last.blockNumber);

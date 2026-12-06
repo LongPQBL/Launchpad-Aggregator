@@ -350,4 +350,42 @@ describe('applyCurvePricingOnce', () => {
       txB.release();
     }
   });
+
+  it('prices a swept/graduated V2 curve via canonical execution prices when non-archive RPC prunes launchBlock state', async () => {
+    await pool.query('DELETE FROM launch_curve_reserves WHERE chain_id = $1', [chainId]);
+    await pool.query('DELETE FROM trades WHERE chain_id = $1', [chainId]);
+    await pool.query('DELETE FROM lifecycle_transitions WHERE chain_id = $1', [chainId]);
+    await pool.query(
+      `INSERT INTO lifecycle_transitions (chain_id, token_address, source_id, source_log_id, phase, kind, block_number, block_hash, tx_hash, log_index)
+       VALUES ($1, $2, $3, NULL, 1, 'swept', 150, $4, $5, 9)`,
+      [chainId, token, source, hash('sw1'), hash('sw2')],
+    );
+    await pool.query(
+      `INSERT INTO trades (chain_id, token_address, venue_id, block_number, block_hash, tx_hash, log_index, timestamp,
+        side, token_amount_raw, quote_amount_raw, quote_asset_address, source_event, activity_kind, trader_address)
+       VALUES ($1, $2, $3, 120, $4, $5, 0, 1700000010, 'buy', '1000000000000000000', '2500000000000000000', $6, 'CurveBuy', 'user_trade', $2)`,
+      [chainId, token, venueId, hash('gr1'), hash('gr2'), quote],
+    );
+    const prunedRpc = {
+      readContract: async () => {
+        throw new Error('historical state 0xdeadbeef is not available');
+      },
+    };
+    try {
+      const report = await applyCurvePricingOnce(pool, envioPool, prunedRpc as never, 10, new Date(), tables);
+      expect(report).toEqual({ processed: 1, pricedTrades: 1, failed: 0 });
+      const tradeRow = (await pool.query(
+        'SELECT price_numerator_raw, price_denominator_raw FROM trades WHERE chain_id = $1 AND tx_hash = $2',
+        [chainId, hash('gr2')],
+      )).rows[0];
+      expect(tradeRow).toEqual({ price_numerator_raw: '2500000000000000000', price_denominator_raw: '1000000000000000000' });
+      const cpRow = (await pool.query(
+        'SELECT last_block_number, last_log_index FROM launch_curve_reserves WHERE chain_id = $1 AND token_address = $2',
+        [chainId, token],
+      )).rows[0];
+      expect(cpRow).toEqual({ last_block_number: '120', last_log_index: 0 });
+    } finally {
+      await pool.query('DELETE FROM lifecycle_transitions WHERE chain_id = $1', [chainId]);
+    }
+  });
 });

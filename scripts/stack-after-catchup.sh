@@ -51,5 +51,6 @@ npm run -w be prices:backfill-history -- --concurrency 8 || true
 npm run -w be candles:backfill
 npm run -w be charts:backfill-volume -- --concurrency 6
 npm run -w be launch-volume:backfill
+POOL_PARITY_APPLY=true npm run -w be pools:parity -- --auto || true
 date -u +%FT%TZ > "$marker"
 echo "$(date -u +%FT%TZ) after-catchup backfill complete."

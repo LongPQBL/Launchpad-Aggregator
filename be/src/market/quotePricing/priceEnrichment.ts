@@ -2,7 +2,7 @@ import type { Pool } from 'pg';
 import type { Address } from 'viem';
 import { claimDuePriceJobs, enqueueRoundBackfillJob, finishPriceJob } from './priceJobStore.js';
 import { discoverAndVerifyFeed, type DiscoveryClient } from './feedDiscovery.js';
-import { isAggregatorBackfillableFeed, resolveVerifiedFeedByFeedAddress, upsertQuoteFeed } from './feedRegistry.js';
+import { isAggregatorBackfillableFeed, resolveVerifiedFeed, resolveVerifiedFeedByFeedAddress, upsertQuoteFeed } from './feedRegistry.js';
 import { backfillRoundsForFeed, syncLatestAggregatorRounds, type BackfillRpcClient } from './roundBackfill.js';
 
 export async function syncLiveAggregatorHeads(
@@ -27,6 +27,12 @@ export async function enrichPricesOnce(
   let pending = 0;
   for (const job of claims) {
     if (job.jobType === 'feed_resolution') {
+      const existing = await resolveVerifiedFeed(pool, chainId, job.quoteAssetAddress as Address);
+      if (existing && existing.aggregatorAddress !== null) {
+        await finishPriceJob(pool, job, { ok: true }, now);
+        done++;
+        continue;
+      }
       const result = await discoverAndVerifyFeed(client, lookupBySymbol, job.quoteAssetAddress as Address);
       if (result) {
         await upsertQuoteFeed(pool, { chainId, quoteAssetAddress: job.quoteAssetAddress as Address,
@@ -35,6 +41,10 @@ export async function enrichPricesOnce(
         // a newly verified feed gets its last-24h history backfilled immediately.
         const nowSeconds = Math.floor(now.getTime() / 1000);
         await enqueueRoundBackfillJob(pool, chainId, result.feedAddress, nowSeconds - 86_400, nowSeconds);
+        await finishPriceJob(pool, job, { ok: true }, now);
+        done++;
+      } else if (existing) {
+        // Already verified via stock-reference or derived-pool; no directory Chainlink feed exists yet, so close the resolution job cleanly.
         await finishPriceJob(pool, job, { ok: true }, now);
         done++;
       } else {

@@ -102,4 +102,20 @@ describe('enrichPricesOnce', () => {
       { ok: false, errorKind: 'rejected', error: 'feed has no on-chain aggregator' }, expect.anything());
     expect(report).toEqual({ claimed: 1, done: 0, pending: 1 });
   });
+
+  it('closes a feed-resolution job as done immediately when the quote asset already has a verified feed', async () => {
+    vi.mocked(feedDiscovery.discoverAndVerifyFeed).mockReset();
+    vi.mocked(priceJobStore.finishPriceJob).mockReset();
+    vi.mocked(priceJobStore.claimDuePriceJobs).mockResolvedValue([
+      { id: 'j7', jobType: 'feed_resolution', quoteAssetAddress: '0xseeded', feedAddress: null, rangeStart: null, rangeEnd: null, attempts: 0, leaseId: 'l7' },
+    ]);
+    vi.mocked(feedRegistry.resolveVerifiedFeed).mockResolvedValueOnce({
+      chainId: 4663, quoteAssetAddress: '0xseeded' as never, feedAddress: '0xfeed' as never,
+      aggregatorAddress: '0xagg' as never, discoverySource: 'known-seed-2026-10-04', verificationStatus: 'verified',
+    });
+    const report = await enrichPricesOnce({} as never, {} as never, 4663, new Date(), vi.fn());
+    expect(feedDiscovery.discoverAndVerifyFeed).not.toHaveBeenCalled();
+    expect(priceJobStore.finishPriceJob).toHaveBeenCalledWith(expect.anything(), expect.anything(), { ok: true }, expect.anything());
+    expect(report).toEqual({ claimed: 1, done: 1, pending: 0 });
+  });
 });
