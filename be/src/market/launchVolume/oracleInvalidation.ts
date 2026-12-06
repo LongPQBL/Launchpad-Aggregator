@@ -1,8 +1,9 @@
 import { sql, type SQL } from 'drizzle-orm';
+import { MAX_PRICE_AGE_SECONDS } from '../quotePricing/constants.js';
 import { invalidateLaunchVolume, type LaunchKey, type SqlExecutor } from './store.js';
 
 const VOLUME_WINDOW_SECONDS = 86_400;
-const PRICE_FRESHNESS_SECONDS = 86_400;
+const PRICE_FRESHNESS_SECONDS = MAX_PRICE_AGE_SECONDS;
 const CLOCK_SKEW_MARGIN_SECONDS = 300;
 
 export interface PriceChange {

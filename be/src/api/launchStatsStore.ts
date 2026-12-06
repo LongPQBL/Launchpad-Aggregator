@@ -4,16 +4,25 @@ import { NULL_TVL } from '../market/tvlStats.js';
 
 export interface LaunchKeyRef { chainId: number; tokenAddress: string }
 export interface LaunchStatsSnapshot { stats: StatsFields; computedAt: Date }
+export interface WriteLaunchStatsOptions {
+  /** Preserve existing 52W quote extrema when the latest recompute only saw a transient dirty candle bucket. */
+  preserveWeek52Quote?: boolean;
+  /** Preserve existing 52W USD extrema when the latest recompute only saw a transient dirty candle bucket. */
+  preserveWeek52Usd?: boolean;
+}
 
 // `startedAt` is when the inputs were read: a refresh requested after that moment is not satisfied by this write and stays queued.
 export async function writeLaunchStats(pool: Pool, chainId: number, tokenAddress: string, stats: StatsFields, computedAt: Date,
-  startedAt: Date = computedAt): Promise<void> {
+  startedAt: Date = computedAt, options: WriteLaunchStatsOptions = {}): Promise<void> {
+  const preserveWeek52Quote = options.preserveWeek52Quote === true;
+  const preserveWeek52Usd = options.preserveWeek52Usd === true;
   // Skips a launch that was removed (for example by reorg repair) after it was read for recomputation.
   await pool.query(`INSERT INTO launch_stats (chain_id, token_address, stats, computed_at, refresh_requested_at)
     SELECT chain_id, token_address, $3, $4,
-      CASE WHEN $3::jsonb->>'tvlUnavailableReason' = 'rpc_behind_launch' THEN now() ELSE NULL END
+      CASE WHEN $3::jsonb->>'tvlUnavailableReason' = 'rpc_behind_launch' OR $6 OR $7 THEN now() ELSE NULL END
     FROM launches WHERE chain_id = $1 AND token_address = $2
-    ON CONFLICT (chain_id, token_address) DO UPDATE SET stats = CASE
+    ON CONFLICT (chain_id, token_address) DO UPDATE SET stats = (
+      CASE
         WHEN EXCLUDED.stats->>'tvlUnavailableReason' IN ('chain_read_failed', 'quote_price_read_failed', 'onchain_read_failed', 'rpc_behind_launch')
         THEN EXCLUDED.stats || jsonb_strip_nulls(jsonb_build_object(
           'tvlUsd', CASE WHEN EXCLUDED.stats->>'tvlUsd' IS NULL THEN launch_stats.stats->'tvlUsd' ELSE NULL END,
@@ -24,7 +33,13 @@ export async function writeLaunchStats(pool: Pool, chainId: number, tokenAddress
           'fdvUsd', CASE WHEN EXCLUDED.stats->>'fdvUsd' IS NULL THEN launch_stats.stats->'fdvUsd' ELSE NULL END,
           'marketCapUsd', CASE WHEN EXCLUDED.stats->>'marketCapUsd' IS NULL THEN launch_stats.stats->'marketCapUsd' ELSE NULL END,
           'priceUsd', CASE WHEN EXCLUDED.stats->>'priceUsd' IS NULL THEN launch_stats.stats->'priceUsd' ELSE NULL END))
-        ELSE EXCLUDED.stats END,
+        ELSE EXCLUDED.stats END
+      ) || jsonb_strip_nulls(jsonb_build_object(
+        'week52High', CASE WHEN $6 AND EXCLUDED.stats->>'week52High' IS NULL THEN launch_stats.stats->'week52High' ELSE NULL END,
+        'week52Low', CASE WHEN $6 AND EXCLUDED.stats->>'week52Low' IS NULL THEN launch_stats.stats->'week52Low' ELSE NULL END,
+        'week52HighUsd', CASE WHEN $7 AND EXCLUDED.stats->>'week52HighUsd' IS NULL THEN launch_stats.stats->'week52HighUsd' ELSE NULL END,
+        'week52LowUsd', CASE WHEN $7 AND EXCLUDED.stats->>'week52LowUsd' IS NULL THEN launch_stats.stats->'week52LowUsd' ELSE NULL END
+      )),
       computed_at = CASE
         WHEN EXCLUDED.stats->>'tvlUnavailableReason' IN ('chain_read_failed', 'quote_price_read_failed', 'onchain_read_failed', 'rpc_behind_launch')
           AND (
@@ -36,10 +51,10 @@ export async function writeLaunchStats(pool: Pool, chainId: number, tokenAddress
         THEN launch_stats.computed_at
         ELSE EXCLUDED.computed_at END,
       refresh_requested_at = CASE
-        WHEN EXCLUDED.stats->>'tvlUnavailableReason' = 'rpc_behind_launch' THEN COALESCE(launch_stats.refresh_requested_at, now())
+        WHEN EXCLUDED.stats->>'tvlUnavailableReason' = 'rpc_behind_launch' OR $6 OR $7 THEN COALESCE(launch_stats.refresh_requested_at, now())
         WHEN launch_stats.refresh_requested_at > $5 THEN launch_stats.refresh_requested_at
         ELSE NULL END`,
-  [chainId, tokenAddress.toLowerCase(), JSON.stringify(stats), computedAt, startedAt]);
+  [chainId, tokenAddress.toLowerCase(), JSON.stringify(stats), computedAt, startedAt, preserveWeek52Quote, preserveWeek52Usd]);
 }
 
 // Price, FDV, market cap, TVL and the 1h/1d changes move with the market, so a stored figure older than this is unavailable

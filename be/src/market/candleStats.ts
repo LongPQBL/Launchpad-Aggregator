@@ -5,7 +5,7 @@ const DAY = 86400;
 const MINUTE = 60;
 const FIFTY_TWO_WEEKS = 52 * 7 * DAY;
 
-export interface CandleHighLow { high: string | null; low: string | null; complete: boolean }
+export interface CandleHighLow { high: string | null; low: string | null; complete: boolean; dirty?: boolean }
 
 /**
  * Use daily candles for complete UTC days and minute candles for the two partial days.
@@ -28,7 +28,9 @@ export async function read52WeekHighLowFromCandles(
       AND d.bucket_start >= $3 AND d.bucket_start < $4) AS dirty,
     EXISTS (SELECT 1 FROM candle_unpriced_buckets u WHERE u.chain_id = $1 AND u.token_address = $2
       AND u.bucket_start >= $3 AND u.bucket_start < $4) AS unpriced`, params.slice(0, 4));
-  if (status.rows[0]?.dirty || status.rows[0]?.unpriced) return { high: null, low: null, complete: false };
+  const isDirty = Boolean(status.rows[0]?.dirty);
+  const isUnpriced = Boolean(status.rows[0]?.unpriced);
+  if (isDirty || isUnpriced) return { high: null, low: null, complete: false, ...(isDirty && !isUnpriced ? { dirty: true } : {}) };
   const result = await pool.query(`SELECT max(high::numeric)::text AS high, min(low::numeric)::text AS low
     FROM candles c WHERE c.chain_id = $1 AND c.token_address = $2 AND (
       (c.interval_seconds = 86400 AND c.bucket_start >= $5 AND c.bucket_start < $6)
@@ -55,7 +57,8 @@ export async function read52WeekHighLowUsd(
     pool.query(`SELECT 1 FROM candle_dirty_buckets WHERE chain_id = $1 AND token_address = $2
       AND bucket_start >= $3 AND bucket_start < $4 LIMIT 1`, [chainId, token, firstDay, afterLastMinute]),
   ]);
-  if (!backfilled || (dirtyStatus.rowCount ?? 0) > 0) return { high: null, low: null, complete: false };
+  const isDirty = (dirtyStatus.rowCount ?? 0) > 0;
+  if (!backfilled || isDirty) return { high: null, low: null, complete: false, ...(backfilled && isDirty ? { dirty: true } : {}) };
   const result = await pool.query(`SELECT trim_scale(max(high))::text AS high, trim_scale(min(low))::text AS low, count(*)::int AS days,
       coalesce(sum(unpriced_count), 0)::int AS unpriced
     FROM launch_usd_candle_buckets WHERE chain_id = $1 AND token_address = $2 AND interval_seconds = 86400

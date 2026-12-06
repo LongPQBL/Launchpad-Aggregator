@@ -5,6 +5,7 @@ import { mapWithConcurrency } from '../../indexer/concurrency.js';
 import { DERIVED_POOL_SOURCE } from './derivedReference.js';
 import { upsertQuoteFeed } from './feedRegistry.js';
 import { upsertPriceRounds, type PriceRound } from './priceRounds.js';
+import { MAX_PRICE_AGE_SECONDS } from './constants.js';
 
 // Tokenized stocks that have no on-chain oracle feed are priced from the stock itself (1 token = 1 share): the closing price of each
 // finished bar of Robinhood's public historicals API is stored as an oracle round in the same table the on-chain feeds use, so trade
@@ -28,7 +29,7 @@ const SAFE_SYMBOL_PATTERN = /^[A-Z0-9.-]{1,16}$/;
 const CLOSURE_GAP_MIN_SECONDS = 18 * 3600;
 const CLOSURE_GAP_MAX_SECONDS = 96 * 3600;
 const CLOSURE_STEP_SECONDS = 12 * 3600;
-const DOWNSTREAM_MAX_PRICE_AGE_SECONDS = 86_400;
+const DOWNSTREAM_MAX_PRICE_AGE_SECONDS = MAX_PRICE_AGE_SECONDS;
 
 export interface StockBar { begins_at: string; close_price: string }
 export type BlockLocate = (seconds: number) => Promise<{ block: bigint; timestamp: number } | null>;
@@ -233,6 +234,10 @@ async function bridgeMarketClosureGaps(
       const maxTarget = gap.isOpenTail && isLastSegment ? Math.min(bTime - 1, openTailMaxTarget) : bTime - 1;
       for (let t = a.updatedAt + CLOSURE_STEP_SECONDS; t <= maxTarget; t += CLOSURE_STEP_SECONDS) {
         syntheticTargets.push({ ts: t, answerRaw: a.answerRaw, decimals: a.decimals, startedAt: a.updatedAt });
+      }
+      const lastEmitted = syntheticTargets[syntheticTargets.length - 1]?.ts ?? a.updatedAt;
+      if (gap.isOpenTail && isLastSegment && bTime - lastEmitted > CLOSURE_GAP_MIN_SECONDS && maxTarget > lastEmitted) {
+        syntheticTargets.push({ ts: maxTarget, answerRaw: a.answerRaw, decimals: a.decimals, startedAt: a.updatedAt });
       }
     }
     const syntheticRounds = await mapWithConcurrency(syntheticTargets, BAR_LOCATE_CONCURRENCY, async (target) => {

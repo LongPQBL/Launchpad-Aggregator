@@ -151,6 +151,20 @@ export async function refreshDirtyCandles(pool: Pool, limit = 100): Promise<numb
     await client.query(`WITH completed(chain_id, token_address, bucket_start) AS (VALUES ${placeholders})
       DELETE FROM candle_dirty_buckets d USING completed c
       WHERE d.chain_id = c.chain_id AND d.token_address = c.token_address AND d.bucket_start = c.bucket_start`, params);
+    // Ensure any rebuilt launch currently missing cached 52W extrema is queued for stats refresh
+    // even if a live notification was throttled or dropped, or if the dirty bucket came from backfill.
+    const distinctLaunches = [...new Map(dirty.map((b) => [`${b.chainId}:${b.tokenAddress.toLowerCase()}`, { chainId: b.chainId, tokenAddress: b.tokenAddress.toLowerCase() }])).values()]
+      .sort((a, b) => a.chainId - b.chainId || a.tokenAddress.localeCompare(b.tokenAddress));
+    if (distinctLaunches.length > 0) {
+      await client.query(
+        `UPDATE launch_stats s
+         SET refresh_requested_at = COALESCE(s.refresh_requested_at, now())
+         FROM unnest($1::int[], $2::text[]) AS k(chain_id, token_address)
+         WHERE s.chain_id = k.chain_id AND s.token_address = k.token_address
+           AND (s.stats->>'week52High' IS NULL OR s.stats->>'week52HighUsd' IS NULL)`,
+        [distinctLaunches.map((l) => l.chainId), distinctLaunches.map((l) => l.tokenAddress)],
+      );
+    }
     await announceRecentCandleChanges(client, dirty);
     await client.query('COMMIT');
     return dirty.length;

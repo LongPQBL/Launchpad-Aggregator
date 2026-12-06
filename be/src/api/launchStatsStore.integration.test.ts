@@ -81,4 +81,31 @@ describe('launch stats store', () => {
     found = await readLaunchStats(pool, [{ chainId, tokenAddress: tokenWithStats }]);
     expect(found.get(`${chainId}:${tokenWithStats}`)?.tvlUsd).toBeNull();
   });
+
+  it('preserves stored 52W High/Low during transient dirty candle buckets and queues a refresh, but clears when genuinely unpriced', async () => {
+    const with52w = { ...stats, week52High: '0.005', week52Low: '0.001', week52HighUsd: '10', week52LowUsd: '2' };
+    await writeLaunchStats(pool, chainId, tokenWithStats, with52w, new Date());
+    // Transient dirty candle bucket: must keep prior 52W values instead of flashing null/dash, and keep refresh_requested_at set.
+    await writeLaunchStats(
+      pool,
+      chainId,
+      tokenWithStats,
+      { ...with52w, week52High: null, week52Low: null, week52HighUsd: null, week52LowUsd: null },
+      new Date(),
+      new Date(),
+      { preserveWeek52Quote: true, preserveWeek52Usd: true },
+    );
+    let found = await readLaunchStats(pool, [{ chainId, tokenAddress: tokenWithStats }]);
+    expect(found.get(`${chainId}:${tokenWithStats}`)).toMatchObject({
+      week52High: '0.005', week52Low: '0.001', week52HighUsd: '10', week52LowUsd: '2',
+    });
+    const flag = await pool.query('SELECT refresh_requested_at FROM launch_stats WHERE chain_id = $1 AND token_address = $2', [chainId, tokenWithStats]);
+    expect(flag.rows[0].refresh_requested_at).not.toBeNull();
+
+    // Non-dirty write with null 52W (e.g. genuine unpriced trade) still clears to null.
+    await writeLaunchStats(pool, chainId, tokenWithStats, { ...with52w, week52HighUsd: null, week52LowUsd: null }, new Date());
+    found = await readLaunchStats(pool, [{ chainId, tokenAddress: tokenWithStats }]);
+    expect(found.get(`${chainId}:${tokenWithStats}`)?.week52HighUsd).toBeNull();
+    expect(found.get(`${chainId}:${tokenWithStats}`)?.week52LowUsd).toBeNull();
+  });
 });

@@ -72,8 +72,9 @@ export async function refreshLaunchStatsOnce(pool: Pool, rpcClient: RpcClientPro
       const rowChainId = Number(row.chain_id);
       const client = resolveChainClient(rpcClient, rowChainId);
       const freshTvl = row.stats_refresh_requested_at !== null && row.stats_refresh_requested_at !== undefined;
-      const stats = await computeStats(pool, client, row, row.launch_coverage_complete as boolean, { freshTvl });
-      await writeLaunchStats(pool, rowChainId, String(row.token_address), stats, new Date(), startedAt);
+      const hints: { preserveWeek52Quote?: boolean; preserveWeek52Usd?: boolean } = {};
+      const stats = await computeStats(pool, client, row, row.launch_coverage_complete as boolean, { freshTvl, hintsOut: hints });
+      await writeLaunchStats(pool, rowChainId, String(row.token_address), stats, new Date(), startedAt, hints);
       refreshed += 1;
     }
   };
@@ -95,7 +96,8 @@ export async function recomputeLaunchStats(pool: Pool, rpcClient: RpcClientProvi
   if (!row) return false;
   if (!row.launch_coverage_complete) return true;
   const client = resolveChainClient(rpcClient, chainId);
-  const stats = await computeStats(pool, client, row, row.launch_coverage_complete as boolean, { freshTvl: true });
-  await writeLaunchStats(pool, chainId, String(row.token_address), stats, now, startedAt);
+  const hints: { preserveWeek52Quote?: boolean; preserveWeek52Usd?: boolean } = {};
+  const stats = await computeStats(pool, client, row, row.launch_coverage_complete as boolean, { freshTvl: true, hintsOut: hints });
+  await writeLaunchStats(pool, chainId, String(row.token_address), stats, now, startedAt, hints);
   return true;
 }

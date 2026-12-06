@@ -4,12 +4,9 @@ import { formatPriceRational } from '../price.js';
 import { isAggregatorBackfillableFeed, resolveVerifiedFeed, type QuoteFeed } from './feedRegistry.js';
 import { findRoundAtOrBefore, findRoundsAtOrBeforeBatch, type PriceRound } from './priceRounds.js';
 import { findCompletedRoundBackfillCoverageBatch, hasCompletedRoundBackfillCovering } from './priceJobStore.js';
+import { MAX_PRICE_AGE_SECONDS } from './constants.js';
 
-// Same conservative ceiling as the existing latest-price reader (be/src/market/usdPricing.ts) —
-// a round older than this at the TRADE's own timestamp (not "now") is rejected, never fabricated.
-// Exported so roundBackfill.ts can size its lookback window to exactly this: fetching a
-// predecessor round older than this would be pointless, since it could never be selected anyway.
-export const MAX_PRICE_AGE_SECONDS = 24 * 60 * 60;
+export { MAX_PRICE_AGE_SECONDS };
 
 export type TradeUsdValuation = { status: 'priced'; usdValue: string } | { status: 'pending' } | { status: 'unavailable' };
 

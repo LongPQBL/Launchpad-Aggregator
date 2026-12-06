@@ -40,7 +40,9 @@ describe('52-week high/low from persisted candles', () => {
   it('returns no extrema while a covered minute is dirty or contains an unpriced trade', async () => {
     const bucket = lastFullDay;
     await pool.query(`INSERT INTO candle_dirty_buckets VALUES (4663,$1,$2) ON CONFLICT DO NOTHING`, [token, bucket]);
-    expect((await read52WeekHighLowFromCandles(pool, 4663, token, nowSeconds)).complete).toBe(false);
+    expect(await read52WeekHighLowFromCandles(pool, 4663, token, nowSeconds)).toEqual({
+      high: null, low: null, complete: false, dirty: true,
+    });
     await pool.query('DELETE FROM candle_dirty_buckets WHERE token_address = $1', [token]);
     await pool.query(`INSERT INTO candle_unpriced_buckets VALUES (4663,$1,$2) ON CONFLICT DO NOTHING`, [token, bucket]);
     expect(await read52WeekHighLowFromCandles(pool, 4663, token, nowSeconds)).toEqual({

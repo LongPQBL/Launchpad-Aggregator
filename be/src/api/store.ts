@@ -247,7 +247,7 @@ async function computeTvl(pool: Pool, rpcClient: UsdPriceClient, row: Row): Prom
 // TVL reads current chain state independently of historical trade coverage. FDV and 52W extrema
 // retain their existing coverage gate. An RPC error in either path cannot erase the other.
 export async function computeStats(pool: Pool, rpcClient: UsdPriceClient | undefined, row: Row,
-  complete: boolean, options: { freshTvl?: boolean } = {}): Promise<StatsFields> {
+  complete: boolean, options: { freshTvl?: boolean; hintsOut?: { preserveWeek52Quote?: boolean; preserveWeek52Usd?: boolean } } = {}): Promise<StatsFields> {
   // Started now so the TVL reads run alongside the price and supply reads below, not after them.
   // Live trade recomputations pass freshTvl: true so a 60s in-memory cache never masks the just-landed trade.
   const tvlPromise = rpcClient
@@ -282,6 +282,7 @@ export async function computeStats(pool: Pool, rpcClient: UsdPriceClient | undef
 
     const nowSeconds = Math.floor(Date.now() / 1000);
     const usdExtrema = await read52WeekHighLowUsd(pool, number(row.chain_id), string(row.token_address), nowSeconds);
+    if (usdExtrema.dirty && options.hintsOut) options.hintsOut.preserveWeek52Usd = true;
     const cacheReady = (await pool.query('SELECT backfill_complete FROM candle_cache_state WHERE id = 1')).rows[0]?.backfill_complete === true;
     let high: string | null;
     let low: string | null;
@@ -308,6 +309,7 @@ export async function computeStats(pool: Pool, rpcClient: UsdPriceClient | undef
       .map((point) => [`${point.timestamp}:${point.price}`, point] as const)).values()];
     if (cacheReady) {
       const extrema = await read52WeekHighLowFromCandles(pool, number(row.chain_id), string(row.token_address), nowSeconds);
+      if (extrema.dirty && options.hintsOut) options.hintsOut.preserveWeek52Quote = true;
       high = extrema.complete ? extrema.high : null;
       low = extrema.complete ? extrema.low : null;
     } else {

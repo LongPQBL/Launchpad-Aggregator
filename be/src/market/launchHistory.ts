@@ -8,6 +8,7 @@ import { readCurrentPoolTvl } from '../pools/tvlCapture.js';
 import type { UsdPriceClient } from './usdPricing.js';
 import { pickPricedSide } from '../pools/history.js';
 import { sumUsdValues } from '../pools/valuation.js';
+import { MAX_PRICE_AGE_SECONDS } from './quotePricing/constants.js';
 
 function trimFractionZeros(value: string): string {
   if (/[eE]/.test(value)) return value;
@@ -130,7 +131,7 @@ export async function readLaunchHistory(pool: Pool, options: {
       const live = await pool.query(`WITH valued AS (
         SELECT d.bucket_start,
           CASE WHEN r.answer_raw IS NULL OR r.answer_raw <= 0 OR l.quote_asset_decimals IS NULL OR t.timestamp - r.updated_at < 0
-            OR t.timestamp - r.updated_at > 86400 THEN NULL
+            OR t.timestamp - r.updated_at > ${MAX_PRICE_AGE_SECONDS} THEN NULL
             ELSE t.quote_amount_raw::numeric * r.answer_raw::numeric / power(10::numeric, l.quote_asset_decimals + r.decimals) END AS usd
         FROM unnest($3::bigint[]) AS d(bucket_start)
         JOIN trades t ON t.chain_id=$1 AND t.token_address=$2 AND t.timestamp >= d.bucket_start AND t.timestamp < d.bucket_start + $4
@@ -203,7 +204,7 @@ export async function readLaunchHistory(pool: Pool, options: {
         const quoteAddress = holder.side.side === 0 ? holder.currency0 : holder.currency1;
         const live = await pool.query(`WITH valued AS (
           SELECT d.bucket_start,
-            CASE WHEN r.answer_raw IS NULL OR r.answer_raw <= 0 OR pt.timestamp-r.updated_at < 0 OR pt.timestamp-r.updated_at > 86400 THEN NULL
+            CASE WHEN r.answer_raw IS NULL OR r.answer_raw <= 0 OR pt.timestamp-r.updated_at < 0 OR pt.timestamp-r.updated_at > ${MAX_PRICE_AGE_SECONDS} THEN NULL
               ELSE abs(pt.amount${holder.side.side}_raw::numeric) * r.answer_raw::numeric / power(10::numeric, r.decimals + $5::int) END AS usd
           FROM unnest($4::bigint[]) AS d(bucket_start)
           JOIN pool_trades pt ON pt.chain_id=$1 AND pt.protocol=$2 AND pt.pool_id=$3

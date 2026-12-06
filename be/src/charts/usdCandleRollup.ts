@@ -1,7 +1,8 @@
 import type { PoolClient } from 'pg';
+import { MAX_PRICE_AGE_SECONDS } from '../market/quotePricing/constants.js';
 import { VOLUME_INTERVALS, distinct, finerOf, valuesList } from './volumeRollup.js';
 
-export const MAX_USD_CANDLE_PRICE_AGE_SECONDS = 86_400;
+export const MAX_USD_CANDLE_PRICE_AGE_SECONDS = MAX_PRICE_AGE_SECONDS;
 
 /**
  * Shared SQL expression for trade USD volume (actual quote traded * historical oracle round).

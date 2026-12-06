@@ -5,6 +5,7 @@ import { resolveVerifiedFeed } from './quotePricing/feedRegistry.js';
 import { findLatestRound, findRoundAtOrBefore } from './quotePricing/priceRounds.js';
 import { STOCK_REFERENCE_SOURCE } from './quotePricing/stockReference.js';
 import { DERIVED_POOL_SOURCE } from './quotePricing/derivedReference.js';
+import { MAX_PRICE_AGE_SECONDS } from './quotePricing/constants.js';
 
 export interface UsdPriceClient {
   readContract(parameters: { address: Address; abi: readonly unknown[]; functionName: string; args?: readonly unknown[];
@@ -31,10 +32,8 @@ const aggregatorAbi = parseAbi([
   'function decimals() view returns (uint8)',
 ]);
 
-// Conservative bound: chain.link's Robinhood tokenized-equity feeds publish an 86400s (24h)
-// heartbeat; this project has not independently confirmed the ETH/USD feed's own heartbeat, so
-// 24h is used as a generous-but-real staleness ceiling rather than inventing a tighter number.
-const MAX_PRICE_AGE_MS = 24 * 60 * 60 * 1000;
+// Conservative bound matching tradeValuation.ts (24h Chainlink heartbeat + 5m OCR/L2 jitter margin).
+const MAX_PRICE_AGE_MS = MAX_PRICE_AGE_SECONDS * 1000;
 const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 
 // Postgres integer ceiling: "at or after every log of the block".
