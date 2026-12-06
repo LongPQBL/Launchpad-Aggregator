@@ -44,9 +44,11 @@ export function TradeCard({ sell, buy, onFlip, minReceived = null, priceImpact =
         <Side label="Sell" side={sell} active={activeSide === 'sell'} onFocus={() => setActiveSide('sell')} />
         <Side label="Buy" side={buy} active={activeSide === 'buy'} onFocus={() => setActiveSide('buy')} />
         <Button type="button" variant="outline" size="sm" aria-label="Flip swap direction"
-          className="absolute top-1/2 left-1/2 z-10 h-11 w-11 -translate-x-1/2 -translate-y-1/2 rounded-xl border-4 border-background bg-muted p-0 text-base hover:bg-[#343842]"
+          className="absolute top-1/2 left-1/2 z-10 h-11 w-11 -translate-x-1/2 -translate-y-1/2 rounded-xl border-4 border-background bg-muted p-0 text-foreground hover:bg-secondary"
           onClick={onFlip}>
-          <span aria-hidden="true">↓</span>
+          <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="none">
+            <path d="M8 3v10M4.5 9.5L8 13l3.5-3.5" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
         </Button>
       </div>
       {minReceived !== null && (
@@ -73,8 +75,18 @@ export function TradeCard({ sell, buy, onFlip, minReceived = null, priceImpact =
             </p>
           )}
           {priceImpact.level === 'severe' && (
-            <label className="flex items-center gap-2 text-sm">
-              <input type="checkbox" checked={priceImpact.acknowledged} onChange={(event) => priceImpact.onAcknowledge(event.target.checked)} />
+            <label className="flex cursor-pointer items-center gap-2 text-sm text-foreground">
+              <span className="relative inline-flex h-4 w-4 shrink-0 items-center justify-center">
+                <input
+                  type="checkbox"
+                  checked={priceImpact.acknowledged}
+                  onChange={(event) => priceImpact.onAcknowledge(event.target.checked)}
+                  className="peer h-4 w-4 cursor-pointer appearance-none rounded border border-border bg-card transition-colors checked:border-destructive checked:bg-destructive focus-visible:outline-2 focus-visible:outline-ring"
+                />
+                <svg aria-hidden="true" viewBox="0 0 12 12" width="10" height="10" fill="none" className="pointer-events-none absolute hidden text-destructive-foreground peer-checked:block">
+                  <path d="M2.5 6.2L5 8.7L9.5 3.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </span>
               I understand I will lose about {priceImpact.text} to price impact
             </label>
           )}
@@ -88,9 +100,9 @@ export function TradeCard({ sell, buy, onFlip, minReceived = null, priceImpact =
 function Side({ label, side, active, onFocus }: { label: string; side: TradeCardSide; active: boolean; onFocus: () => void }) {
   return (
     <div className="relative rounded-3xl p-4">
-      <div aria-hidden="true" className={cn('pointer-events-none absolute inset-0 z-0 rounded-3xl border',
-        active ? 'border-[#343842] bg-black' : 'border-[#343842] bg-[#1b1d23]/70')} />
-      <div className={cn('relative flex flex-col gap-2', active && 'text-white')}>
+      <div aria-hidden="true" className={cn('pointer-events-none absolute inset-0 z-0 rounded-3xl border transition-colors',
+        active ? 'border-border bg-card shadow-xs dark:border-[#343842]' : 'border-border/70 bg-muted/70')} />
+      <div className="relative flex flex-col gap-2 text-foreground">
         <span className="text-base leading-5 text-muted-foreground">{label}</span>
         <div className="flex items-center justify-between gap-3">
           <Input
@@ -104,7 +116,7 @@ function Side({ label, side, active, onFocus }: { label: string; side: TradeCard
             onChange={(event) => side.onChange(sanitizeAmountInput(event.target.value))}
             onFocus={onFocus}
             aria-invalid={side.insufficientBalance || undefined}
-            className={cn('h-11 flex-1 border-0 bg-transparent px-0 text-4xl leading-10 shadow-none focus-visible:ring-0', active && 'text-white',
+            className={cn('h-11 flex-1 border-0 bg-transparent px-0 text-4xl leading-10 text-foreground tabular-nums shadow-none focus-visible:ring-0',
               side.insufficientBalance && 'text-destructive')}
           />
           <div className="flex shrink-0 flex-col items-end gap-2">

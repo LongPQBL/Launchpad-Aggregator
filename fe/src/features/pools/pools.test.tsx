@@ -174,8 +174,9 @@ describe('Pools UI', () => {
   });
   it('PoolDetail shows the 24H Volume change vs the previous 24h, and hides it when unavailable', () => {
     const { unmount } = render(<PoolDetail pool={{ ...pool, volume24hUsd: '323000', volume24hChange: '-62.38' }} trades={{ items: [], nextCursor: null }} candles={null} />);
-    expect(screen.getByTestId('volume-24h-change').textContent).toContain('62.38%');
-    expect(screen.getByTestId('volume-24h-change').textContent).toContain('▼');
+    const volChange = screen.getByTestId('volume-24h-change');
+    expect(volChange.textContent).toContain('62.38%');
+    expect(within(volChange).getByTestId('percent-arrow')).toHaveAttribute('data-direction', 'down');
     unmount();
     render(<PoolDetail pool={{ ...pool, volume24hChange: null }} trades={{ items: [], nextCursor: null }} candles={null} />);
     expect(screen.queryByTestId('volume-24h-change')).toBeNull();
@@ -193,8 +194,9 @@ describe('Pools UI', () => {
   });
   it('PoolDetail shows the TVL change vs 24h ago, and hides it when unavailable', () => {
     const { unmount } = render(<PoolDetail pool={{ ...pool, tvlUsd: '886100', tvlChange: '-13.38' }} trades={{ items: [], nextCursor: null }} candles={null} />);
-    expect(screen.getByTestId('tvl-change').textContent).toContain('13.38%');
-    expect(screen.getByTestId('tvl-change').textContent).toContain('▼');
+    const tvlChange = screen.getByTestId('tvl-change');
+    expect(tvlChange.textContent).toContain('13.38%');
+    expect(within(tvlChange).getByTestId('percent-arrow')).toHaveAttribute('data-direction', 'down');
     unmount();
     render(<PoolDetail pool={{ ...pool, tvlChange: null }} trades={{ items: [], nextCursor: null }} candles={null} />);
     expect(screen.queryByTestId('tvl-change')).toBeNull();

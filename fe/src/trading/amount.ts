@@ -1,21 +1,50 @@
 import { parseUnits } from 'viem';
 import { resolveAutoSlippageBps } from './use-trade-settings';
 
+// Maximum characters accepted in a numeric token amount input (covers full uint256 range + decimal point
+// while neutralizing 30k-digit paste/BigInt DoS attacks).
+export const MAX_AMOUNT_INPUT_LENGTH = 78;
+const MAX_UINT256 = (1n << 256n) - 1n;
+
 // Keep swap inputs editable as text while discarding signs, letters and duplicate decimal points.
-// Accept a comma as the decimal separator for keyboards that emit it in decimal mode.
+// Preserves comma-thousands separators pasted from explorers/tables ("1,000.50" -> "1000.50",
+// "1,000,000" -> "1000000", "12,345" -> "12345") while still accepting a single European decimal
+// comma ("1,5" -> "1.5", "0,001" -> "0.001").
 export function sanitizeAmountInput(value: string): string {
-  const normalized = value.replace(/,/g, '.').replace(/[^\d.]/g, '');
+  const stripped = value.slice(0, MAX_AMOUNT_INPUT_LENGTH * 2).replace(/[^\d.,]/g, '');
+  let normalized: string;
+  if (stripped.includes(',') && stripped.includes('.')) {
+    // Mixed separators: commas are thousands separators, dot is the decimal point.
+    normalized = stripped.replace(/,/g, '');
+  } else if (stripped.includes(',')) {
+    // Pure comma input: treat standard 3-digit grouping starting with 1-9 ("1,000", "12,345", "1,000,000")
+    // as thousands separators; otherwise treat the first comma as a decimal point ("1,5", "0,001").
+    normalized = /^[1-9]\d{0,2}(,\d{3})+$/.test(stripped)
+      ? stripped.replace(/,/g, '')
+      : stripped.replace(/,/g, '.');
+  } else {
+    normalized = stripped;
+  }
   const decimal = normalized.indexOf('.');
-  return decimal === -1 ? normalized : `${normalized.slice(0, decimal + 1)}${normalized.slice(decimal + 1).replace(/\./g, '')}`;
+  const clean = decimal === -1 ? normalized : `${normalized.slice(0, decimal + 1)}${normalized.slice(decimal + 1).replace(/\./g, '')}`;
+  return clean.slice(0, MAX_AMOUNT_INPUT_LENGTH);
 }
 
 // A plain decimal string only — rejects scientific notation ("1e5") and anything else
-// viem's parseUnits would throw on. Callers run this during render (computing amountIn),
-// so a throw here would crash the whole page, not just one trading panel.
+// viem's parseUnits would throw on. Truncates (floors) extra fractional digits past `decimals`
+// so spend amounts NEVER silently round UP beyond what the user typed, and rejects values > MAX_UINT256.
 export function parseAmountSafe(amount: string, decimals: number): bigint {
-  if (amount === '' || !/^\d*\.?\d*$/.test(amount)) return 0n;
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 36) return 0n;
+  if (amount === '' || amount.length > MAX_AMOUNT_INPUT_LENGTH || !/^\d*\.?\d*$/.test(amount)) return 0n;
+  const [wholeRaw, fracRaw = ''] = amount.split('.');
+  const whole = wholeRaw ?? '';
+  if (whole === '' && fracRaw === '') return 0n;
+  const truncatedFrac = decimals === 0 ? '' : fracRaw.slice(0, decimals);
+  const normalized = truncatedFrac.length > 0 ? `${whole || '0'}.${truncatedFrac}` : (whole || '0');
   try {
-    return parseUnits(amount, decimals);
+    const parsed = parseUnits(normalized, decimals);
+    if (parsed < 0n || parsed > MAX_UINT256) return 0n;
+    return parsed;
   } catch {
     return 0n;
   }

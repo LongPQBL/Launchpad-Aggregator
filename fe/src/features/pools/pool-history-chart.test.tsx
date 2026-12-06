@@ -80,7 +80,7 @@ describe('PoolHistoryChart', () => {
     render(<PoolHistoryChart items={[...items, { day: 13 * DAY, tradeCount: 1, volumeUsd: null, tvlUsd: null }]} complete metric="volume" intervalSeconds={DAY} />);
     const readout = screen.getByTestId('pool-history-readout');
     // One bucket is null: the total is a minimum and says so, instead of claiming the whole window.
-    expect(readout).toHaveTextContent('$2K+');
+    expect(readout).toHaveTextContent('$2.0K+');
     expect(readout).toHaveTextContent('1 of 4 buckets unavailable');
     const onMove = subscribeCrosshairMove.mock.calls.at(-1)![0] as (param: MouseEventParams<Time>) => void;
     act(() => { onMove({ time: (10 * DAY) as Time } as MouseEventParams<Time>); });
@@ -108,10 +108,10 @@ describe('PoolHistoryChart', () => {
 
   it('shows the total when every bucket is available, and the latest value for TVL', () => {
     const { unmount } = render(<PoolHistoryChart items={items} complete metric="volume" intervalSeconds={DAY} />);
-    expect(screen.getByTestId('pool-history-readout')).toHaveTextContent('$2K');
+    expect(screen.getByTestId('pool-history-readout')).toHaveTextContent('$2.0K');
     unmount();
     render(<PoolHistoryChart items={items} complete metric="tvl" intervalSeconds={DAY} />);
-    expect(screen.getByTestId('pool-history-readout')).toHaveTextContent('$50K');
+    expect(screen.getByTestId('pool-history-readout')).toHaveTextContent('$50.0K');
     expect(screen.getByTestId('pool-history-readout')).toHaveTextContent('Latest, Jan 13, 1970');
   });
 

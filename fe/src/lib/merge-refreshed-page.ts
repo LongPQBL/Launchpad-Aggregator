@@ -23,6 +23,7 @@ export function refreshRowsInPlace<T>(fresh: readonly T[], previous: readonly T[
   const missing = appendNew ? fresh.filter((item) => !shown.has(keyOf(item))) : [];
   if (!prependNew) return missing.length === 0 ? updated : [...updated, ...missing];
   const firstKnown = fresh.findIndex((item) => shown.has(keyOf(item)));
-  const ahead = firstKnown === -1 ? [] : fresh.slice(0, firstKnown);
+  if (firstKnown === -1) return fresh.length > 0 ? fresh : updated;
+  const ahead = fresh.slice(0, firstKnown);
   return ahead.length === 0 ? updated : [...ahead, ...updated];
 }

@@ -76,25 +76,29 @@ describe('formatAmount', () => {
 });
 
 describe('formatUsdAmount', () => {
-  it('formats sub-cent, negative, compact, and unavailable USD amounts with proper sign placement', () => {
+  it('formats sub-cent, negative, compact, and unavailable USD amounts with uniform 2-decimal precision', () => {
     expect(formatUsdAmount(null)).toBe('—');
     expect(formatUsdAmount('')).toBe('—');
     expect(formatUsdAmount('NaN')).toBe('—');
-    expect(formatUsdAmount('0')).toBe('$0');
+    expect(formatUsdAmount('0')).toBe('$0.00');
     expect(formatUsdAmount('0.004')).toBe('<$0.01');
     expect(formatUsdAmount('-0.004')).toBe('-<$0.01');
-    expect(formatUsdAmount('-100')).toBe('-$100');
-    expect(formatUsdAmount('12.50')).toBe('$12.5');
+    expect(formatUsdAmount('-100')).toBe('-$100.00');
+    expect(formatUsdAmount('12.50')).toBe('$12.50');
     expect(formatUsdAmount('1500')).toBe('$1.5K');
   });
 });
 
 describe('formatUsdCompact', () => {
-  it('abbreviates from $1,000 up and leaves smaller values exactly as formatUsd does', () => {
+  it('abbreviates from $1,000 up and uses uniform 2-decimal USD or <$0.01 below $1,000', () => {
     expect(formatUsdCompact('1234567.8', 1)).toBe('$1.2M');
     expect(formatUsdCompact('45200', 1)).toBe('$45.2K');
     expect(formatUsdCompact('-1250000', 1)).toBe('-$1.3M');
-    expect(formatUsdCompact('269.17', 1)).toBe('$269.2');
+    expect(formatUsdCompact('269.17', 1)).toBe('$269.17');
+    expect(formatUsdCompact('19.3', 1)).toBe('$19.30');
+    expect(formatUsdCompact('0', 1)).toBe('$0.00');
+    expect(formatUsdCompact('0.004', 1)).toBe('<$0.01');
+    expect(formatUsdCompact('-0.004', 1)).toBe('-<$0.01');
     expect(formatUsdCompact(null, 1)).toBe('—');
   });
 });

@@ -4,7 +4,7 @@ import { useState, type ReactNode } from 'react';
 import type { PoolCandlePage, PoolSummary } from '@/api/client';
 import { displaySymbol, formatPrice, formatUsdPrice } from '@/api/format';
 import { PercentChange, RollingText } from '@/components/percent-change';
-import type { ChartRangeId } from '@/features/chart/ranges';
+import { DEFAULT_CHART_RANGE, rangeWindowLabel, type ChartRangeId } from '@/features/chart/ranges';
 import { OfficialChart, type PriceChartStyle, type OfficialChartHoverPoint, type OfficialChartRange } from '@/features/launch/official-chart';
 import { rangeChangePercent } from '@/features/launch/official-price-chart';
 
@@ -28,7 +28,12 @@ export function PoolChart({ pool, candles, coverageStatus, quoteSymbol, tokenSym
     <p className="mb-2 text-xl tabular-nums">
       1 {displaySymbol(tokenSymbol)} = <RollingText text={hover === null ? formatPrice(pool.priceInQuote, quoteSymbol) : formatPrice(String(hover.close), quoteSymbol)} value={hover?.close ?? pool.priceInQuote} />
       {hover === null && pool.priceUsd !== null && <span className="text-muted-foreground"> (<RollingText text={formatUsdPrice(pool.priceUsd)} value={pool.priceUsd} />)</span>}
-      {change !== null && <span data-testid="pool-price-change" className="ml-2 text-sm"><PercentChange value={change} /></span>}
+      {change !== null && (
+        <span data-testid="pool-price-change" className="ml-2 inline-flex items-baseline gap-1 text-sm">
+          <PercentChange value={change} />
+          {hover === null && <span className="text-xs text-muted-foreground">{rangeWindowLabel(range ?? DEFAULT_CHART_RANGE)}</span>}
+        </span>
+      )}
       {hover !== null && <span className="text-muted-foreground"> · <RollingText text={new Date(hover.time * 1000).toLocaleString('en-US')} /></span>}
     </p>
     <OfficialChart

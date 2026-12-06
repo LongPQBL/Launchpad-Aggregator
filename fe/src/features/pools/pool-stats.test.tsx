@@ -11,8 +11,8 @@ describe('PoolStats', () => {
   it('derives 24H fees as volume x fee tier, not a fabricated number', () => {
     render(<PoolStats protocol="uniswap_v3" poolAddress={poolAddress} fee={3000} tvlUsd="65600" volume24hUsd="34100" createdTimestamp={null}
       priceInQuote="0.0001" poolBalances={null} displayed={token('0xaaaa000000000000000000000000000000aaaa', 'SANTACOIN')} other={token('0x0000000000000000000000000000000000000000', 'ETH')} />);
-    // 34100 * (3000 / 1_000_000) = 102.3
-    expect(screen.getByText('$102.3')).toBeInTheDocument();
+    // 34100 * (3000 / 1_000_000) = 102.30
+    expect(screen.getByText('$102.30')).toBeInTheDocument();
   });
 
   it('shows "—" for 24H fees when volume is unavailable, never a fabricated zero', () => {
@@ -39,7 +39,7 @@ describe('PoolStats', () => {
   it('still derives the fees of a pool whose hook address is the zero address', () => {
     render(<PoolStats protocol="uniswap_v4" poolAddress={poolAddress} fee={3000} hooks="0x0000000000000000000000000000000000000000" tvlUsd="65600" volume24hUsd="34100" createdTimestamp={null}
       priceInQuote="0.0001" poolBalances={null} displayed={token('0xaaaa000000000000000000000000000000aaaa', 'SANTACOIN')} other={token('0x0000000000000000000000000000000000000000', 'ETH')} />);
-    expect(screen.getByText('$102.3')).toBeInTheDocument();
+    expect(screen.getByText('$102.30')).toBeInTheDocument();
   });
 
   it('shows "—" for 24H fees when the V4 dynamic-fee flag bit is set', () => {

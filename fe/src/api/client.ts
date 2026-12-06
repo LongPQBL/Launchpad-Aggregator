@@ -197,6 +197,7 @@ type RawPool = NonNullable<PoolsBody['items']>[number];
 export type PoolSummary = Required<RawPool>;
 export interface PoolPage { items: readonly PoolSummary[]; nextCursor: string | null; supportedProtocols: readonly string[] }
 export interface PoolQuery { chainId?: number; tokenAddress?: string; cursor?: string; limit?: number; protocol?: string; excludeOfficial?: boolean;
+  sort?: 'tvlUsd' | 'recent';
   /** Leave out pools whose static fee is 10% or more. */
   hideHighFee?: boolean }
 export function poolHref(pool: Pick<PoolSummary, 'chainId' | 'protocol' | 'poolId'>, displayedToken?: string): string {
@@ -205,7 +206,7 @@ export function poolHref(pool: Pick<PoolSummary, 'chainId' | 'protocol' | 'poolI
 }
 export async function getPools(query: PoolQuery = {}): Promise<PoolPage> {
   return request<PoolPage>('/v1/pools', { chainId: query.chainId, tokenAddress: query.tokenAddress,
-    cursor: query.cursor, limit: query.limit, protocol: query.protocol, hideHighFee: query.hideHighFee ? 'true' : undefined });
+    cursor: query.cursor, limit: query.limit, protocol: query.protocol, sort: query.sort, hideHighFee: query.hideHighFee ? 'true' : undefined });
 }
 export async function getLaunchPools(chainId: number, tokenAddress: string, query: Omit<PoolQuery, 'chainId' | 'tokenAddress'> = {}): Promise<PoolPage> {
   return request<PoolPage>(`/v1/launches/${chainId}/${encodeURIComponent(tokenAddress)}/pools`,

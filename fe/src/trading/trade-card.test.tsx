@@ -27,18 +27,18 @@ describe('TradeCard', () => {
     expect(sell.onChange).not.toHaveBeenCalled();
   });
 
-  it('moves the dark background to the input the user focuses', () => {
+  it('moves the active surface to the input the user focuses', () => {
     render(<TradeCard sell={side()} buy={side({ ariaLabel: 'Buy amount' })} onFlip={vi.fn()} />);
     const sellCard = screen.getByLabelText('Sell amount').closest('.rounded-3xl');
     const buyInput = screen.getByLabelText('Buy amount');
     const buyCard = buyInput.closest('.rounded-3xl');
-    expect(sellCard?.querySelector('[aria-hidden="true"]')).toHaveClass('bg-black');
-    expect(buyCard?.querySelector('[aria-hidden="true"]')).toHaveClass('absolute', 'bg-[#1b1d23]/70');
+    expect(sellCard?.querySelector('[aria-hidden="true"]')).toHaveClass('bg-card');
+    expect(buyCard?.querySelector('[aria-hidden="true"]')).toHaveClass('absolute', 'bg-muted/70');
     expect(buyCard?.querySelector('.relative')).toContainElement(buyInput);
 
     fireEvent.focus(buyInput);
-    expect(buyCard?.querySelector('[aria-hidden="true"]')).toHaveClass('bg-black');
-    expect(sellCard?.querySelector('[aria-hidden="true"]')).toHaveClass('bg-[#1b1d23]/70');
+    expect(buyCard?.querySelector('[aria-hidden="true"]')).toHaveClass('bg-card');
+    expect(sellCard?.querySelector('[aria-hidden="true"]')).toHaveClass('bg-muted/70');
   });
 
   it('shows the $ line only when usdText is set — never a placeholder', () => {

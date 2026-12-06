@@ -74,7 +74,7 @@ export function ApproveOrActionButton(props: ApproveOrActionButtonProps) {
       <>
         {approveError}
         <Button type="button" className={`h-14 rounded-[20px] text-base ${allowance.isApproving || allowance.isConfirmingApproval
-          ? 'cursor-default bg-white/10 text-white/40 hover:bg-white/10 hover:text-white/40'
+          ? 'cursor-default bg-muted text-muted-foreground hover:bg-muted hover:text-muted-foreground'
           : 'cursor-pointer bg-brand text-brand-foreground hover:bg-brand-hover'}`}
           disabled={allowance.isApproving || allowance.isConfirmingApproval}
           onClick={() => allowance.approve(approveAmount ?? amountIn)}>
@@ -87,7 +87,7 @@ export function ApproveOrActionButton(props: ApproveOrActionButtonProps) {
     <>
       {approveError}
       <Button type="button"
-        className={`h-14 rounded-[20px] text-base ${state.kind === 'swap' && !isSubmitting && !actionBlocked ? 'cursor-pointer bg-brand text-brand-foreground hover:bg-brand-hover' : 'cursor-default bg-white/10 text-white/40 hover:bg-white/10 hover:text-white/40'}`}
+        className={`h-14 rounded-[20px] text-base ${state.kind === 'swap' && !isSubmitting && !actionBlocked ? 'cursor-pointer bg-brand text-brand-foreground hover:bg-brand-hover' : 'cursor-default bg-muted text-muted-foreground hover:bg-muted hover:text-muted-foreground'}`}
         disabled={state.disabled || (state.kind === 'swap' && (isSubmitting || actionBlocked))}
         onClick={state.kind === 'swap' ? onAction : undefined}>
         {state.kind === 'swap' ? actionLabel : state.label}

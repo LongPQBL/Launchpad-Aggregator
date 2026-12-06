@@ -24,16 +24,16 @@ export function PoolLogo({ token0, token1, chainId, size = 'default' }: PoolLogo
   const small = size === 'small';
   const detail = size === 'detail';
   const circle = small ? 'h-8 w-8' : detail ? 'h-14 w-14 group-data-[compact=true]:h-10 group-data-[compact=true]:w-10' : 'h-12 w-12';
-  const logoStack = small ? 'h-8 w-12' : detail ? 'h-14 w-[82px] group-data-[compact=true]:h-10 group-data-[compact=true]:w-[60px]' : 'h-12 w-[72px]';
-  const secondLogoOffset = small ? 'left-4' : detail ? 'left-7 group-data-[compact=true]:left-5' : 'left-6';
+  const logoStack = small ? 'h-8 w-[54px]' : detail ? 'h-14 w-[90px] group-data-[compact=true]:h-10 group-data-[compact=true]:w-[66px]' : 'h-12 w-[78px]';
+  const secondLogoOffset = small ? 'left-[22px]' : detail ? 'left-[34px] group-data-[compact=true]:left-[26px]' : 'left-[30px]';
   const badge = small ? 'h-4 w-4' : detail ? 'h-[23px] w-[23px] group-data-[compact=true]:h-[17px] group-data-[compact=true]:w-[17px]' : 'h-4 w-4';
   const badgeIcon = chainId === undefined ? undefined : chainIcon(chainId);
   return (
     <span className={`relative inline-flex shrink-0 ${logoStack}`}>
-      <span className={`absolute ${secondLogoOffset} top-0 ${circle} overflow-hidden rounded-full bg-card`}>
+      <span className={`absolute ${secondLogoOffset} top-0 ${circle} overflow-hidden rounded-full bg-card ring-2 ring-card`}>
         <TokenImage logoUri={token1.logoUri} symbol={token1.symbol} className={circle} priority={detail} />
       </span>
-      <span className={`absolute left-0 top-0 ${circle} overflow-hidden rounded-full bg-card`}>
+      <span className={`absolute left-0 top-0 ${circle} overflow-hidden rounded-full bg-card ring-2 ring-card`}>
         <TokenImage logoUri={token0.logoUri} symbol={token0.symbol} className={circle} priority={detail} />
       </span>
       {badgeIcon && chainId !== undefined && (

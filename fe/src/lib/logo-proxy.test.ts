@@ -75,6 +75,12 @@ describe('getLogo', () => {
     const fetchImpl = vi.fn(async () => imageResponse(Buffer.from('not an image at all')));
     expect(await getLogo(fifth, fetchImpl as never)).toBeNull();
   });
+  it('rejects SVG content-types to block librsvg XML/entity DoS', async () => {
+    const sixth = 'bafkreisixth0000000000000000000000000000000000000000000000';
+    const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>');
+    const fetchImpl = vi.fn(async () => imageResponse(svg, 'image/svg+xml'));
+    expect(await getLogo(sixth, fetchImpl as never)).toBeNull();
+  });
 });
 
 describe('allowLogoRequest', () => {

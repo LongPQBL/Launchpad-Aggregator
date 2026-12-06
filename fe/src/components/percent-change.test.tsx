@@ -8,21 +8,23 @@ const settleRolls = () => act(() => {
 });
 
 describe('PercentChange', () => {
-  it('colors only the arrow; the number stays a soft white', () => {
+  it('colors only the SVG arrow; the number stays soft neutral foreground', () => {
     render(<PercentChange value="-11.43" />);
-    const arrow = screen.getByText('▼');
-    expect(arrow.className).toContain('text-destructive');
+    const arrow = screen.getByTestId('percent-arrow');
+    expect(arrow.getAttribute('data-direction')).toBe('down');
+    expect(arrow.getAttribute('class')).toContain('text-destructive');
     const wrapper = arrow.parentElement!;
-    expect(wrapper.className).toContain('text-foreground/70');
-    expect(wrapper.textContent).toBe('▼11.43%');
+    expect(wrapper.className).toContain('text-foreground/75');
+    expect(wrapper.textContent).toBe('11.43%');
   });
-  it('uses an up arrow for gains and no arrow for zero', () => {
+  it('uses an up SVG arrow for gains and no arrow for zero', () => {
     const { unmount } = render(<PercentChange value="5" />);
-    expect(screen.getByText('▲').className).toContain('text-success');
+    const upArrow = screen.getByTestId('percent-arrow');
+    expect(upArrow.getAttribute('data-direction')).toBe('up');
+    expect(upArrow.getAttribute('class')).toContain('text-success');
     unmount();
     render(<PercentChange value="0" />);
-    expect(screen.queryByText('▲')).toBeNull();
-    expect(screen.queryByText('▼')).toBeNull();
+    expect(screen.queryByTestId('percent-arrow')).toBeNull();
   });
 });
 

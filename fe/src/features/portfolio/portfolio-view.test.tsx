@@ -42,8 +42,8 @@ describe('PortfolioView', () => {
     await act(async () => resolve({ items: [position()] }));
     const row = screen.getAllByRole('row')[1]!;
     expect(within(row).getByText('1.5K')).toBeInTheDocument();
-    expect(within(row).getByText('$3K')).toBeInTheDocument();
-    expect(screen.getByTestId('portfolio-total')).toHaveTextContent('$3K');
+    expect(within(row).getByText('$3.0K')).toBeInTheDocument();
+    expect(screen.getByTestId('portfolio-total')).toHaveTextContent('$3.0K');
     expect(within(row).getByText(textContent('4 / 2 ETH'))).toBeInTheDocument();
     expect(screen.queryAllByTestId('portfolio-skeleton-row')).toHaveLength(0);
   });

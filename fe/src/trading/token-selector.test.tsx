@@ -10,7 +10,7 @@ describe('TokenSelector', () => {
   it("shows the selected option's symbol on the trigger button", () => {
     render(<TokenSelector options={[ethOption, wethOption]} selected={ethOption} onSelect={vi.fn()} />);
     const trigger = screen.getByRole('button', { name: /ETH/ });
-    expect(trigger).toHaveClass('bg-black');
+    expect(trigger).toHaveClass('bg-card', 'text-foreground');
     expect(trigger.querySelector('svg path')).toBeInTheDocument();
   });
 

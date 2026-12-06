@@ -3,17 +3,35 @@
 import { useEffect, useState, type CSSProperties } from 'react';
 import type { IChartApi, ISeriesApi, SeriesType, UTCTimestamp } from 'lightweight-charts';
 
-const BACKGROUND = '#0a0a0b';
+const BACKGROUND = 'var(--chart-bg, #0a0a0b)';
+const DOT_COLOR = 'var(--chart-dot, #27272a)';
 const GREEN = 'var(--color-success, #22c55e)';
 
-// The chart canvas is transparent, so this dotted backdrop shows through behind the series.
+/** Reads resolved CSS theme colors for Lightweight Charts options (canvas cannot consume CSS vars directly). */
+export function readChartThemeColors(element: HTMLElement): {
+  background: string;
+  axisText: string;
+  axisBorder: string;
+  success: string;
+} {
+  const styles = getComputedStyle(element);
+  const pick = (name: string, fallback: string) => styles.getPropertyValue(name).trim() || fallback;
+  return {
+    background: pick('--chart-bg', '#0a0a0b'),
+    axisText: pick('--chart-axis-text', '#a1a1aa'),
+    axisBorder: pick('--chart-axis-border', '#27272a'),
+    success: pick('--color-success', '#22c55e'),
+  };
+}
+
+// The chart canvas is transparent, so this theme-aware dotted backdrop shows through behind the series.
 export const DOTTED_BACKGROUND_STYLE: CSSProperties = {
   backgroundColor: BACKGROUND,
-  backgroundImage: 'radial-gradient(circle, #27272a 1px, transparent 1.2px)',
+  backgroundImage: `radial-gradient(circle, ${DOT_COLOR} 1px, transparent 1.2px)`,
   backgroundSize: '14px 14px',
 };
 
-/** The left edge of the chart fades into the page instead of being cut off. */
+/** The left edge of the chart fades into the chart surface instead of being cut off. */
 export function ChartLeftFade() {
   return <div aria-hidden="true" style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: 48, pointerEvents: 'none', zIndex: 2,
     background: `linear-gradient(to right, ${BACKGROUND}, transparent)` }} />;
@@ -23,7 +41,7 @@ export function ChartLeftFade() {
 export function ChartDimAfter({ x }: { x: number | null }) {
   if (x === null) return null;
   return <div aria-hidden="true" data-testid="chart-dim" style={{ position: 'absolute', left: x, top: 0, bottom: 0, right: 0, pointerEvents: 'none', zIndex: 3,
-    background: 'rgba(10, 10, 11, 0.55)' }} />;
+    background: 'var(--chart-dim, rgba(10, 10, 11, 0.55))' }} />;
 }
 
 const PING_KEYFRAMES = `@keyframes chart-live-ping { 0% { transform: scale(1); opacity: 0.6; } 80%, 100% { transform: scale(3.4); opacity: 0; } }
@@ -85,10 +103,11 @@ export function ChartOhlcTooltip({ hover, format }: { hover: OhlcHover | null; f
   const left = hover.x + 16 + boxWidth > hover.width ? hover.x - 16 - boxWidth : hover.x + 16;
   return (
     <div role="tooltip" data-testid="chart-ohlc-tooltip" style={{ position: 'absolute', left, top: Math.max(4, hover.y - 40), width: boxWidth, pointerEvents: 'none', zIndex: 5,
-      background: 'rgba(24, 24, 27, 0.95)', border: '1px solid #3f3f46', borderRadius: 8, padding: '6px 10px', fontSize: 12, lineHeight: '18px' }}>
+      background: 'var(--chart-tooltip-bg, rgba(24, 24, 27, 0.95))', border: '1px solid var(--chart-tooltip-border, #3f3f46)', color: 'var(--chart-tooltip-text, #f4f4f5)',
+      borderRadius: 8, padding: '6px 10px', fontSize: 12, lineHeight: '18px', fontVariantNumeric: 'tabular-nums' }}>
       {([['Open', hover.open], ['High', hover.high], ['Low', hover.low], ['Close', hover.close]] as const).map(([label, value]) => (
         <div key={label} style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
-          <span style={{ color: '#a1a1aa' }}>{label}</span><span>{format(value)}</span>
+          <span style={{ color: 'var(--chart-tooltip-muted, #a1a1aa)' }}>{label}</span><span>{format(value)}</span>
         </div>
       ))}
     </div>
@@ -99,5 +118,5 @@ export function ChartOhlcTooltip({ hover, format }: { hover: OhlcHover | null; f
 export function ChartBarHighlight({ x, width }: { x: number | null; width: number }) {
   if (x === null) return null;
   return <div aria-hidden="true" data-testid="chart-bar-highlight" style={{ position: 'absolute', left: x - width / 2, width, top: 0, bottom: 0, pointerEvents: 'none', zIndex: 1,
-    background: 'rgba(255, 255, 255, 0.18)' }} />;
+    background: 'var(--chart-bar-highlight, rgba(255, 255, 255, 0.18))' }} />;
 }

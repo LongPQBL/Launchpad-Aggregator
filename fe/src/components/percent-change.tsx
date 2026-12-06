@@ -60,7 +60,7 @@ export function RollingText({ text, value, flash = false }: { text: string; valu
             return /\d/.test(char)
               // Keyed from the right so a digit keeps its column when the number gains or loses a leading digit.
               ? <Digit key={text.length - index} char={char} from={previousChar && /\d/.test(previousChar) ? previousChar : undefined} direction={track.direction} />
-              : <span key={text.length - index}>{char}</span>;
+              : <span key={text.length - index} className="whitespace-pre">{char}</span>;
           })}
         </span>}
     </span>
@@ -73,8 +73,12 @@ export function RollingText({ text, value, flash = false }: { text: string; valu
 export function PercentChange({ value }: { value: string | null }) {
   const { text, className, direction } = formatPercent(value);
   return (
-    <span className="inline-flex items-center gap-1 tabular-nums text-foreground/70">
-      {direction !== 'flat' && <span aria-hidden className={cn('text-xs', className)}>{direction === 'up' ? '▲' : '▼'}</span>}
+    <span className="inline-flex items-center gap-1 tabular-nums text-foreground/75">
+      {direction !== 'flat' && (
+        <svg aria-hidden="true" data-testid="percent-arrow" data-direction={direction} viewBox="0 0 10 10" width="9" height="9" fill="currentColor" className={cn('shrink-0', className)}>
+          {direction === 'up' ? <path d="M5 2L9 8H1L5 2Z" /> : <path d="M5 8L1 2H9L5 8Z" />}
+        </svg>
+      )}
       <RollingText text={text} value={value} />
     </span>
   );

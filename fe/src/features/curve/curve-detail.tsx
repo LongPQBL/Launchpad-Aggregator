@@ -1,8 +1,13 @@
+'use client';
+
+import { useState } from 'react';
 import Link from 'next/link';
 import { chainExplorerBase, chainName } from '@/api/chains';
 import { launchpadOfficialPoolLabel } from '@/api/launchpads';
 import { displaySymbol, formatPrice, formatQuote, formatUsdCompact, formatUsdPrice } from '@/api/format';
-import { poolHref, type CandlePage, type CurveSummary, type LaunchDetail, type PoolHistory, type TransactionPage } from '@/api/client';
+import { getCurveSummary, getLaunchDetail, poolHref, type CandlePage, type CurveSummary, type LaunchDetail, type PoolHistory, type TransactionPage } from '@/api/client';
+import { LAUNCH_CHANGED_EVENT, TRADE_CREATED_EVENT } from '@/hooks/live-events';
+import { useLiveFirstPage } from '@/hooks/use-live-first-page';
 import { ChevronRight } from '@/components/chevron-right';
 import { StickyDetailHeader } from '@/components/sticky-detail-header';
 import { Badge } from '@/components/ui/badge';
@@ -29,7 +34,30 @@ export interface CurveDetailProps {
 
 // A Pons launch's bonding curve on its own, shaped like the pool page: unlike the launch page, whose chart
 // and trade list merge the curve with the V4 pool, everything here is scoped to the curve venue.
-export function CurveDetail({ detail, summary, transactions, candles, history, chartRange, chartCurrency = 'quote' }: CurveDetailProps) {
+export function CurveDetail({ detail: initialDetail, summary: initialSummary, transactions, candles, history, chartRange, chartCurrency = 'quote' }: CurveDetailProps) {
+  const [detail, setDetail] = useState(initialDetail);
+  const [summary, setSummary] = useState(initialSummary);
+  const [synced, setSynced] = useState({ initialDetail, initialSummary });
+  if (synced.initialDetail !== initialDetail || synced.initialSummary !== initialSummary) {
+    setSynced({ initialDetail, initialSummary });
+    setDetail(initialDetail);
+    setSummary(initialSummary);
+  }
+  const tokenLower = detail.tokenAddress.toLowerCase();
+  useLiveFirstPage(
+    (payload) => payload.chainId === detail.chainId && payload.tokenAddress?.toLowerCase() === tokenLower,
+    async (isStale) => {
+      const [freshDetail, freshSummary] = await Promise.all([
+        getLaunchDetail(detail.chainId, detail.tokenAddress).catch(() => null),
+        getCurveSummary(detail.chainId, detail.tokenAddress).catch(() => null),
+      ]);
+      if (isStale()) return;
+      if (freshDetail) setDetail(freshDetail);
+      if (freshSummary) setSummary(freshSummary);
+    },
+    [detail.chainId, tokenLower],
+    [LAUNCH_CHANGED_EVENT, TRADE_CREATED_EVENT],
+  );
   const explorerBase = chainExplorerBase(detail.chainId);
   const tokenSymbol = displaySymbol(detail.symbol);
   const quoteSymbol = displaySymbol(detail.quoteAsset.symbol);
@@ -45,8 +73,10 @@ export function CurveDetail({ detail, summary, transactions, candles, history, c
     [detail.quoteAsset.address.toLowerCase()]: detail.quotePriceUsd ?? null,
   };
   const launchedAt = detail.launchTimestamp === null ? null : Number(detail.launchTimestamp);
+  // Once a curve graduates live, launch-wide USD candles include post-graduation V4 swaps, so fall back to quote-denominated curve candles.
+  const effectiveChartCurrency: 'quote' | 'usd' = summary.active ? chartCurrency : 'quote';
   // USD first, as everywhere else; the quote asset only when there is no USD figure.
-  const priceText = chartCurrency === 'usd' && (detail.priceUsd ?? null) !== null ? formatUsdPrice(detail.priceUsd!)
+  const priceText = effectiveChartCurrency === 'usd' && (detail.priceUsd ?? null) !== null ? formatUsdPrice(detail.priceUsd!)
     : summary.lastPriceQuote === null ? '—' : formatPrice(summary.lastPriceQuote, quoteSymbol);
   const volumeUsd = detail.officialVolume24hUsd ?? null;
   const volumeText = volumeUsd !== null ? formatUsdCompact(volumeUsd, 1) : formatQuote(summary.volume24hQuote, quoteSymbol);
@@ -87,14 +117,14 @@ export function CurveDetail({ detail, summary, transactions, candles, history, c
             tokenAddress={detail.tokenAddress}
             history={history}
             venue="curve"
-            quoteUsd={chartCurrency === 'usd' && detail.quotePriceUsd != null ? Number(detail.quotePriceUsd) : null}
+            quoteUsd={effectiveChartCurrency === 'usd' && detail.quotePriceUsd != null ? Number(detail.quotePriceUsd) : null}
             priceText={priceText}
             priceStale={false}
             candles={candles}
             graduationTime={null}
             quoteSymbol={quoteSymbol}
             coverageStatus={chartCoverageStatus}
-            currency={chartCurrency}
+            currency={effectiveChartCurrency}
             initialRange={chartRange}
             tokenSymbol={detail.symbol}
             source={{ launch: { chainId: detail.chainId, tokenAddress: detail.tokenAddress, venue: 'curve' } }}
@@ -104,18 +134,17 @@ export function CurveDetail({ detail, summary, transactions, candles, history, c
           <section aria-labelledby="curve-transactions-heading" className="space-y-3">
             <h2 id="curve-transactions-heading" className="text-2xl">Transactions</h2>
             {transactions === null ? <p role="status">Could not load transactions.</p>
-              : transactions.items.length === 0 ? <p>No transactions yet</p>
-                : <TransactionList
-                  transactions={transactions.items}
-                  venues={detail.officialVenues}
-                  tokenSymbol={detail.symbol}
-                  quoteAsset={detail.quoteAsset}
-                  explorerBase={explorerBase}
-                  chainId={detail.chainId}
-                  tokenAddress={detail.tokenAddress}
-                  nextCursor={transactions.nextCursor}
-                  venue="curve"
-                />}
+              : <TransactionList
+                transactions={transactions.items}
+                venues={detail.officialVenues}
+                tokenSymbol={detail.symbol}
+                quoteAsset={detail.quoteAsset}
+                explorerBase={explorerBase}
+                chainId={detail.chainId}
+                tokenAddress={detail.tokenAddress}
+                nextCursor={transactions.nextCursor}
+                venue="curve"
+              />}
           </section>
         </div>
 

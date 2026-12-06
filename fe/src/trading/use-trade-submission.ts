@@ -107,7 +107,6 @@ export function useTradeSubmission(targetChainId: number = DEFAULT_CHAIN_ID): Tr
       inFlightRef.current = false;
       resetWrite?.();
       resetSend?.();
-      // eslint-disable-next-line react-hooks/set-state-in-effect -- clear stale single/batch mode and pre-sign state on account/chain change
       setMode('single');
       setIsVerifyingPreSign(false);
       setPreSignError(null);

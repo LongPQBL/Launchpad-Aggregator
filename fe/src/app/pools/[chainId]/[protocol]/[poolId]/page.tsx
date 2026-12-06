@@ -39,5 +39,5 @@ export default async function PoolDetailPage({ params, searchParams }: Props) {
     sameDisplayed && speculativeCandles ? speculativeCandles : getPoolCandles(detail, chartRange).catch(() => null),
     sameDisplayed && speculativeHistory ? speculativeHistory : getPoolHistory(detail, chartRange).catch(() => null),
   ]);
-  return <><LiveRefreshIndicator resourceKeys={[poolResourceKey(chainId, poolId)]} /><PoolDetail pool={detail} trades={trades} candles={candles} history={history} chartRange={chartRange} liveTrades={!cursor} /></>;
+  return <><LiveRefreshIndicator resourceKeys={[poolResourceKey(chainId, poolId)]} skipRouterRefresh /><PoolDetail pool={detail} trades={trades} candles={candles} history={history} chartRange={chartRange} liveTrades={!cursor} /></>;
 }

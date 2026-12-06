@@ -201,7 +201,10 @@ export function PoolChartPanel({ pool, candles, history, coverageStatus, quoteSy
   candles: PoolCandlePage | null; history: PoolHistory | null; coverageStatus: string; quoteSymbol: string; tokenSymbol: string | null;
   initialRange?: ChartRangeId;
 }) {
-  const loadHistory = useCallback((range: ChartRangeId) => getPoolHistory(pool, range), [pool]);
+  const loadHistory = useCallback(
+    (range: ChartRangeId) => getPoolHistory({ chainId: pool.chainId, protocol: pool.protocol, poolId: pool.poolId }, range),
+    [pool.chainId, pool.protocol, pool.poolId],
+  );
   // Liquidity and Depth need tick data: V3 and V4 pools only (a V2 pair has none).
   const extra = pool.protocol === 'uniswap_v2' ? undefined : {
     liquidity: ({ tabs }: { tabs: ReactNode }) => <PoolLiquidityChart pool={pool} trailing={tabs} />,

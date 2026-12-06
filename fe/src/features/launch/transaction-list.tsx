@@ -8,6 +8,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { TokenLogo } from '@/features/launches/token-logo';
 import { SIDE_OPTIONS, TypeFilter, type SideFilter } from '@/features/transactions/type-filter';
 import { mergeRefreshedPage } from '@/lib/merge-refreshed-page';
+import { POOL_CHANGED_EVENT, TRADE_CREATED_EVENT } from '@/hooks/live-events';
 import { useLiveFirstPage } from '@/hooks/use-live-first-page';
 import { formatRelativeTime, useNow } from '@/lib/relative-time';
 import { RollingText } from '@/components/percent-change';
@@ -99,8 +100,12 @@ export function TransactionList({ transactions, tokenSymbol, quoteAsset, explore
   const latestRef = useRef({ items, nextCursor });
   useEffect(() => { latestRef.current = { items, nextCursor }; });
   useLiveFirstPage(
-    (payload) => chainId !== undefined && Boolean(tokenAddress) && payload.chainId === chainId
-      && payload.tokenAddress?.toLowerCase() === tokenAddress?.toLowerCase(),
+    (payload) => {
+      if (chainId === undefined || !tokenAddress || payload.chainId !== chainId) return false;
+      const lower = tokenAddress.toLowerCase();
+      return payload.tokenAddress?.toLowerCase() === lower
+        || (venue === undefined && payload.poolTokens?.includes(lower) === true);
+    },
     async (isStale) => {
       if (chainId === undefined || !tokenAddress) return;
       const page = await getLaunchTransactions(chainId, tokenAddress, { venue });
@@ -112,6 +117,7 @@ export function TransactionList({ transactions, tokenSymbol, quoteAsset, explore
       setNextCursor(merged.nextCursor);
     },
     [chainId, tokenAddress, venue],
+    venue === undefined ? [TRADE_CREATED_EVENT, POOL_CHANGED_EVENT] : TRADE_CREATED_EVENT,
   );
 
   const loadMore = useCallback(async () => {
@@ -121,7 +127,11 @@ export function TransactionList({ transactions, tokenSymbol, quoteAsset, explore
     setLoadError(false);
     try {
       const nextPage = await getLaunchTransactions(chainId, tokenAddress, { cursor: nextCursor, venue });
-      setItems((current) => [...current, ...nextPage.items]);
+      setItems((current) => {
+        const seen = new Set(current.map((row) => `${row.blockNumber}-${row.txHash}-${row.logIndex}`));
+        const appended = nextPage.items.filter((row) => !seen.has(`${row.blockNumber}-${row.txHash}-${row.logIndex}`));
+        return appended.length === 0 ? current : [...current, ...appended];
+      });
       setNextCursor(nextPage.nextCursor);
     } catch {
       setLoadError(true);
@@ -203,6 +213,7 @@ export function TransactionList({ transactions, tokenSymbol, quoteAsset, explore
         {loadingMore && <TransactionRowsSkeleton count={6} />}
       </TableBody>
     </Table>
+      {items.length === 0 && !loadingMore && <p className="py-6 text-center text-sm text-muted-foreground">No transactions yet</p>}
       {items.length > 0 && visibleItems.length === 0 && <p className="py-6 text-center text-sm text-muted-foreground">No transactions match this filter.</p>}
       {nextCursor && sideFilter.length > 0 && chainId !== undefined && tokenAddress && <div ref={sentinelRef} data-testid="transactions-load-more-sentinel" aria-hidden="true" className="h-px" />}
       {loadingMore && <p role="status" className="sr-only">Loading more transactions…</p>}

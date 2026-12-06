@@ -68,7 +68,7 @@ export function TypeFilter<T extends string>({ options, selected, onChange }: {
 
 function TypeCheck() {
   return (
-    <span data-selected-check className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-brand/20 text-brand">
+    <span data-selected-check className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-brand text-brand-foreground">
       <svg aria-hidden viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m3.5 8.5 3 3 6-7" /></svg>
     </span>
   );

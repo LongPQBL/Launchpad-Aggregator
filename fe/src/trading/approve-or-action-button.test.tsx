@@ -58,7 +58,7 @@ describe('ApproveOrActionButton', () => {
     );
     const button = screen.getByRole('button', { name: 'Approving…' });
     expect(button).toBeDisabled();
-    expect(button.className).toContain('bg-white/10');
+    expect(button.className).toContain('bg-muted');
   });
 
   it('shows "Confirming approval…" while the approval tx is mining and disables the button', () => {
@@ -189,8 +189,8 @@ describe('ApproveOrActionButton', () => {
     />);
     const informationalButton = screen.getByRole('button', { name: 'Enter an amount' });
     expect(informationalButton).toBeDisabled();
-    expect(informationalButton.className).toContain('bg-white/10');
-    expect(informationalButton.className).toContain('text-white/40');
+    expect(informationalButton.className).toContain('bg-muted');
+    expect(informationalButton.className).toContain('text-muted-foreground');
   });
 
   it('shows an "Enter an amount" label and disables the button when amountIn is zero', () => {

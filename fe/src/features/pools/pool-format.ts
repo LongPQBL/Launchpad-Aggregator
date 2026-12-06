@@ -1,4 +1,4 @@
-import { formatUsd } from '@/api/format';
+import { formatUsdCompact } from '@/api/format';
 
 // Pure formatting helpers shared between the client-only PoolList (pool-list.tsx, 'use client')
 // and the server-rendered PoolDetail (pool-detail.tsx) — kept out of pool-list.tsx because a
@@ -22,18 +22,8 @@ export function poolAge(timestamp: number | null): string {
   return `${Math.floor(seconds / 86400)}d`;
 }
 
-const compactUsd = new Intl.NumberFormat('en-US', {
-  style: 'currency', currency: 'USD', notation: 'compact', maximumFractionDigits: 2,
-});
-function trimFractionZeros(value: string): string {
-  return value.replace(/(\.\d*?[1-9])0+$|\.0+$/, '$1');
-}
 export function formatPoolUsd(value: string | null): string {
-  if (value === null) return '—';
-  const numeric = Number(value);
-  return Number.isFinite(numeric) && Math.abs(numeric) >= 1_000
-    ? compactUsd.format(numeric)
-    : trimFractionZeros(formatUsd(value, 2));
+  return formatUsdCompact(value, 2);
 }
 
 /** 24h volume divided by liquidity: how many times the pool's liquidity turned over today. Null (not 0) when either side is unknown or there is no liquidity. */

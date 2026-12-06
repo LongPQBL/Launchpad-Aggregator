@@ -39,8 +39,8 @@ describe('PoolChartPanel', () => {
     fireEvent.click(screen.getByRole('tab', { name: 'Volume' }));
     expect(screen.getAllByRole('link', { name: '4H' }).length).toBeGreaterThan(0);
     fireEvent.click(screen.getAllByRole('link', { name: '4H' }).at(-1)!);
-    expect(getPoolHistory).toHaveBeenCalledWith(pool, '4h');
-    await waitFor(() => expect(screen.getByTestId('pool-history-readout')).toHaveTextContent('$7'));
+    expect(getPoolHistory).toHaveBeenCalledWith(expect.objectContaining({ chainId: 4663, protocol: 'uniswap_v4', poolId: '0xpool' }), '4h');
+    await waitFor(() => expect(screen.getByTestId('pool-history-readout')).toHaveTextContent('$7.00'));
     expect(screen.getByTestId('pool-history-readout')).toHaveTextContent('Volume');
   });
 

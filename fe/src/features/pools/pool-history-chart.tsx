@@ -5,7 +5,7 @@ import { AreaSeries, HistogramSeries, LineType, createChart, type IChartApi, typ
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { PoolDayHistory } from '@/api/client';
 import { formatUsdCompact } from '@/api/format';
-import { ChartBarHighlight, ChartDimAfter, ChartLeftFade, ChartLiveDot, DOTTED_BACKGROUND_STYLE } from '@/components/chart-decor';
+import { ChartBarHighlight, ChartDimAfter, ChartLeftFade, ChartLiveDot, DOTTED_BACKGROUND_STYLE, readChartThemeColors } from '@/components/chart-decor';
 import { RollingText } from '@/components/percent-change';
 
 export type HistoryMetric = 'volume' | 'tvl';
@@ -106,30 +106,42 @@ export function PoolHistoryChart({ items, complete, metric, intervalSeconds, loa
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
-    const green = getComputedStyle(container).getPropertyValue('--color-success').trim() || FALLBACK_GREEN;
+    const theme = readChartThemeColors(container);
+    const green = theme.success || FALLBACK_GREEN;
     const chart = createChart(container, {
       autoSize: true,
-      layout: { attributionLogo: true, background: { color: 'transparent' }, textColor: '#a1a1aa' },
+      layout: { attributionLogo: true, background: { color: 'transparent' }, textColor: theme.axisText },
       grid: { vertLines: { visible: false }, horzLines: { visible: false } },
       // Area charts are scrubbed with a vertical line and a dot on the line; bars keep the full crosshair.
       // Volume is read from the highlighted bar alone, so its crosshair lines are hidden.
       crosshair: metric === 'tvl'
         ? { horzLine: { visible: false, labelVisible: false } }
         : { vertLine: { visible: false, labelVisible: false }, horzLine: { visible: false, labelVisible: false } },
-      rightPriceScale: { borderColor: '#27272a' },
-      timeScale: { borderColor: '#27272a', timeVisible: step < DAY_SECONDS, secondsVisible: false, uniformDistribution: true, tickMarkFormatter: formatTimeAxisTick },
+      rightPriceScale: { borderColor: theme.axisBorder, scaleMargins: { top: 0.15, bottom: 0.12 } },
+      timeScale: { borderColor: theme.axisBorder, timeVisible: step < DAY_SECONDS, secondsVisible: false, uniformDistribution: true, tickMarkFormatter: formatTimeAxisTick },
       localization: { priceFormatter: (value: number) => formatUsdAxis(value), timeFormatter: formatCrosshairTime },
     });
     const series = metric === 'volume'
       ? chart.addSeries(HistogramSeries, { color: green, lastValueVisible: false, priceLineVisible: false, priceFormat: { type: 'custom', formatter: (value: number) => formatUsdAxis(value), minMove: 0.01 } })
       : chart.addSeries(AreaSeries, { lineColor: green, topColor: `${green}59`, bottomColor: `${green}00`, lineWidth: 2, lineType: LineType.Curved,
-        crosshairMarkerRadius: 5, crosshairMarkerBorderColor: '#0a0a0b', crosshairMarkerBackgroundColor: green,
+        crosshairMarkerRadius: 5, crosshairMarkerBorderColor: theme.background, crosshairMarkerBackgroundColor: green,
         autoscaleInfoProvider: (original: () => AutoscaleRange | null) => withZeroBaseline(original()),
         priceFormat: { type: 'custom', formatter: (value: number) => formatUsdAxis(value), minMove: 0.01 } });
     chartRef.current = chart;
     seriesRef.current = series;
     setChartApi(chart);
     setSeriesApi(series);
+    const observer = typeof MutationObserver !== 'undefined'
+      ? new MutationObserver(() => {
+        const nextTheme = readChartThemeColors(container);
+        chart.applyOptions({
+          layout: { textColor: nextTheme.axisText },
+          rightPriceScale: { borderColor: nextTheme.axisBorder },
+          timeScale: { borderColor: nextTheme.axisBorder },
+        });
+      })
+      : null;
+    observer?.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
     const onMove = (param: MouseEventParams<Time>) => {
       setHoverX(param.point?.x ?? null);
       if (metric === 'volume' && param.time !== undefined) {
@@ -141,6 +153,7 @@ export function PoolHistoryChart({ items, complete, metric, intervalSeconds, loa
     };
     chart.subscribeCrosshairMove(onMove);
     return () => {
+      observer?.disconnect();
       chart.unsubscribeCrosshairMove(onMove);
       chart.remove();
       setChartApi(null);

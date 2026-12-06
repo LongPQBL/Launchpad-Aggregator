@@ -8,7 +8,9 @@ vi.mock('@/features/launch/launch-chart-panel', () => ({
   LaunchChartPanel: ({ venue, history }: { venue?: string; history: unknown }) => <div data-testid="chart-panel" data-venue={venue} data-has-history={String(history !== null)} />,
 }));
 vi.mock('@/features/launch/transaction-list', () => ({
-  TransactionList: ({ venue }: { venue?: string }) => <div data-testid="transaction-list" data-venue={venue} />,
+  TransactionList: ({ venue, transactions }: { venue?: string; transactions: readonly unknown[] }) => (
+    <div data-testid="transaction-list" data-venue={venue}>{transactions.length === 0 ? 'No transactions yet' : null}</div>
+  ),
 }));
 vi.mock('@/trading/curve-swap-panel', () => ({ CurveSwapPanel: () => <div data-testid="curve-swap" /> }));
 vi.mock('@/components/sticky-detail-header', () => ({ StickyDetailHeader: ({ children }: { children: React.ReactNode }) => <div>{children}</div> }));

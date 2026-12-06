@@ -4,7 +4,7 @@ import { useState, type ReactNode } from 'react';
 import type { CandlePage } from '@/api/client';
 import { formatPrice, formatUsdPrice } from '@/api/format';
 import { PercentChange, RollingText } from '@/components/percent-change';
-import type { ChartRangeId } from '@/features/chart/ranges';
+import { rangeWindowLabel, type ChartRangeId } from '@/features/chart/ranges';
 import { OfficialChart, type OfficialChartHoverPoint, type PriceChartStyle, type OfficialChartRange, type OfficialChartSource } from './official-chart';
 
 // Uniswap-style: change from the first point of the visible range to the latest price, or to the
@@ -70,7 +70,12 @@ export function OfficialPriceChart({
       <p data-testid="official-price" className="mb-2 text-2xl tabular-nums">
         <RollingText text={hoverText ?? liveText ?? priceText} value={hover?.close ?? activeLiveClose?.close ?? priceValue} />
         {hover === null && priceStale && activeLiveClose === null && <span className="ml-2 text-xs text-muted-foreground">(stale price)</span>}
-        {change !== null && <span data-testid="official-price-change" className="ml-2 text-sm"><PercentChange value={change} /></span>}
+        {change !== null && (
+          <span data-testid="official-price-change" className="ml-2 inline-flex items-baseline gap-1 text-sm">
+            <PercentChange value={change} />
+            {hover === null && <span className="text-xs text-muted-foreground">{rangeWindowLabel(range)}</span>}
+          </span>
+        )}
         {hover !== null && <span className="ml-2 text-xs text-muted-foreground"><RollingText text={new Date(hover.time * 1000).toLocaleString('en-US')} /></span>}
       </p>
       {candles && (

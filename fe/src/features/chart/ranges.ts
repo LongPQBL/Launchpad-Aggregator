@@ -34,6 +34,22 @@ export function parseChartRange(value: unknown): ChartRangeId {
   return [...CHART_RANGES, ...LINE_RANGES].some((range) => range.id === value) ? (value as ChartRangeId) : DEFAULT_CHART_RANGE;
 }
 
+/** Short human label of the full time span covered by a range tab (shown beside chart % change). */
+export function rangeWindowLabel(range: ChartRangeId): string {
+  switch (range) {
+    case '1m': return '2H';
+    case '5m': return '12H';
+    case '1h': return '7D';
+    case '4h': return '30D';
+    case '1d': return '1Y';
+    case 'w1h': return '1H';
+    case 'w1d': return '1D';
+    case 'w1w': return '1W';
+    case 'w1m': return '1M';
+    case 'w1y': return '1Y';
+  }
+}
+
 /** Bars of a day or more are labelled with dates only; shorter ones also show the time of day. */
 export function rangeShowsTime(range: ChartRangeId): boolean {
   return WINDOWS[range].intervalSeconds < 86_400;

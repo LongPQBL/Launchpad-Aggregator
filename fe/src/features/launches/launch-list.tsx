@@ -118,6 +118,18 @@ function formatAge(launchTimestamp: string | null): string {
 
 
 
+function SortArrowIcon({ direction }: { direction: 'asc' | 'desc' }) {
+  return (
+    <svg aria-hidden="true" data-testid="sort-arrow" data-direction={direction} viewBox="0 0 12 12" width="12" height="12" fill="none" className="shrink-0">
+      {direction === 'asc'
+        ? <path d="M6 2.5v7M3 5.5L6 2.5l3 3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+        : <path d="M6 9.5v-7M3 6.5L6 9.5l3-3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />}
+    </svg>
+  );
+}
+
+const MAX_NEW_LAUNCH_BADGE = 99;
+
 function GridIcon() {
   return (
     <svg aria-hidden viewBox="0 0 16 16" width="14" height="14" fill="currentColor" className="shrink-0">
@@ -234,6 +246,7 @@ export function LaunchList({ page, sources, error, rankingUnavailable = false, c
   const [openFilter, setOpenFilter] = useState<'launchpad' | 'chain' | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadError, setLoadError] = useState(false);
+  const [newLaunchKeys, setNewLaunchKeys] = useState<readonly string[]>([]);
   const sentinelRef = useRef<HTMLDivElement>(null);
   const loadingRef = useRef(false);
   const filterRevisionRef = useRef(0);
@@ -287,7 +300,11 @@ export function LaunchList({ page, sources, error, rankingUnavailable = false, c
         search: appliedSearch, status: selectedStatus, platform: selectedPlatforms.length ? selectedPlatforms : undefined, sort: sortBy,
         ...(queryDirection(sortBy, sortDirection) ? { direction: sortDirection } : {}) });
       if (revision !== filterRevisionRef.current) return;
-      setItems((currentItems) => [...currentItems, ...nextPage.items]);
+      setItems((currentItems) => {
+        const seen = new Set(currentItems.map(launchKey));
+        const appended = nextPage.items.filter((item) => !seen.has(launchKey(item)));
+        return appended.length === 0 ? currentItems : [...currentItems, ...appended];
+      });
       setNextCursor(nextPage.nextCursor);
     } catch {
       if (revision === filterRevisionRef.current) setLoadError(true);
@@ -326,9 +343,41 @@ export function LaunchList({ page, sources, error, rankingUnavailable = false, c
   }, [page, filterSignature]);
 
   // A trade announced on a listed chain refreshes the numbers right away, with the filters currently applied.
-  const liveRef = useRef({ filtering, sortBy, items });
-  useEffect(() => { liveRef.current = { filtering, sortBy, items }; });
+  const liveRef = useRef({ filtering, sortBy, items, activeTab });
+  useEffect(() => { liveRef.current = { filtering, sortBy, items, activeTab }; });
   const filterKey = JSON.stringify([selectedChains, selectedPlatforms, appliedSearch, selectedStatus, sortBy, sortDirection]);
+  // Track brand-new launches announced while on the All tab (volume-sorted) so the user can jump to Recently launched in one click without reshuffling rows under their cursor.
+  useEffect(() => {
+    const onLaunchEvent = (event: Event) => {
+      if (liveRef.current.sortBy === 'recent') return;
+      const payload = (event as CustomEvent<{ chainId: number; tokenAddress?: string; refreshStats?: boolean }>).detail;
+      if (!payload?.tokenAddress) return;
+      if (selectedChains.length > 0 && !selectedChains.includes(payload.chainId)) return;
+      const addr = payload.tokenAddress.toLowerCase();
+      if (liveRef.current.items.some((item) => item.chainId === payload.chainId && item.tokenAddress.toLowerCase() === addr)) return;
+      const key = `${payload.chainId}:${addr}`;
+      setNewLaunchKeys((prev) => (prev.length >= MAX_NEW_LAUNCH_BADGE || prev.includes(key) ? prev : [...prev, key]));
+    };
+    window.addEventListener(LAUNCH_CHANGED_EVENT, onLaunchEvent);
+    return () => window.removeEventListener(LAUNCH_CHANGED_EVENT, onLaunchEvent);
+  }, [selectedChains]);
+
+  const filtersRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (openFilter === null) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!filtersRef.current?.contains(event.target as Node)) setOpenFilter(null);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpenFilter(null);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [openFilter]);
   useLiveFirstPage(
     // The API announces launch.changed once a launch's stored figures are recomputed after its trade. Only a launch on
     // screen matters, or any launch in the newest-first list (a new one belongs on top).
@@ -401,15 +450,19 @@ export function LaunchList({ page, sources, error, rankingUnavailable = false, c
         <p className="text-xs text-muted-foreground">Official 24h volume as of <RollingText text={freshestAsOf.replace('T', ' ').slice(0, 16)} /> UTC</p>
       )}
       <div className="relative z-20 flex min-h-10 flex-wrap items-center justify-between gap-2">
-        <nav aria-label="Filter by tab" className="flex gap-2">
+        <nav aria-label="Filter by tab" className="flex items-center gap-2">
           {TABS.map(({ value, label }) => (
             <a
               key={value}
               href={filterHref(current, { tab: value, sort: defaultSort(value), direction: defaultDirection(defaultSort(value)) })}
-              onClick={(event) => { event.preventDefault(); void refreshFilters({ ...current, tab: value, sort: defaultSort(value), direction: defaultDirection(defaultSort(value)) }); }}
+              onClick={(event) => {
+                event.preventDefault();
+                setNewLaunchKeys([]);
+                void refreshFilters({ ...current, tab: value, sort: defaultSort(value), direction: defaultDirection(defaultSort(value)) });
+              }}
               aria-current={activeTab === value ? 'page' : undefined}
               className={cn(
-                'rounded-md px-3 py-1 text-sm transition-[color,background-color,transform] duration-150 motion-safe:active:scale-[0.985]',
+                'whitespace-nowrap rounded-md px-3 py-1 text-sm transition-[color,background-color,transform] duration-150 motion-safe:active:scale-[0.985]',
                 activeTab === value
                   ? 'bg-foreground/10 text-foreground hover:bg-foreground/15 dark:bg-white/10 dark:text-white dark:hover:bg-white/15'
                   : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground',
@@ -418,8 +471,20 @@ export function LaunchList({ page, sources, error, rankingUnavailable = false, c
               {label}
             </a>
           ))}
+          {sortBy !== 'recent' && newLaunchKeys.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setNewLaunchKeys([]);
+                void refreshFilters({ ...current, tab: 'recent', sort: 'recent', direction: 'asc' });
+              }}
+              className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full border border-border bg-card px-3 py-1 text-xs font-medium text-foreground tabular-nums transition-colors hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring"
+            >
+              {newLaunchKeys.length >= MAX_NEW_LAUNCH_BADGE ? `${MAX_NEW_LAUNCH_BADGE}+` : newLaunchKeys.length} new {newLaunchKeys.length === 1 ? 'update' : 'updates'} · View latest
+            </button>
+          )}
         </nav>
-        <div className="ml-auto flex items-center gap-2">
+        <div ref={filtersRef} className="ml-auto flex items-center gap-2">
           <LaunchpadFilter platforms={platforms} selected={selectedPlatforms} onChange={(values) => { void refreshFilters({ ...current, platform: values }); }} open={openFilter === 'launchpad'} onToggle={() => setOpenFilter((currentFilter) => currentFilter === 'launchpad' ? null : 'launchpad')} />
           <ChainFilter chainIds={chainIds} selected={selectedChains} onChange={(values) => { void refreshFilters({ ...current, chainId: values }); }} open={openFilter === 'chain'} onToggle={() => setOpenFilter((currentFilter) => currentFilter === 'chain' ? null : 'chain')} />
         </div>
@@ -445,67 +510,67 @@ export function LaunchList({ page, sources, error, rankingUnavailable = false, c
                       const direction = active ? sortDirection === 'asc' ? 'desc' : 'asc' : defaultDirection(sort);
                       void refreshFilters({ ...current, tab: sort === 'recent' ? 'recent' : 'all', sort, direction });
                     }}>
-                    {active && <span aria-hidden="true">{sortDirection === 'asc' ? '↑' : '↓'}</span>} {label}
+                    {active && <SortArrowIcon direction={sortDirection} />} {label}
                   </button>
                 </div>
               );
             })}
           </div>
         </div>
-        <div role="rowgroup" className="flex flex-col gap-3 p-3 md:table-row-group md:gap-0 md:p-0">
+        <div role="rowgroup" className="flex flex-col gap-2.5 md:table-row-group md:gap-0">
           {loading || filtering ? <LaunchRowsSkeleton count={8} /> : items.map((launch, index) => {
             return (
               <div
                 key={`${launch.chainId}-${launch.tokenAddress}`}
                 role="row"
                 className={cn(
-                  'group relative cursor-pointer rounded-lg border border-border bg-card p-3 transition-colors duration-100',
+                  'group relative grid cursor-pointer grid-cols-3 gap-x-3 gap-y-2 rounded-xl border border-border bg-card p-3.5 transition-colors duration-100',
                   'md:table-row md:rounded-none md:border-0 md:border-b md:border-border md:bg-transparent md:p-0 md:hover:bg-muted/60',
                   index >= 12 && 'deferred-card-row',
                 )}
               >
-                <div role="cell" className="pointer-events-none text-foreground md:table-cell md:p-2 md:align-middle lg:p-4">
+                <div role="cell" className="pointer-events-none absolute inset-0 text-foreground md:static md:table-cell md:p-2 md:align-middle lg:p-4">
                   <Link
                     href={launchHref(launch.chainId, launch.tokenAddress)}
                     prefetch={false}
                     aria-label={`View ${launch.name ?? launch.tokenAddress} details`}
-                    className="pointer-events-auto absolute inset-0 z-0 rounded-sm focus-visible:z-30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+                    className="pointer-events-auto absolute inset-0 z-0 rounded-xl focus-visible:z-30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset md:rounded-sm"
                   />
-                  {index + 1}
+                  <span className="hidden md:inline">{index + 1}</span>
                 </div>
-                <div role="cell" className="pointer-events-none relative z-10 md:table-cell md:p-2 md:align-middle lg:p-4">
+                <div role="cell" className="pointer-events-none relative z-10 col-span-2 min-w-0 md:table-cell md:p-2 md:align-middle lg:p-4">
                   <TokenCell chainId={launch.chainId} tokenAddress={launch.tokenAddress} name={launch.name}
                     symbol={launch.symbol} logoUri={launch.logoUri} />
                 </div>
-                <div role="cell" className="pointer-events-none relative z-10 md:table-cell md:p-2 md:align-middle lg:p-4">
-                  <span className="inline-flex items-center gap-2" title={`${launchpadName(launch.platform)} ${launch.protocolVersion}`}>
+                <div role="cell" className="pointer-events-none relative z-10 col-span-1 flex items-center justify-end md:table-cell md:p-2 md:align-middle lg:p-4">
+                  <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground md:gap-2 md:text-sm md:text-foreground" title={`${launchpadName(launch.platform)} ${launch.protocolVersion}`}>
                     <LaunchpadIcon platform={launch.platform} />
                     <span>{launchpadName(launch.platform)}</span>
                   </span>
                 </div>
-                <div role="cell" className="pointer-events-none relative z-10 md:table-cell md:p-2 md:text-right md:align-middle lg:p-4">
-                  <span className="mr-1 text-xs text-muted-foreground md:hidden">FDV</span>
-                  <span><RollingText text={formatUsdCompact(launch.fdvUsd, 1)} value={launch.fdvUsd} flash /></span>
+                <div role="cell" className="pointer-events-none relative z-10 flex flex-col gap-0.5 md:table-cell md:p-2 md:text-right md:align-middle lg:p-4">
+                  <span className="text-[11px] leading-tight text-muted-foreground md:hidden">FDV</span>
+                  <span className="text-sm tabular-nums md:text-base"><RollingText text={formatUsdCompact(launch.fdvUsd, 1)} value={launch.fdvUsd} flash /></span>
                 </div>
-                <div role="cell" className="pointer-events-none relative z-10 md:table-cell md:p-2 md:text-right md:align-middle lg:p-4">
-                  <span className="mr-1 text-xs text-muted-foreground md:hidden">24H Volume</span>
-                  <span><RollingText text={formatUsdCompact(launch.officialVolume24hUsd, 1)} value={launch.officialVolume24hUsd} flash /></span>
+                <div role="cell" className="pointer-events-none relative z-10 flex flex-col gap-0.5 md:table-cell md:p-2 md:text-right md:align-middle lg:p-4">
+                  <span className="text-[11px] leading-tight text-muted-foreground md:hidden">24H Volume</span>
+                  <span className="text-sm tabular-nums md:text-base"><RollingText text={formatUsdCompact(launch.officialVolume24hUsd, 1)} value={launch.officialVolume24hUsd} flash /></span>
                 </div>
-                <div role="cell" className="pointer-events-none relative z-10 md:table-cell md:p-2 md:text-right md:align-middle lg:p-4">
-                  <span className="mr-1 text-xs text-muted-foreground md:hidden">Liquidity</span>
-                  <span title={tvlTooltip(launch)}><RollingText text={formatUsdCompact(launch.tvlUsd, 1)} value={launch.tvlUsd} flash /></span>
+                <div role="cell" className="pointer-events-none relative z-10 flex flex-col gap-0.5 md:table-cell md:p-2 md:text-right md:align-middle lg:p-4">
+                  <span className="text-[11px] leading-tight text-muted-foreground md:hidden">Liquidity</span>
+                  <span className="text-sm tabular-nums md:text-base" title={tvlTooltip(launch)}><RollingText text={formatUsdCompact(launch.tvlUsd, 1)} value={launch.tvlUsd} flash /></span>
                 </div>
-                <div role="cell" className="pointer-events-none relative z-10 md:table-cell md:p-2 md:text-right md:align-middle lg:p-4">
-                  <span className="mr-1 text-xs text-muted-foreground md:hidden">1H</span>
-                  <span><PercentChange value={launch.change1h} /></span>
+                <div role="cell" className="pointer-events-none relative z-10 flex flex-col gap-0.5 md:table-cell md:p-2 md:text-right md:align-middle lg:p-4">
+                  <span className="text-[11px] leading-tight text-muted-foreground md:hidden">1H</span>
+                  <span className="text-sm tabular-nums md:text-base"><PercentChange value={launch.change1h} /></span>
                 </div>
-                <div role="cell" className="pointer-events-none relative z-10 md:table-cell md:p-2 md:text-right md:align-middle lg:p-4">
-                  <span className="mr-1 text-xs text-muted-foreground md:hidden">1D</span>
-                  <span><PercentChange value={launch.change1d} /></span>
+                <div role="cell" className="pointer-events-none relative z-10 flex flex-col gap-0.5 md:table-cell md:p-2 md:text-right md:align-middle lg:p-4">
+                  <span className="text-[11px] leading-tight text-muted-foreground md:hidden">1D</span>
+                  <span className="text-sm tabular-nums md:text-base"><PercentChange value={launch.change1d} /></span>
                 </div>
-                <div role="cell" className="md:table-cell md:p-2 md:text-right md:align-middle lg:p-4">
-                  <span className="mr-1 text-xs text-muted-foreground md:hidden">Age</span>
-                  <span className="text-muted-foreground"><RollingText text={formatAge(launch.launchTimestamp)} /></span>
+                <div role="cell" className="pointer-events-none relative z-10 flex flex-col gap-0.5 md:table-cell md:p-2 md:text-right md:align-middle lg:p-4">
+                  <span className="text-[11px] leading-tight text-muted-foreground md:hidden">Age</span>
+                  <span className="text-sm tabular-nums text-muted-foreground md:text-base"><RollingText text={formatAge(launch.launchTimestamp)} /></span>
                 </div>
               </div>
             );

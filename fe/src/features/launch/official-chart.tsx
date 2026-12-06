@@ -22,7 +22,7 @@ import { getLaunchCandles, getPoolCandles, type PoolSummary } from '@/api/client
 import { computeChartPrecision, displaySymbol, isPlottableValue, toChartValue } from '@/api/format';
 import { formatCrosshairTime, formatTimeAxisTick } from '@/features/chart/time-axis';
 import { DEFAULT_CHART_RANGE, parseChartRange, rangesForStyle, rangeShowsTime, withWhitespace, type ChartRangeId } from '@/features/chart/ranges';
-import { ChartDimAfter, ChartLeftFade, ChartLiveDot, ChartOhlcTooltip, DOTTED_BACKGROUND_STYLE, type OhlcHover } from '@/components/chart-decor';
+import { ChartDimAfter, ChartLeftFade, ChartLiveDot, ChartOhlcTooltip, DOTTED_BACKGROUND_STYLE, readChartThemeColors, type OhlcHover } from '@/components/chart-decor';
 import { LAUNCH_CHANGED_EVENT, POOL_CHANGED_EVENT, TRADE_CREATED_EVENT } from '@/hooks/live-events';
 import { useLiveFirstPage } from '@/hooks/use-live-first-page';
 import { CoverageBadge } from './coverage-badge';
@@ -289,21 +289,35 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
     const container = containerRef.current;
     if (!container) return;
 
+    const theme = readChartThemeColors(container);
     const chart = createChart(container, {
       autoSize: true,
       layout: {
         attributionLogo: true,
         background: { color: 'transparent' },
-        textColor: '#a1a1aa',
+        textColor: theme.axisText,
       },
       grid: { vertLines: { visible: false }, horzLines: { visible: false } },
-      rightPriceScale: { borderColor: '#27272a' },
+      rightPriceScale: { borderColor: theme.axisBorder, scaleMargins: { top: 0.15, bottom: 0.12 } },
       // Evenly spaced time labels in local timezone (matching Pons and the top hover timestamp).
-      timeScale: { borderColor: '#27272a', uniformDistribution: true, tickMarkFormatter: formatTimeAxisTick },
+      timeScale: { borderColor: theme.axisBorder, uniformDistribution: true, tickMarkFormatter: formatTimeAxisTick },
       localization: { timeFormatter: formatCrosshairTime },
     });
     chartRef.current = chart;
     setChartApi(chart);
+
+    // Sync canvas axis text and borders live whenever the user switches between Light and Dark themes.
+    const observer = typeof MutationObserver !== 'undefined'
+      ? new MutationObserver(() => {
+        const nextTheme = readChartThemeColors(container);
+        chart.applyOptions({
+          layout: { textColor: nextTheme.axisText },
+          rightPriceScale: { borderColor: nextTheme.axisBorder },
+          timeScale: { borderColor: nextTheme.axisBorder },
+        });
+      })
+      : null;
+    observer?.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
 
     // Reports the point the user is pointing at (param.time is undefined outside the chart's
     // data range, e.g. on mouse leave) so a caller's own headline price can track the cursor.
@@ -318,6 +332,7 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
     chart.subscribeCrosshairMove(handleCrosshairMove);
 
     return () => {
+      observer?.disconnect();
       chart.unsubscribeCrosshairMove(handleCrosshairMove);
       chart.remove();
       fittedKeyRef.current = null;
@@ -333,11 +348,20 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
   // that, in the same commit, the data effect redraws onto the new series.
   useEffect(() => {
     const chart = chartRef.current;
-    if (!chart) return;
+    const container = containerRef.current;
+    if (!chart || !container) return;
+    const theme = readChartThemeColors(container);
+    // Suppress the built-in last-value axis label/price line so our single custom createPriceLine below
+    // is the sole price badge on the right axis (prevents double colliding green/red pills).
     const series = chartStyle === 'line'
-      ? chart.addSeries(AreaSeries, { lineColor: '#22c55e', topColor: '#22c55e40', bottomColor: '#22c55e00', lineWidth: 2, lineType: LineType.Curved,
-        crosshairMarkerRadius: 5, crosshairMarkerBorderColor: '#0a0a0b', crosshairMarkerBackgroundColor: '#22c55e' })
-      : chart.addSeries(CandlestickSeries);
+      ? chart.addSeries(AreaSeries, {
+        lineColor: theme.success, topColor: '#22c55e38', bottomColor: '#22c55e00', lineWidth: 2, lineType: LineType.Curved,
+        crosshairMarkerRadius: 5, crosshairMarkerBorderColor: theme.background, crosshairMarkerBackgroundColor: theme.success,
+        lastValueVisible: false, priceLineVisible: false,
+      })
+      : chart.addSeries(CandlestickSeries, {
+        lastValueVisible: false, priceLineVisible: false,
+      });
     seriesRef.current = series;
     // A line chart is scrubbed with a vertical line and a dot on the line; candles keep the full crosshair.
     chart.applyOptions({ crosshair: { horzLine: { visible: chartStyle !== 'line', labelVisible: chartStyle !== 'line' } } });
@@ -397,7 +421,7 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
           color: '#22c55e',
           lineWidth: 1,
           axisLabelVisible: true,
-          title: tokenSymbol ? displaySymbol(tokenSymbol) : 'Price',
+          title: '',
         })
       : null;
 
@@ -435,7 +459,7 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
           )}
         </div>
       </div>
-      <div className="relative" onMouseLeave={() => { setHoverX(null); setOhlcHover(null); }}>
+      <div className="relative overflow-hidden rounded-lg border border-border/60" onMouseLeave={() => { setHoverX(null); setOhlcHover(null); }}>
         <div ref={containerRef} data-testid="official-chart-container" data-latest-candle-close={latestCandle?.close ?? ''}
           className="h-80 w-full" style={DOTTED_BACKGROUND_STYLE} />
         <ChartLeftFade />

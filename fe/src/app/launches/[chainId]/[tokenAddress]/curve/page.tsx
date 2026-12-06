@@ -55,7 +55,7 @@ export default async function CurveDetailPage({ params, searchParams }: CurveDet
 
   return (
     <>
-      <LiveRefreshIndicator resourceKeys={[launchResourceKey(chainId, tokenAddress)]} />
+      <LiveRefreshIndicator resourceKeys={[launchResourceKey(chainId, tokenAddress)]} skipRouterRefresh />
       <CurveDetail detail={detail} summary={summary} transactions={transactions} candles={candles} history={history} chartRange={chartRange} chartCurrency={chartCurrency} />
     </>
   );

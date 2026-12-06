@@ -11,8 +11,10 @@ export default async function PoolsPage({ searchParams }: Props) {
   const cursor = first(params.cursor);
   const chainRaw = first(params.chainId);
   const chainId = chainRaw && /^\d+$/.test(chainRaw) ? Number(chainRaw) : undefined;
+  const tab = first(params.tab) === 'recent' || first(params.sort) === 'recent' ? 'recent' : 'all';
+  const sort = tab === 'recent' ? 'recent' as const : undefined;
   let page: PoolPage | null = null;
-  try { page = await getPools({ cursor, chainId }); } catch { /* show retry state */ }
+  try { page = await getPools({ cursor, chainId, sort }); } catch { /* show retry state */ }
   const resourceKeys = [...new Set([...(page?.items.map((pool) => pool.chainId) ?? []), ...(chainId === undefined ? ROADMAP_CHAIN_IDS : [chainId])])].map(chainResourceKey);
-  return <>{page && <LiveRefreshIndicator resourceKeys={resourceKeys} skipRouterRefresh />}<PoolList page={page} error={!page} /></>;
+  return <>{page && <LiveRefreshIndicator resourceKeys={resourceKeys} skipRouterRefresh />}<PoolList page={page} error={!page} chainId={chainId} tab={tab} /></>;
 }

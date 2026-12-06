@@ -90,15 +90,39 @@ function poolKey(pool: PoolSummary): string {
   return `${pool.chainId}:${pool.protocol}:${pool.poolId}`;
 }
 
-export function PoolList({ page, error = false, tokenAddress, chainId, displayedToken, primaryVenue }: {
+function SortArrowIcon({ direction }: { direction: 'asc' | 'desc' }) {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 12 12" width="12" height="12" fill="none" className="shrink-0">
+      {direction === 'asc'
+        ? <path d="M6 2.5v7M3 5.5L6 2.5l3 3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+        : <path d="M6 9.5v-7M3 6.5L6 9.5l3-3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />}
+    </svg>
+  );
+}
+
+const POOL_TABS = [
+  { value: 'all', label: 'All' },
+  { value: 'recent', label: 'Recently created' },
+] as const;
+
+const MAX_NEW_BADGE_IDS = 99;
+
+export function PoolList({ page, error = false, tokenAddress, chainId, displayedToken, primaryVenue, tab }: {
   page: PoolPage | null; error?: boolean; tokenAddress?: string; chainId?: number;
   displayedToken?: PoolListDisplayedToken;
   primaryVenue?: PrimaryLaunchVenue | null;
+  tab?: 'all' | 'recent';
 }) {
   const [items, setItems] = useState<readonly PoolSummary[]>(page?.items ?? []);
+  const [listVersion, setListVersion] = useState(0);
   const [nextCursor, setNextCursor] = useState<string | null>(page?.nextCursor ?? null);
-  const [sortBy, setSortBy] = useState<PoolSort | null>(null);
-  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('desc');
+  const [activeTab, setActiveTab] = useState<'all' | 'recent'>(tab === 'recent' ? 'recent' : 'all');
+  const activeTabRef = useRef<'all' | 'recent'>(activeTab);
+  useEffect(() => { activeTabRef.current = activeTab; }, [activeTab]);
+  const [filtering, setFiltering] = useState(false);
+  const [newPoolIds, setNewPoolIds] = useState<readonly string[]>([]);
+  const [sortBy, setSortBy] = useState<PoolSort | null>(tab === 'recent' ? 'age' : null);
+  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>(tab === 'recent' ? 'asc' : 'desc');
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadError, setLoadError] = useState(false);
   // Show every pool by default; the reader can hide the high-fee ones (kept in this browser).
@@ -107,8 +131,9 @@ export function PoolList({ page, error = false, tokenAddress, chainId, displayed
   useEffect(() => { hideHighFeeRef.current = hideHighFee; }, [hideHighFee]);
   const sentinelRef = useRef<HTMLDivElement>(null);
   const loadingRef = useRef(false);
-  // The order is decided when the user sorts, a page is added, or the list changes size - never by a live
-  // refresh, which only updates the numbers of the rows already placed.
+  const tabRevisionRef = useRef(0);
+  // The order is decided when the user sorts, a page is added, a tab/filter resets `listVersion`, or the
+  // list changes size - never by a live refresh, which only updates the numbers of the rows already placed.
   const itemsRef = useRef(items);
   useEffect(() => { itemsRef.current = items; });
   const order = useMemo(() => {
@@ -125,7 +150,7 @@ export function PoolList({ page, error = false, tokenAddress, chainId, displayed
       return sortDirection === 'asc' ? comparison : -comparison;
     }).map((pool) => poolKey(byKey.get(poolKey(pool))!));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [items.length, sortBy, sortDirection]);
+  }, [items.length, listVersion, sortBy, sortDirection]);
   const sortedItems = useMemo(() => {
     const byKey = new Map(items.map((pool) => [poolKey(pool), pool]));
     const placed = order.flatMap((key) => byKey.get(key) ?? []);
@@ -161,58 +186,126 @@ export function PoolList({ page, error = false, tokenAddress, chainId, displayed
     setLoadError(false);
   }
 
-  // A swap announced in a listed pool refreshes the numbers of the rows on screen in place (no reshuffling,
-  // no new rows); the page-wide router.refresh() still brings in pools created since.
+  const switchTab = useCallback(async (nextTab: 'all' | 'recent', updateUrl = true) => {
+    if (tokenAddress) return;
+    const revision = ++tabRevisionRef.current;
+    setActiveTab(nextTab);
+    activeTabRef.current = nextTab;
+    setNewPoolIds([]);
+    setSortBy(nextTab === 'recent' ? 'age' : null);
+    setSortDirection(nextTab === 'recent' ? 'asc' : 'desc');
+    setFiltering(true);
+    setLoadError(false);
+    if (updateUrl && typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      if (nextTab === 'recent') url.searchParams.set('tab', 'recent');
+      else url.searchParams.delete('tab');
+      url.searchParams.delete('cursor');
+      window.history.pushState(null, '', `${url.pathname}${url.search}`);
+    }
+    try {
+      const first = await getPools({ chainId, sort: nextTab === 'recent' ? 'recent' : undefined, hideHighFee: hideHighFeeRef.current || undefined });
+      if (revision !== tabRevisionRef.current) return;
+      setItems(first.items);
+      setListVersion((v) => v + 1);
+      setNextCursor(first.nextCursor);
+    } catch {
+      if (revision === tabRevisionRef.current) setLoadError(true);
+    } finally {
+      if (revision === tabRevisionRef.current) setFiltering(false);
+    }
+  }, [chainId, tokenAddress]);
+
+  useEffect(() => {
+    if (tokenAddress) return;
+    const onPopState = () => {
+      const nextTab = new URLSearchParams(window.location.search).get('tab') === 'recent' ? 'recent' : 'all';
+      if (nextTab !== activeTabRef.current) void switchTab(nextTab, false);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [switchTab, tokenAddress]);
+
+  // Track brand-new pools announced on this chain while viewing the All tab so the user can jump to them in one click.
+  useEffect(() => {
+    if (tokenAddress) return;
+    const onPoolEvent = (event: Event) => {
+      if (activeTabRef.current !== 'all') return;
+      const payload = (event as CustomEvent<{ chainId: number; poolId?: string }>).detail;
+      if (!payload?.poolId || (chainId !== undefined && payload.chainId !== chainId)) return;
+      const pid = payload.poolId.toLowerCase();
+      if (itemsRef.current.some((pool) => pool.chainId === payload.chainId && pool.poolId.toLowerCase() === pid)) return;
+      setNewPoolIds((prev) => (prev.length >= MAX_NEW_BADGE_IDS || prev.includes(pid) ? prev : [...prev, pid]));
+    };
+    window.addEventListener(POOL_CHANGED_EVENT, onPoolEvent);
+    return () => window.removeEventListener(POOL_CHANGED_EVENT, onPoolEvent);
+  }, [chainId, tokenAddress]);
+
+  // A swap or newly created pool refreshes the rows live: on Recently created, any pool event on the chain
+  // prepends newly created pools immediately at the top; on All, listed pools refresh in place without reshuffling.
   useLiveFirstPage(
-    // A swap in a pool on this list matters. On a token's own list, so does the first swap of a pool that holds the
-    // token but is not listed yet (it may be a new pool). Any other pool's swap leaves these rows unchanged.
     (payload) => payload.poolId !== undefined && (
-      itemsRef.current.some((pool) => pool.chainId === payload.chainId && pool.poolId.toLowerCase() === payload.poolId)
+      (!tokenAddress && activeTabRef.current === 'recent' && (chainId === undefined || payload.chainId === chainId))
+      || itemsRef.current.some((pool) => pool.chainId === payload.chainId && pool.poolId.toLowerCase() === payload.poolId)
       || (tokenAddress !== undefined && chainId === payload.chainId && payload.poolTokens?.includes(tokenAddress.toLowerCase()) === true)),
     async (isStale) => {
       if (tokenAddress && chainId === undefined) return;
+      const revision = tabRevisionRef.current;
+      const isRecent = !tokenAddress && activeTabRef.current === 'recent';
       const fresh = tokenAddress
         ? await getLaunchPools(chainId!, tokenAddress, { excludeOfficial: true, hideHighFee: hideHighFeeRef.current || undefined })
-        : await getPools({ chainId, hideHighFee: hideHighFeeRef.current || undefined });
-      if (isStale()) return;
-      setItems((shown) => refreshRowsInPlace(fresh.items, shown, rowKey, false, tokenAddress !== undefined));
+        : await getPools({ chainId, sort: isRecent ? 'recent' : undefined, hideHighFee: hideHighFeeRef.current || undefined });
+      if (isStale() || revision !== tabRevisionRef.current) return;
+      setItems((shown) => refreshRowsInPlace(fresh.items, shown, rowKey, isRecent, tokenAddress !== undefined));
     },
-    [chainId, tokenAddress],
+    [chainId, tokenAddress, activeTab],
     POOL_CHANGED_EVENT,
   );
 
   const loadMore = useCallback(async () => {
     if (!nextCursor || loadingRef.current || (tokenAddress && chainId === undefined)) return;
+    const revision = tabRevisionRef.current;
     loadingRef.current = true;
     setLoadingMore(true);
     setLoadError(false);
     try {
       const nextPage = tokenAddress
         ? await getLaunchPools(chainId!, tokenAddress, { cursor: nextCursor, excludeOfficial: true, hideHighFee: hideHighFee || undefined })
-        : await getPools({ cursor: nextCursor, chainId, hideHighFee: hideHighFee || undefined });
-      setItems((current) => [...current, ...nextPage.items]);
+        : await getPools({ cursor: nextCursor, chainId, sort: activeTab === 'recent' ? 'recent' : undefined, hideHighFee: hideHighFee || undefined });
+      if (revision !== tabRevisionRef.current) return;
+      setItems((current) => {
+        const seen = new Set(current.map(poolKey));
+        const appended = nextPage.items.filter((pool) => !seen.has(poolKey(pool)));
+        return appended.length === 0 ? current : [...current, ...appended];
+      });
       setNextCursor(nextPage.nextCursor);
     } catch {
-      setLoadError(true);
+      if (revision === tabRevisionRef.current) setLoadError(true);
     } finally {
       loadingRef.current = false;
-      setLoadingMore(false);
+      if (revision === tabRevisionRef.current) setLoadingMore(false);
     }
-  }, [chainId, hideHighFee, nextCursor, tokenAddress]);
+  }, [activeTab, chainId, hideHighFee, nextCursor, tokenAddress]);
 
   // The switch: remember it, and read the first page again with or without the high-fee pools so the pages that follow are not mostly hidden rows.
   const applyHideHighFee = useCallback(async (hide: boolean) => {
+    const revision = ++tabRevisionRef.current;
     setHideHighFee(hide);
     hideHighFeeRef.current = hide;
     try { window.localStorage.setItem(HIDE_HIGH_FEE_KEY, hide ? 'true' : 'false'); } catch { /* not persisted */ }
     if (tokenAddress && chainId === undefined) return;
     try {
-      const first = tokenAddress ? await getLaunchPools(chainId!, tokenAddress, { excludeOfficial: true, hideHighFee: hide }) : await getPools({ chainId, hideHighFee: hide });
-      if (hideHighFeeRef.current !== hide) return; // the switch was flipped again meanwhile
+      const first = tokenAddress
+        ? await getLaunchPools(chainId!, tokenAddress, { excludeOfficial: true, hideHighFee: hide })
+        : await getPools({ chainId, sort: activeTabRef.current === 'recent' ? 'recent' : undefined, hideHighFee: hide });
+      if (revision !== tabRevisionRef.current || hideHighFeeRef.current !== hide) return;
       setItems(first.items);
+      setListVersion((v) => v + 1);
       setNextCursor(first.nextCursor);
       setLoadError(false);
-    } catch { setLoadError(true); }
+    } catch {
+      if (revision === tabRevisionRef.current) setLoadError(true);
+    }
   }, [chainId, tokenAddress]);
   useEffect(() => {
     // After the first render, never inside the effect body: the remembered choice is applied as an ordinary update.
@@ -243,9 +336,40 @@ export function PoolList({ page, error = false, tokenAddress, chainId, displayed
   return <section aria-label={tokenAddress ? 'Other pools for this token' : 'Pools'} className="space-y-4">
     {(error || !page) && <p role="alert">Could not load pools.</p>}
     {!tokenAddress && page && <PageHeading title="Pools">{hideHighFeeControl}</PageHeading>}
+    {!tokenAddress && page && (
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <nav aria-label="Filter pools by tab" className="flex gap-2">
+          {POOL_TABS.map(({ value, label }) => (
+            <a
+              key={value}
+              href={value === 'recent' ? '/pools?tab=recent' : '/pools'}
+              onClick={(event) => { event.preventDefault(); void switchTab(value); }}
+              aria-current={activeTab === value ? 'page' : undefined}
+              className={cn(
+                'whitespace-nowrap rounded-md px-3 py-1 text-sm transition-[color,background-color,transform] duration-150 motion-safe:active:scale-[0.985]',
+                activeTab === value
+                  ? 'bg-foreground/10 text-foreground hover:bg-foreground/15 dark:bg-white/10 dark:text-white dark:hover:bg-white/15'
+                  : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground',
+              )}
+            >
+              {label}
+            </a>
+          ))}
+        </nav>
+        {activeTab === 'all' && newPoolIds.length > 0 && (
+          <button
+            type="button"
+            onClick={() => void switchTab('recent')}
+            className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full border border-border bg-card px-3 py-1 text-xs font-medium text-foreground tabular-nums transition-colors hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring"
+          >
+            {newPoolIds.length >= MAX_NEW_BADGE_IDS ? `${MAX_NEW_BADGE_IDS}+` : newPoolIds.length} new {newPoolIds.length === 1 ? 'pool' : 'pools'} · View latest
+          </button>
+        )}
+      </div>
+    )}
     {tokenAddress && hideHighFeeControl && <div className="flex justify-end">{hideHighFeeControl}</div>}
-    {items.length === 0 && !primaryVenue && page && <p>No other verified indexed pools found.</p>}
-    {page ? <div role="table" aria-label={tokenAddress ? 'Pools for this token' : 'Pools'} className="w-full overflow-hidden rounded-lg md:table md:table-fixed md:border-separate md:border-spacing-0">
+    {items.length === 0 && !primaryVenue && page && !filtering && <p>No other verified indexed pools found.</p>}
+    {page ? <div role="table" aria-label={tokenAddress ? 'Pools for this token' : 'Pools'} aria-busy={filtering || loadingMore} className="w-full overflow-hidden rounded-lg md:table md:table-fixed md:border-separate md:border-spacing-0">
       <div role="rowgroup" className="hidden md:table-header-group">
         <div role="row" className="md:table-row md:h-10 md:[&>div]:bg-muted [&>div:first-child]:rounded-l-lg [&>div:last-child]:rounded-r-lg">
           <div role="columnheader" style={{ width: poolColumnWidth('index') }} className={cn('text-muted-foreground md:table-cell md:h-10 md:px-4 md:align-middle md:text-sm')}>#</div>
@@ -260,7 +384,7 @@ export function PoolList({ page, error = false, tokenAddress, chainId, displayed
                   setSortBy(sort);
                   setSortDirection(direction);
                 }}>
-                {active && <span aria-hidden="true">{sortDirection === 'asc' ? '↑' : '↓'}</span>} {label}
+                {active && <SortArrowIcon direction={sortDirection} />} {label}
               </button>
             </div>;
           })}
@@ -280,7 +404,7 @@ export function PoolList({ page, error = false, tokenAddress, chainId, displayed
           </div>
           {([['TVL', '—'], ['24H Volume', formatPoolUsd(curveRow.volume24hUsd ?? null)], ['30D Volume', '—'], ['1D Vol/TVL', '—'], ['Age', poolAge(curveRow.launchTimestamp ?? null)]] as const).map(([label, value]) => <div key={label} role="cell" className="pointer-events-none relative z-10 md:table-cell md:px-4 md:py-0 md:text-right md:align-middle"><span className="mr-1 text-xs text-muted-foreground md:hidden">{label}</span><span>{value}</span></div>)}
         </div>}
-        {shownRows.map((pool, index) => <div key={`${pool.chainId}:${pool.protocol}:${pool.poolId}`} role="row" className={cn('group relative cursor-pointer rounded-lg bg-transparent p-3 transition-colors duration-100 md:table-row md:h-[60px] md:rounded-none md:bg-transparent md:p-0 md:hover:bg-muted/60', index >= 12 && 'deferred-card-row')}>
+        {filtering ? <PoolRowsSkeleton count={8} /> : shownRows.map((pool, index) => <div key={`${pool.chainId}:${pool.protocol}:${pool.poolId}`} role="row" className={cn('group relative cursor-pointer rounded-lg bg-transparent p-3 transition-colors duration-100 md:table-row md:h-[60px] md:rounded-none md:bg-transparent md:p-0 md:hover:bg-muted/60', index >= 12 && 'deferred-card-row')}>
           <div role="cell" className={cn('pointer-events-none text-foreground md:table-cell md:px-4 md:py-0 md:align-middle')}>
             <Link href={poolHref(pool, tokenAddress ?? pool.displayedToken)} prefetch={false} aria-label={`View pool ${pairLabel(pool, displayedToken)}`} className="pointer-events-auto absolute inset-0 z-0 rounded-sm focus-visible:z-30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset" />
             {index + 1 + (curveRow ? 1 : 0)}

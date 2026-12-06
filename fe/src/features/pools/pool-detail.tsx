@@ -1,6 +1,11 @@
+'use client';
+
+import { useState } from 'react';
 import type { ChartRangeId } from '@/features/chart/ranges';
 import { ChevronRight } from '@/components/chevron-right';
-import { poolHref, type PoolCandlePage, type PoolHistory, type PoolSummary, type PoolTradePage } from '@/api/client';
+import { getPoolDetail, poolHref, type PoolCandlePage, type PoolHistory, type PoolSummary, type PoolTradePage } from '@/api/client';
+import { POOL_CHANGED_EVENT } from '@/hooks/live-events';
+import { useLiveFirstPage } from '@/hooks/use-live-first-page';
 import { chainExplorerBase, chainIcon, chainName } from '@/api/chains';
 import { Card, CardHeader } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -18,7 +23,24 @@ import type { UsdPrices } from '@/trading/trade-usd';
 import { formatPoolFee, isHighFeePool, short as symbol } from './pool-format';
 import { StickyDetailHeader } from '@/components/sticky-detail-header';
 
-export function PoolDetail({ pool, trades, candles, history = null, chartRange, liveTrades = false }: { pool: PoolSummary; trades: PoolTradePage | null; candles: PoolCandlePage | null; history?: PoolHistory | null; chartRange?: ChartRangeId; liveTrades?: boolean }) {
+export function PoolDetail({ pool: initialPool, trades, candles, history = null, chartRange, liveTrades = false }: { pool: PoolSummary; trades: PoolTradePage | null; candles: PoolCandlePage | null; history?: PoolHistory | null; chartRange?: ChartRangeId; liveTrades?: boolean }) {
+  const [pool, setPool] = useState(initialPool);
+  const [syncedPool, setSyncedPool] = useState(initialPool);
+  if (syncedPool !== initialPool) {
+    setSyncedPool(initialPool);
+    setPool(initialPool);
+  }
+  const poolIdLower = pool.poolId.toLowerCase();
+  useLiveFirstPage(
+    (payload) => payload.chainId === pool.chainId && payload.poolId?.toLowerCase() === poolIdLower,
+    async (isStale) => {
+      const fresh = await getPoolDetail(pool.chainId, pool.protocol, pool.poolId, pool.displayedToken);
+      if (isStale() || !fresh) return;
+      setPool(fresh);
+    },
+    [pool.chainId, pool.protocol, poolIdLower, pool.displayedToken],
+    POOL_CHANGED_EVENT,
+  );
   const displayedIsCurrency0 = pool.displayedToken === pool.currency0;
   const other = displayedIsCurrency0 ? pool.currency1 : pool.currency0;
   const otherSymbol = displayedIsCurrency0 ? pool.currency1Symbol : pool.currency0Symbol;

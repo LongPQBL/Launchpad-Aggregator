@@ -28,7 +28,7 @@ export function SwapTrigger({ chainId = DEFAULT_CHAIN_ID, protocol, poolId, toke
   const resolvedChainName = targetChainName ?? chainName(chainId);
   return (
     <>
-      <Button type="button" onClick={() => setOpen(true)} className="mx-px h-12 w-[calc(100%-2px)] cursor-pointer rounded-full bg-brand/20 text-base text-brand hover:bg-brand/25 hover:text-brand">Swap</Button>
+      <Button type="button" onClick={() => setOpen(true)} className="mx-px h-12 w-[calc(100%-2px)] cursor-pointer rounded-full bg-brand text-base font-medium text-brand-foreground hover:bg-brand-hover">Swap</Button>
       <Dialog open={open} onClose={() => setOpen(false)} title={`${tokenA.symbol ?? 'Token'} / ${tokenB.symbol ?? 'Token'}`} showHeader={false} contentClassName="max-w-[480px] rounded-2xl">
         {protocol === 'uniswap_v4' ? (
           <V4SwapPanel

@@ -1,10 +1,15 @@
+'use client';
+
+import { useEffect, useRef, useState } from 'react';
 import { ChevronRight } from '@/components/chevron-right';
 import Link from 'next/link';
 import { chainExplorerBase, chainName } from '@/api/chains';
 import { quoteLogoUri } from '@/api/quote-logo';
 import { launchpadDocsUrl, launchpadName } from '@/api/launchpads';
 import { displayName, displaySymbol, formatPrice, formatUsdCompact, formatUsdPrice, tvlTooltip } from '@/api/format';
-import { findActiveVenue, type CandlePage, type LaunchDetail as LaunchDetailData, type PoolHistory, type PoolPage, type PoolSummary, type TransactionPage } from '@/api/client';
+import { findActiveVenue, getLaunchDetail, getPoolDetail, type CandlePage, type LaunchDetail as LaunchDetailData, type PoolHistory, type PoolPage, type PoolSummary, type TransactionPage } from '@/api/client';
+import { LAUNCH_CHANGED_EVENT, POOL_CHANGED_EVENT, TRADE_CREATED_EVENT } from '@/hooks/live-events';
+import { useLiveFirstPage } from '@/hooks/use-live-first-page';
 import { Card, CardContent, CardHeader } from '@/components/ui/card';
 import { Tabs } from '@/components/ui/tabs';
 import { LaunchpadIcon } from '@/features/launches/launchpad-icon';
@@ -37,7 +42,35 @@ export interface LaunchDetailProps {
   showSwapPreview?: boolean;
 }
 
-export function LaunchDetail({ detail, transactions, candles, pools, v4Pool = null, history = null, chartCurrency = 'quote', chartRange = DEFAULT_CHART_RANGE, showSwapPreview = false }: LaunchDetailProps) {
+export function LaunchDetail({ detail: initialDetail, transactions, candles, pools, v4Pool: initialV4Pool = null, history = null, chartCurrency = 'quote', chartRange = DEFAULT_CHART_RANGE, showSwapPreview = false }: LaunchDetailProps) {
+  const [detail, setDetail] = useState(initialDetail);
+  const [v4Pool, setV4Pool] = useState(initialV4Pool);
+  const v4PoolRef = useRef(v4Pool);
+  useEffect(() => { v4PoolRef.current = v4Pool; }, [v4Pool]);
+  const [synced, setSynced] = useState({ initialDetail, initialV4Pool });
+  if (synced.initialDetail !== initialDetail || synced.initialV4Pool !== initialV4Pool) {
+    setSynced({ initialDetail, initialV4Pool });
+    setDetail(initialDetail);
+    setV4Pool(initialV4Pool);
+  }
+  const tokenLower = detail.tokenAddress.toLowerCase();
+  useLiveFirstPage(
+    (payload) => payload.chainId === detail.chainId
+      && (payload.tokenAddress?.toLowerCase() === tokenLower || payload.poolTokens?.includes(tokenLower) === true),
+    async (isStale) => {
+      const fresh = await getLaunchDetail(detail.chainId, detail.tokenAddress);
+      if (isStale() || !fresh) return;
+      setDetail(fresh);
+      const nextV4 = findActiveVenue(fresh.officialVenues, 'v4_pool');
+      const currentV4 = v4PoolRef.current;
+      if (nextV4 && (!currentV4 || currentV4.poolId.toLowerCase() !== nextV4.ref.toLowerCase())) {
+        const freshPool = await getPoolDetail(fresh.chainId, 'uniswap_v4', nextV4.ref, fresh.tokenAddress).catch(() => null);
+        if (!isStale() && freshPool) setV4Pool(freshPool);
+      }
+    },
+    [detail.chainId, tokenLower],
+    [LAUNCH_CHANGED_EVENT, TRADE_CREATED_EVENT, POOL_CHANGED_EVENT],
+  );
   const explorerBase = chainExplorerBase(detail.chainId);
 
   const v4Venue = detail.officialVenues.find((venue) => venue.kind === 'v4_pool');
@@ -173,12 +206,12 @@ export function LaunchDetail({ detail, transactions, candles, pools, v4Pool = nu
             <section aria-label="Stats">
           <h2 className="text-2xl">Stats</h2>
           <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-4 sm:grid-cols-3">
-            {detail.tvlUnavailableReason === 'bonding_curve' ? null : <div title={tvlTooltip(detail)}><dt className="text-sm text-muted-foreground">TVL</dt><dd className="mt-0.5 text-2xl tabular-nums"><RollingText text={formatUsdCompact(detail.tvlUsd, 1)} value={detail.tvlUsd} flash /></dd></div>}
-            <div><dt className="text-sm text-muted-foreground">Market cap</dt><dd className="mt-0.5 text-2xl tabular-nums"><RollingText text={formatUsdCompact(detail.marketCapUsd, 1)} value={detail.marketCapUsd} flash /></dd></div>
-            <div><dt className="text-sm text-muted-foreground">FDV</dt><dd className="mt-0.5 text-2xl tabular-nums"><RollingText text={formatUsdCompact(detail.fdvUsd, 1)} value={detail.fdvUsd} flash /></dd></div>
-            <div><dt className="text-sm text-muted-foreground">1 day volume</dt><dd className="mt-0.5 text-2xl tabular-nums"><RollingText text={formatUsdCompact(detail.officialVolume24hUsd, 1)} value={detail.officialVolume24hUsd} flash /></dd></div>
-            <div><dt className="text-sm text-muted-foreground">52W High</dt><dd className="mt-0.5 text-2xl tabular-nums"><RollingText text={formatUsdPrice(detail.week52HighUsd)} value={detail.week52HighUsd} flash /></dd></div>
-            <div><dt className="text-sm text-muted-foreground">52W Low</dt><dd className="mt-0.5 text-2xl tabular-nums"><RollingText text={formatUsdPrice(detail.week52LowUsd)} value={detail.week52LowUsd} flash /></dd></div>
+            {detail.tvlUnavailableReason === 'bonding_curve' ? null : <div className="min-w-0" title={tvlTooltip(detail)}><dt className="text-sm text-muted-foreground">TVL</dt><dd className="mt-0.5 truncate text-xl tabular-nums sm:text-2xl"><RollingText text={formatUsdCompact(detail.tvlUsd, 1)} value={detail.tvlUsd} flash /></dd></div>}
+            <div className="min-w-0"><dt className="text-sm text-muted-foreground">Market cap</dt><dd className="mt-0.5 truncate text-xl tabular-nums sm:text-2xl"><RollingText text={formatUsdCompact(detail.marketCapUsd, 1)} value={detail.marketCapUsd} flash /></dd></div>
+            <div className="min-w-0"><dt className="text-sm text-muted-foreground">FDV</dt><dd className="mt-0.5 truncate text-xl tabular-nums sm:text-2xl"><RollingText text={formatUsdCompact(detail.fdvUsd, 1)} value={detail.fdvUsd} flash /></dd></div>
+            <div className="min-w-0"><dt className="text-sm text-muted-foreground">1 day volume</dt><dd className="mt-0.5 truncate text-xl tabular-nums sm:text-2xl"><RollingText text={formatUsdCompact(detail.officialVolume24hUsd, 1)} value={detail.officialVolume24hUsd} flash /></dd></div>
+            <div className="min-w-0"><dt className="text-sm text-muted-foreground">52W High</dt><dd className="mt-0.5 truncate text-xl tabular-nums sm:text-2xl"><RollingText text={formatUsdPrice(detail.week52HighUsd)} value={detail.week52HighUsd} flash /></dd></div>
+            <div className="min-w-0"><dt className="text-sm text-muted-foreground">52W Low</dt><dd className="mt-0.5 truncate text-xl tabular-nums sm:text-2xl"><RollingText text={formatUsdPrice(detail.week52LowUsd)} value={detail.week52LowUsd} flash /></dd></div>
               </dl>
             </section>
 

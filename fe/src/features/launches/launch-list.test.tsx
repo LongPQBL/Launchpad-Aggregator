@@ -195,7 +195,7 @@ describe('LaunchList', () => {
     );
 
     const table = screen.getByRole('table', { name: /launch list/i });
-    expect(within(table).getByText(/\$269\.2/)).toBeInTheDocument();
+    expect(within(table).getByText(/\$269\.17/)).toBeInTheDocument();
   });
 
   it('shows TVL in the list, under the Liquidity column, with the correct phase explanation', () => {
@@ -203,7 +203,7 @@ describe('LaunchList', () => {
       sources={oneChainOneSource} error={false} />);
     const table = screen.getByRole('table', { name: /launch list/i });
     expect(within(table).getByRole('columnheader', { name: 'Liquidity' })).toBeInTheDocument();
-    expect(within(table).getByText('$15.7').closest('[title]')).toHaveAttribute('title', expect.stringContaining('real quote'));
+    expect(within(table).getByText('$15.70').closest('[title]')).toHaveAttribute('title', expect.stringContaining('real quote'));
   });
 
   it('renders FDV, 24H Volume, Liquidity, 1H%, 1D%, and Age columns with real values', () => {
@@ -228,9 +228,10 @@ describe('LaunchList', () => {
     expect(within(table).getByRole('columnheader', { name: '1H' })).toBeInTheDocument();
     expect(within(table).getByRole('columnheader', { name: '1D' })).toBeInTheDocument();
     expect(within(table).getByRole('columnheader', { name: 'Age' })).toBeInTheDocument();
-    expect(within(table).getByText('$1K')).toBeInTheDocument();
-    expect(within(table).getAllByText((_, el) => el?.textContent === '▲12.50%').length).toBeGreaterThan(0);
-    expect(within(table).getAllByText((_, el) => el?.textContent === '▼5.00%').length).toBeGreaterThan(0);
+    expect(within(table).getByText('$1.0K')).toBeInTheDocument();
+    expect(within(table).getByText('12.50%')).toBeInTheDocument();
+    expect(within(table).getByText('5.00%')).toBeInTheDocument();
+    expect(within(table).getAllByTestId('percent-arrow').map((el) => el.getAttribute('data-direction'))).toEqual(['up', 'down']);
     expect(within(table).getByLabelText('2d')).toBeInTheDocument();
   });
 
@@ -400,12 +401,12 @@ describe('LaunchList', () => {
     const volume = within(table).getByRole('columnheader', { name: /24H Volume/i });
     const age = within(table).getByRole('columnheader', { name: /Age/i });
     expect(volume).toHaveAttribute('aria-sort', 'descending');
-    expect(volume).toHaveTextContent('↓');
+    expect(within(volume).getByTestId('sort-arrow')).toHaveAttribute('data-direction', 'desc');
     expect(age).not.toHaveAttribute('aria-sort');
 
     rerender(<LaunchList page={page} sources={oneChainOneSource} error={false} tab="recent" />);
     expect(age).toHaveAttribute('aria-sort', 'ascending');
-    expect(age).toHaveTextContent('↑');
+    expect(within(age).getByTestId('sort-arrow')).toHaveAttribute('data-direction', 'asc');
     expect(volume).not.toHaveAttribute('aria-sort');
   });
 
@@ -417,13 +418,13 @@ describe('LaunchList', () => {
     fireEvent.click(within(header).getByRole('button', { name: /FDV/i }));
     expect(getLaunches).toHaveBeenLastCalledWith(expect.objectContaining({ sort: 'fdvUsd', direction: 'desc' }));
     expect(header).toHaveAttribute('aria-sort', 'descending');
-    expect(header).toHaveTextContent('↓');
+    expect(within(header).getByTestId('sort-arrow')).toHaveAttribute('data-direction', 'desc');
     expect(window.location.search).toContain('sort=fdvUsd');
 
     fireEvent.click(within(header).getByRole('button', { name: /FDV/i }));
     expect(getLaunches).toHaveBeenLastCalledWith(expect.objectContaining({ sort: 'fdvUsd', direction: 'asc' }));
     expect(header).toHaveAttribute('aria-sort', 'ascending');
-    expect(header).toHaveTextContent('↑');
+    expect(within(header).getByTestId('sort-arrow')).toHaveAttribute('data-direction', 'asc');
   });
 
   it.each([

@@ -49,7 +49,7 @@ export function TokenSelector({ options, selected, onSelect, chainId, menuPlacem
       <Button
         type="button"
         variant="outline"
-        className="h-[38px] gap-1 rounded-full bg-black px-2 text-base text-white hover:bg-black hover:text-white"
+        className="h-[38px] gap-1 rounded-full border-border bg-card px-2 text-base text-foreground hover:bg-muted hover:text-foreground"
         aria-haspopup="listbox"
         aria-expanded={open}
         onClick={() => setOpen(!open)}

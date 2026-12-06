@@ -58,13 +58,13 @@ export function formatUsdAmount(value: string | null): string {
   if (value === null || value.trim() === '') return '—';
   const numeric = Number(value);
   if (!Number.isFinite(numeric)) return '—';
-  if (numeric === 0) return '$0';
+  if (numeric === 0) return '$0.00';
   const abs = Math.abs(numeric);
   if (abs < 0.01) return numeric < 0 ? '-<$0.01' : '<$0.01';
   if (abs >= 1_000) return `${numeric < 0 ? '-' : ''}$${COMPACT_AMOUNT.format(abs)}`;
   const fixed = abs.toFixed(2);
   const sign = numeric < 0 && Number(fixed) !== 0 ? '-' : '';
-  return `${sign}$${fixed.replace(/(\.\d*?[1-9])0+$|\.0+$/, '$1')}`;
+  return `${sign}$${fixed}`;
 }
 
 // decimals is required, not defaulted: callers state their own context explicitly (1 for list/detail
@@ -106,14 +106,23 @@ export function formatUsdPrice(value: string | null): string {
 }
 
 // For list/detail headline figures (FDV, TVL, market cap, volume): from $1,000 up, abbreviates the
-// way Uniswap does ("$1.2M") instead of printing a long digit string. Below that it is exactly
-// formatUsd. Not for amounts a user acts on (trade inputs, transaction rows) — those stay exact.
+// way Uniswap/Pons do ("$1.2M", "$45.2K"); below $1,000, always uses uniform 2-decimal USD ("$269.17",
+// "$0.00") and "<$0.01" / "-<$0.01" for sub-cent non-zero dust (never "$0.0").
 export function formatUsdCompact(value: string | null, decimals: number): string {
   if (value === null || value.trim() === '') return '—';
   const numeric = Number(value);
-  if (!Number.isFinite(numeric) || Math.abs(numeric) < 1_000) return formatUsd(value, decimals);
-  const formatted = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: decimals }).format(Math.abs(numeric));
+  if (!Number.isFinite(numeric)) return '—';
+  const abs = Math.abs(numeric);
+  if (abs === 0) return '$0.00';
+  if (abs < 0.01) return numeric < 0 ? '-<$0.01' : '<$0.01';
   const sign = numeric < 0 ? '-' : '';
+  if (abs < 1_000) return `${sign}$${abs.toFixed(2)}`;
+  const maxFrac = Math.max(1, decimals);
+  const formatted = new Intl.NumberFormat('en-US', {
+    notation: 'compact',
+    minimumFractionDigits: 1,
+    maximumFractionDigits: maxFrac,
+  }).format(abs);
   return `${sign}$${formatted}`;
 }
 
@@ -182,7 +191,8 @@ const LIFECYCLE_STATUS_LABELS: Record<string, string> = {
   rescued: 'Rescued',
 };
 
-export function formatLifecycleStatus(status: string): string {
+export function formatLifecycleStatus(status: string, protocolVersion?: string): string {
+  if (protocolVersion?.toLowerCase() === 'v3' && status === 'graduated') return 'Live';
   return LIFECYCLE_STATUS_LABELS[status] ?? status;
 }
 

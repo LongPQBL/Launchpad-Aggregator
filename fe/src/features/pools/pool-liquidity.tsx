@@ -62,10 +62,10 @@ export function LiquidityBars({ data, symbols }: { data: PoolLiquidity; symbols:
             fill={bin.range?.active ? '#22c55e' : 'rgba(34, 197, 94, 0.35)'} opacity={hovered === null || hovered === index ? 1 : 0.7} />
         ))}
         {bins.map((bin, index) => <rect key={`hit-${bin.tick}`} x={index * barWidth} width={barWidth} y="0" height={base} fill="transparent" onMouseEnter={() => setHovered(index)} />)}
-        <line data-testid="liquidity-current" x1={marker} x2={marker} y1="0" y2={base} stroke="#a1a1aa" strokeDasharray="4 3" />
+        <line data-testid="liquidity-current" x1={marker} x2={marker} y1="0" y2={base} stroke="var(--chart-axis-text, #64748b)" strokeDasharray="4 3" />
         {[0, 1, 2, 3, 4].map((tickIndex) => {
           const at = Math.round((tickIndex * (BINS - 1)) / 4);
-          return <text key={tickIndex} x={Math.min(WIDTH - 2, Math.max(2, at * barWidth))} y={HEIGHT - 6} textAnchor={tickIndex === 0 ? 'start' : tickIndex === 4 ? 'end' : 'middle'} fill="#a1a1aa" fontSize="11">{formatLevel(tickPrice(bins[at]!.tick))}</text>;
+          return <text key={tickIndex} x={Math.min(WIDTH - 2, Math.max(2, at * barWidth))} y={HEIGHT - 6} textAnchor={tickIndex === 0 ? 'start' : tickIndex === 4 ? 'end' : 'middle'} fill="var(--chart-axis-text, #64748b)" fontSize="11">{formatLevel(tickPrice(bins[at]!.tick))}</text>;
         })}
       </svg>
       {shown && shown.range && <div role="status" data-testid="liquidity-hover" className="pointer-events-none absolute right-3 top-3 rounded-md border border-border bg-background/95 px-2 py-1 text-xs">

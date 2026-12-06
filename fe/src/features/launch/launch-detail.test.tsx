@@ -300,8 +300,8 @@ describe('LaunchDetail', () => {
     const definitions = within(stats).getAllByRole('definition');
     expect(terms.map((term) => term.textContent)).toEqual(['TVL', 'Market cap', 'FDV', '1 day volume', '52W High', '52W Low']);
     expect(terms[0]).toHaveClass('text-sm');
-    expect(definitions[0]).toHaveClass('text-2xl');
-    expect(definitions.map((definition) => definition.textContent)).toEqual(['$1.2K', '$269.2', '$269.2', '$10.4', '$0.08', '$0.001']);
+    expect(definitions[0]).toHaveClass('sm:text-2xl');
+    expect(definitions.map((definition) => definition.textContent)).toEqual(['$1.2K', '$269.17', '$269.17', '$10.40', '$0.08', '$0.001']);
     const statLabels = terms.map((el) => el.textContent);
     expect(statLabels).toEqual(['TVL', 'Market cap', 'FDV', '1 day volume', '52W High', '52W Low']);
   });

@@ -72,7 +72,7 @@ export default async function LaunchDetailPage({ params, searchParams }: LaunchD
       {/* Launch-only (not chainResourceKey): matchesResourceKeys() already lets a launch key
           through for chain-wide events with no tokenAddress, so this page won't refetch on
           every other token's trade — see the Task 4 review-fix ruling in the plan ledger. */}
-      <LiveRefreshIndicator resourceKeys={[launchResourceKey(chainId, tokenAddress)]} retryWhilePending={hasPendingTrade} />
+      <LiveRefreshIndicator resourceKeys={[launchResourceKey(chainId, tokenAddress)]} retryWhilePending={hasPendingTrade} skipRouterRefresh />
       <LaunchDetail detail={detail} transactions={transactions} candles={candles} pools={pools} v4Pool={v4Pool} history={history} chartCurrency={chartCurrency} chartRange={chartRange} showSwapPreview={showSwapPreview} />
     </>
   );

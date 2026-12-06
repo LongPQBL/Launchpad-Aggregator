@@ -17,9 +17,11 @@ export function useLiveFirstPage(matches: (payload: SseEventPayload) => boolean,
     let trailing: ReturnType<typeof setTimeout> | null = null;
     let disposed = false;
     let missedWhileHidden = false;
+    let requestId = 0;
     const run = async () => {
+      const id = ++requestId;
       lastRun = Date.now();
-      try { if (!disposed) await fetchFirstPage(() => disposed); } catch { /* the page-wide refresh and the fallback poll still catch up */ }
+      try { if (!disposed) await fetchFirstPage(() => disposed || id !== requestId); } catch { /* the page-wide refresh and the fallback poll still catch up */ }
     };
     const onTradeCreated = (event: Event) => {
       if (!matches((event as CustomEvent<SseEventPayload>).detail)) return;
