@@ -5,8 +5,9 @@ import { indexer } from "envio";
 //   existing Pons token, lifecycle phase (bonding curve vs graduated), and V2/V3/V4 pool exists before
 //   live trades arrive (zero orphaned realtime swaps).
 // - Heavy swap/trade/sync streams (PonsV3Pool, PonsV2Curve, UniswapV4PoolManagerRealtime,
-//   UniswapV3Pool, UniswapV2Pair) start at block 120,700,000 (~10M blocks behind live head) in
-//   envio/config.yaml and continue indexing live realtime without an end block.
+//   UniswapV3Pool, UniswapV2Pair) and Pons V3 (deployed at block 123,303,913) start at block
+//   121,560,000 (~10M blocks behind live head) in envio/config.yaml and continue indexing live
+//   realtime without an end block.
 
 function knownLaunchTokenId(chainId: number, tokenAddress: string): string {
   return `${chainId}-${tokenAddress.toLowerCase()}`;

@@ -196,8 +196,10 @@ if (syncTarget === 'staging') {
   let lastIdleProgressAt = Date.now();
 
   const v3Factory = getPonsFactorySources().find((f) => f.version === 'v3' && f.chainId === chainId);
-  const onPonsV3Enabled = async () => {
+  const onPonsV3Enabled = async (options: { resetTail?: boolean } = {}) => {
     clearNonPonsCaches();
+    if (isEnvioGraphqlClient(envioPool)) envioPool.clearPageCache();
+    if (historyEnvioPool !== envioPool && isEnvioGraphqlClient(historyEnvioPool)) historyEnvioPool.clearPageCache();
     if (!v3Factory) return;
     const historyStart = historyStartBlockFromEnv();
     const rewindStart = historyStart !== null && historyStart > v3Factory.startBlock ? historyStart : v3Factory.startBlock;
@@ -211,8 +213,37 @@ if (syncTarget === 'staging') {
         }).where(and(eq(envioSyncCursors.chainId, chainId), eq(envioSyncCursors.stream, stream), eq(envioSyncCursors.lane, 'history')));
       }
     }
+    // Also rewind pool_sync_cursors so pool_catalog / pool_trades populate all historical Pons V3 V4 pools
+    // (and any secondary Uniswap V2/V3 pools of V3 tokens) that the prior non-V3 Envio deployment skipped.
+    const poolHistoryStreams = additionalPoolSourcesReady
+      ? (['initialize', 'swap', 'v3_created', 'v2_created', 'v3_swap', 'v2_swap'] as const)
+      : (['initialize', 'swap'] as const);
+    for (const stream of poolHistoryStreams) {
+      const [row] = await db.select().from(poolSyncCursors)
+        .where(and(eq(poolSyncCursors.chainId, chainId), eq(poolSyncCursors.stream, stream), eq(poolSyncCursors.lane, 'history')));
+      if (row && (row.blockNumber > rewindStart || (row.processedWatermark ?? 0n) > rewindWatermark)) {
+        await db.update(poolSyncCursors).set({
+          blockNumber: rewindStart, logIndex: -1, rawId: '', processedWatermark: rewindWatermark,
+        }).where(and(eq(poolSyncCursors.chainId, chainId), eq(poolSyncCursors.stream, stream), eq(poolSyncCursors.lane, 'history')));
+      }
+    }
+    // At startup (before runTailLoop starts), also re-seed V4 tail cursors so recent V3 pools & trades
+    // in the last ~500 blocks appear immediately without waiting for the multi-million-block history catchup.
+    if (options.resetTail) {
+      for (const stream of ['v4-initialize', 'v4-swap'] as const) {
+        await db.update(envioSyncCursors).set({
+          blockNumber: 0n, logIndex: -1, rawId: '', processedWatermark: null, updatedAt: new Date(),
+        }).where(and(eq(envioSyncCursors.chainId, chainId), eq(envioSyncCursors.stream, stream), eq(envioSyncCursors.lane, 'tail')));
+      }
+      for (const stream of ['initialize', 'swap'] as const) {
+        await db.update(poolSyncCursors).set({
+          blockNumber: 0n, logIndex: -1, rawId: '', processedWatermark: null,
+        }).where(and(eq(poolSyncCursors.chainId, chainId), eq(poolSyncCursors.stream, stream), eq(poolSyncCursors.lane, 'tail')));
+      }
+      lastTailBlock = null;
+    }
     lastHistoryBlock = null;
-    console.log(`Pons V3 Envio raw table (RawLaunchV3) detected — V3 instant-launch sync enabled (v4 history rewound to block ${rewindStart}).`);
+    console.log(`Pons V3 Envio raw table (RawLaunchV3) detected — V3 instant-launch sync enabled (v4 + pool catalog history rewound to block ${rewindStart}).`);
   };
   let ponsV3SourcesReady = await probePonsV3Ready(envioPool);
   if (ponsV3SourcesReady) {
@@ -220,7 +251,7 @@ if (syncTarget === 'staging') {
       .from(envioSyncCursors)
       .where(and(eq(envioSyncCursors.chainId, chainId), eq(envioSyncCursors.stream, 'v3-launch'), eq(envioSyncCursors.lane, 'history')));
     if (!v3Cursor || v3Cursor.processedWatermark === null) {
-      await onPonsV3Enabled();
+      await onPonsV3Enabled({ resetTail: true });
     } else {
       console.log('Pons V3 Envio raw table (RawLaunchV3) detected — V3 instant-launch sync enabled.');
     }

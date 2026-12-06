@@ -805,7 +805,7 @@ describe('Pons V3 instant-launch incremental sync', () => {
     await envioPool.query(
       `INSERT INTO ${rawV4SwapTable} (id, "chainId", "poolId", sender, "txFrom", amount0, amount1, "sqrtPriceX96", liquidity, tick, fee, "blockNumber", "blockHash", "txHash", "logIndex", "timestamp")
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
-      ['v3-swap-1', chainId, poolId, '0x1111111111111111111111111111111111111111', '0xbe2da3f2d3cdea2d281329b792bb1d8ccf965c79',
+      ['v3-swap-1', chainId, poolId, PONS_V3_HOOK, '0xbe2da3f2d3cdea2d281329b792bb1d8ccf965c79',
         '-10000000000000000', '5000000000000000000000000', '1927678248329847372080333878109930', '0', 0, 0,
         block.toString(), blockHash, txHash, 18, 1796548144],
     );

@@ -95,14 +95,23 @@ export function hydrateV4SwapFromDecoded(
     || row.poolId.toLowerCase() !== venue.ref.toLowerCase()) {
     throw new Error('Swap is not from the official V4 pool');
   }
-  const senderLower = row.sender.toLowerCase();
-  const protocolSwap = KNOWN_PONS_HOOKS.has(senderLower)
-    || (typeof poolHook === 'string' && poolHook.length > 0 && senderLower === poolHook.toLowerCase());
   const tokenIsCurrency0 = launch.tokenAddress.toLowerCase() < launch.quoteAsset.address.toLowerCase();
   const tokenSigned = tokenIsCurrency0 ? row.amount0 : row.amount1;
   const quoteSigned = tokenIsCurrency0 ? row.amount1 : row.amount0;
   if (tokenSigned === 0n || quoteSigned === 0n) return null;
   if (tokenSigned * quoteSigned >= 0n || row.sqrtPriceX96 <= 0n) throw new Error('Invalid V4 swap amounts or price');
+  const senderLower = row.sender.toLowerCase();
+  // Pons V3 instant launches route the deployer's opening purchase through PonsV3MemeHook inside the
+  // launch transaction (`sender === hook`, `quoteSigned < 0n`, tokens sent directly to `txFrom`).
+  // Classify that opening dev buy as a normal `user_trade`, while keeping non-launch hook-initiated
+  // swaps classified as protocol activity (`protocol_fee_conversion` / `protocol_buyback`).
+  const isV3LaunchInitialBuy = launch.protocolVersion === 'v3'
+    && row.txHash.toLowerCase() === launch.launchTxHash.toLowerCase()
+    && quoteSigned < 0n;
+  const protocolSwap = !isV3LaunchInitialBuy && (
+    KNOWN_PONS_HOOKS.has(senderLower)
+    || (typeof poolHook === 'string' && poolHook.length > 0 && senderLower === poolHook.toLowerCase())
+  );
   const q192 = 2n ** 192n;
   const sqrtSquared = row.sqrtPriceX96 * row.sqrtPriceX96;
   const decimalsKnown = quoteAssetDecimals !== null && launch.tokenDecimals !== null

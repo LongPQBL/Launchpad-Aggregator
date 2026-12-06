@@ -75,8 +75,9 @@ chains:
     hypersync_config:
       url: https://robinhood.hypersync.xyz
     # Replay sparse factory/pool discovery from deployment blocks (fast on HyperSync) so every
-    # Pons token and its pools/curves resolve cleanly; heavy trade/swap streams start ~10M blocks
-    # behind live head (130,702,666) at block 120,700,000 and continue indexing realtime.
+    # Pons token and its pools/curves resolve cleanly; heavy trade/swap streams and Pons V3
+    # (deployed at block 123,303,913) start ~10M blocks behind live head (131,569,000) at block
+    # 121,560,000 and continue indexing realtime.
     start_block: 8600612
     contracts:
       - name: PonsV1LegacyFactory
@@ -87,35 +88,35 @@ chains:
         address:
           - "0xA5aAb3F0c6EeadF30Ef1D3Eb997108E976351feB"
       - name: PonsV3Pool
-        start_block: 120700000
+        start_block: 121560000
       - name: PonsV2Factory
         start_block: 26841846
         address:
           - "0x7eD598BcEf8bd9Edd8C97A195C6d13f40801EC7e"
       - name: PonsV2Curve
-        start_block: 120700000
+        start_block: 121560000
       - name: PonsV3Factory
-        start_block: 120700000
+        start_block: 121560000
         address:
           - "0x134216dE473810945cD63d6c874e7a5c42E64ced"
       - name: PonsV3MemeHook
-        start_block: 120700000
+        start_block: 121560000
         address:
           - "0xB496109611aAFb4F4B3792fff19F7bc80e5D65Cc"
       - name: UniswapV4PoolManager
         address:
           - "0x8366a39cC670b4001a1121b8f6A443A643E40951"
       - name: UniswapV4PoolManagerRealtime
-        start_block: 120700000
+        start_block: 121560000
         address:
           - "0x8366a39cC670b4001a1121b8f6A443A643E40951"
       - name: UniswapV3Factory
         address:
           - "0x1f7d7550b1b028f7571e69a784071f0205fd2efa"
       - name: UniswapV3Pool
-        start_block: 120700000
+        start_block: 121560000
       - name: UniswapV2Factory
         address:
           - "0x8bceaa40b9acdfaedf85adf4ff01f5ad6517937f"
       - name: UniswapV2Pair
-        start_block: 120700000
+        start_block: 121560000

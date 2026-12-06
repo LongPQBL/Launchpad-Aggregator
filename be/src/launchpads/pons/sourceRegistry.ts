@@ -73,7 +73,7 @@ const sources: readonly FactorySource[] = [
     chainId: 4663,
     version: 'v3',
     factory: '0x134216dE473810945cD63d6c874e7a5c42E64ced',
-    startBlock: 120700000n,
+    startBlock: 123303913n,
     launchTopic: v3LaunchTopic,
     launchEventSignature: v3LaunchEventSignature,
     envioContractName: 'PonsV3Factory',

@@ -130,12 +130,31 @@ describe('Pons V3 instant-launch Envio transforms', () => {
     expect(rejected).toBeNull();
   });
 
-  it('classifies V3 hook-initiated V4 swaps as protocol activity and user swaps as user_trade', () => {
+  it('classifies V3 opening launch-tx dev buy as user_trade while keeping post-launch hook swaps as protocol activity', () => {
     const launch = hydrateV3LaunchFromEnvio(envioRawLaunchV3ToEvent(rawAlmLaunch), v3Factory, { name: 'ALM', symbol: 'ALM', decimals: 18 }, {
       address: '0x0000000000000000000000000000000000000000', symbol: 'ETH', decimals: 18,
     });
     const evidence = verifyV3V4PoolFromEnvio(rawAlmInit, launch, ALM_BLOCK_HASH)!;
     const venue = openV3V4Venue(launch, evidence, { blockNumber: 131336945n, logIndex: 6 });
+
+    // Real mainnet pattern: PonsV3Factory routes the deployer's opening purchase through PonsV3MemeHook
+    // inside `launchTxHash`. It must be classified as `user_trade`, NOT `protocol_buyback`.
+    const openingDevBuy = hydrateV4SwapFromDecoded({
+      poolId: ALM_POOL_ID,
+      sender: PONS_V3_DEFAULT_HOOK,
+      txFrom: ALM_DEPLOYER,
+      amount0: -17_500_000_000_000_000n,
+      amount1: 10_253_495n * 10n ** 18n,
+      sqrtPriceX96: 1907912807796202847069025776147217n,
+      blockNumber: 131336945n,
+      blockHash: ALM_BLOCK_HASH,
+      txHash: ALM_TX_HASH,
+      logIndex: 18,
+      timestamp: 1796548144,
+    }, venue, launch, 18, PONS_V3_DEFAULT_HOOK);
+    expect(openingDevBuy?.side).toBe('buy');
+    expect(openingDevBuy?.activityKind).toBe('user_trade');
+    expect(openingDevBuy?.priceNumeratorRaw).not.toBeNull();
 
     const userBuy = hydrateV4SwapFromDecoded({
       poolId: ALM_POOL_ID,
@@ -144,16 +163,17 @@ describe('Pons V3 instant-launch Envio transforms', () => {
       amount0: -10_000_000_000_000_000n, // -0.01 ETH paid by user
       amount1: 5_000_000n * 10n ** 18n,  // +5M ALM out to user
       sqrtPriceX96: 1927678248329847372080333878109930n,
-      blockNumber: 131336945n,
+      blockNumber: 131336946n,
       blockHash: ALM_BLOCK_HASH,
-      txHash: ALM_TX_HASH,
-      logIndex: 18,
-      timestamp: 1796548144,
-    }, venue, launch, 18);
+      txHash: '0x' + 'a'.repeat(64),
+      logIndex: 1,
+      timestamp: 1796548146,
+    }, venue, launch, 18, PONS_V3_DEFAULT_HOOK);
     expect(userBuy?.side).toBe('buy');
     expect(userBuy?.activityKind).toBe('user_trade');
     expect(userBuy?.priceNumeratorRaw).not.toBeNull();
 
+    const laterTx = '0x' + 'b'.repeat(64);
     const hookFeeSell = hydrateV4SwapFromDecoded({
       poolId: ALM_POOL_ID,
       sender: PONS_V3_DEFAULT_HOOK,
@@ -163,11 +183,27 @@ describe('Pons V3 instant-launch Envio transforms', () => {
       sqrtPriceX96: 1927678248329847372080333878109930n,
       blockNumber: 131336950n,
       blockHash: ALM_BLOCK_HASH,
-      txHash: ALM_TX_HASH,
+      txHash: laterTx,
       logIndex: 19,
       timestamp: 1796548150,
-    }, venue, launch, 18);
+    }, venue, launch, 18, PONS_V3_DEFAULT_HOOK);
     expect(hookFeeSell?.side).toBe('sell');
     expect(hookFeeSell?.activityKind).toBe('protocol_fee_conversion');
+
+    const hookBuyback = hydrateV4SwapFromDecoded({
+      poolId: ALM_POOL_ID,
+      sender: PONS_V3_DEFAULT_HOOK,
+      txFrom: ALM_DEPLOYER,
+      amount0: -5_000_000_000_000_000n,
+      amount1: 2_500_000n * 10n ** 18n,
+      sqrtPriceX96: 1927678248329847372080333878109930n,
+      blockNumber: 131336951n,
+      blockHash: ALM_BLOCK_HASH,
+      txHash: '0x' + 'c'.repeat(64),
+      logIndex: 20,
+      timestamp: 1796548152,
+    }, venue, launch, 18, PONS_V3_DEFAULT_HOOK);
+    expect(hookBuyback?.side).toBe('buy');
+    expect(hookBuyback?.activityKind).toBe('protocol_buyback');
   });
 });

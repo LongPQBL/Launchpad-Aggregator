@@ -23,7 +23,7 @@ describe('pons factory registry', () => {
       ['pons-v1-legacy', '0x0c37a24f5d23a486fa692d1500881d698b1f77a4', 8600612n],
       ['pons-v1-active', '0xa5aab3f0c6eeadf30ef1d3eb997108e976351feb', 8991118n],
       ['pons-v2', '0x7ed598bcef8bd9edd8c97a195c6d13f40801ec7e', 26841846n],
-      ['pons-v3', '0x134216de473810945cd63d6c874e7a5c42e64ced', 120700000n],
+      ['pons-v3', '0x134216de473810945cd63d6c874e7a5c42e64ced', 123303913n],
     ]);
     expect(new Set(sources.map((source) => source.id)).size).toBe(4);
     expect(sources.every((source) => source.chainId === 4663 && source.startBlock > 0n)).toBe(true);

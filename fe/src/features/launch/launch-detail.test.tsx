@@ -851,4 +851,71 @@ describe('LaunchDetail', () => {
     );
     expect(screen.queryByRole('button', { name: /flip|swap direction/i })).not.toBeInTheDocument();
   });
+
+  it('renders a Pons V3 instant launch with V4 swap panel and never draws a curve-to-V4 graduation marker', () => {
+    const tokenAddress = '0x222748a7829397c75f676ba66f91f23ac7cdda61';
+    const poolId = '0x2ed109f5daca48c892427c8bff67c734b14385bf84ba085c86cff57650f76088';
+    const v4VenueId = `4663:v4_pool:${poolId}`;
+    const v3Tx = transaction({
+      venueId: v4VenueId,
+      txHash: '0x026d5cd8d49cb6981a7bf3e133db0cb33d232300a4cb97f0c45cfc7c24178509',
+      logIndex: 14,
+      blockNumber: '131564461',
+      timestamp: 1796572612,
+      side: 'buy',
+      activityKind: 'user_trade',
+      tokenAmount: '10253495.64',
+      quoteAmount: '0.0175',
+      quoteAssetAddress: '0x0000000000000000000000000000000000000000',
+      usdValue: '35.00',
+      usdValueStatus: 'priced',
+      traderAddress: '0xada0df2b3ad17eb4f23d169fe2951e2cae3408f5',
+    });
+    const v3Candle = candle({
+      bucketStart: 1796572560,
+      open: '0.0000034',
+      high: '0.0000036',
+      low: '0.0000033',
+      close: '0.0000035',
+      quoteVolume: '0.0175',
+    });
+
+    render(
+      <LaunchDetail
+        detail={detail({
+          protocolVersion: 'v3',
+          lifecycleStatus: 'graduated',
+          tokenAddress,
+          name: 'Unliq Finance',
+          symbol: 'UNLIQ',
+          quoteAsset: { address: '0x0000000000000000000000000000000000000000', symbol: 'ETH', decimals: 18 },
+          officialVenues: [venue({ id: v4VenueId, kind: 'v4_pool', ref: poolId, effectiveFromBlock: '131564461', effectiveToBlock: null })],
+        })}
+        transactions={{ items: [v3Tx], nextCursor: null }}
+        candles={{ items: [v3Candle], complete: true }}
+        v4Pool={{
+          chainId: 4663, protocol: 'uniswap_v4', poolId,
+          currency0: '0x0000000000000000000000000000000000000000', currency1: tokenAddress,
+          displayedToken: tokenAddress, fee: 0, tickSpacing: 200,
+          currency0Symbol: 'ETH', currency0Name: 'Ether', currency0LogoUri: null, currency0Decimals: 18,
+          currency1Symbol: 'UNLIQ', currency1Name: 'Unliq Finance', currency1LogoUri: null, currency1Decimals: 18,
+          hooks: '0xb496109611aafb4f4b3792fff19f7bc80e5d65cc', createdBlock: '131564461', createdTimestamp: 1796572612,
+          ponsDesignated: true, launchTokenAddress: tokenAddress,
+          volume24hUsd: '35.00', volume30dUsd: '35.00', volume24hChange: null, tvlChange: null,
+          priceInQuote: '0.0000000017', priceUsd: '0.0000035', fdvUsd: '3500', tvlUsd: '70',
+          poolBalances: null,
+          change1h: null, change1d: null, coverageStatus: 'caught_up', lastTradeTimestamp: 1796572612,
+        }}
+      />,
+    );
+
+    // Header shows v3 protocol version and V4SwapPanel defaults to selling UNLIQ.
+    expect(screen.getByText(/· v3 ·/)).toBeInTheDocument();
+    const sellCard = within(screen.getByText('Sell').parentElement as HTMLElement);
+    expect(sellCard.getByRole('button', { name: /UNLIQ/ })).toBeInTheDocument();
+    // Instant-launch V3 has no bonding curve, so Curve tab and "First V4 trade" graduation marker must be absent.
+    expect(screen.queryByRole('tab', { name: /^Curve$/i })).not.toBeInTheDocument();
+    expect(createSeriesMarkersMock).toHaveBeenCalledWith(expect.anything(), []);
+    expect(setMarkersMock).not.toHaveBeenCalledWith(expect.arrayContaining([expect.anything()]));
+  });
 });
