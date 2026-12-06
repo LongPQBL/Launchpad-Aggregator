@@ -166,23 +166,40 @@ export function buildContinuousTvlSeries(items: readonly PoolDayHistory[]): {
   let lastTvl: string | null = null;
   let lastSnapshotDay: number | undefined;
   let latestPoint: { time: number; value: number } | null = null;
+  let valuePointCount = 0;
+  let lastItem: PoolDayHistory | null = null;
   for (let i = sliceStart; i < items.length; i++) {
     const item = items[i]!;
     if (isPlottableHistoryValue(item.tvlUsd)) {
       lastTvl = item.tvlUsd;
       lastSnapshotDay = item.day;
+      lastItem = item;
       const numeric = Number(item.tvlUsd);
       points.push({ time: item.day as UTCTimestamp, value: numeric });
       resolvedByTime.set(item.day, { ...item, snapshotDay: item.day });
       latestPoint = { time: item.day, value: numeric };
+      valuePointCount += 1;
     } else if (lastTvl !== null) {
       const numeric = Number(lastTvl);
+      lastItem = item;
       points.push({ time: item.day as UTCTimestamp, value: numeric });
       resolvedByTime.set(item.day, { ...item, tvlUsd: lastTvl, snapshotDay: lastSnapshotDay });
+      // Keep the pulsing dot pinned to the rightmost tip of the drawn line (while `caption` and
+      // `snapshotDay` still report the exact real snapshot timestamp).
+      latestPoint = { time: item.day, value: numeric };
+      valuePointCount += 1;
     } else {
       points.push({ time: item.day as UTCTimestamp });
       resolvedByTime.set(item.day, item);
     }
+  }
+  // Avoid Lightweight Charts' 1-point AreaSeries centered plateau (`[x - barWidth/2, x + barWidth/2]`)
+  // which puts the live dot in the middle of the drawn segment.
+  if (valuePointCount === 1 && latestPoint && lastTvl !== null && lastItem) {
+    const endTime = latestPoint.time + 1;
+    points.push({ time: endTime as UTCTimestamp, value: latestPoint.value });
+    resolvedByTime.set(endTime, { ...lastItem, day: endTime, tvlUsd: lastTvl, snapshotDay: lastSnapshotDay });
+    latestPoint = { time: endTime, value: latestPoint.value };
   }
   return { points, resolvedByTime, latestPoint };
 }

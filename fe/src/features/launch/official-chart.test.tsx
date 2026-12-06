@@ -305,5 +305,26 @@ describe('chainCandles & buildContinuousLineSeries', () => {
     expect(points.at(-1)?.value).toBe(2);
     expect(Number(points.at(-1)?.time)).toBeGreaterThanOrEqual(1_796_567_700);
   });
+
+  it('expands a single active bucket into [open, close] so AreaSeries never renders a centered bar with the live dot in the middle', () => {
+    const bucketStart = 1_796_580_000; // 01:00
+    const now = bucketStart + 2_268;   // 01:37
+    const points = buildContinuousLineSeries([
+      { bucketStart, open: '0.00000318', high: '0.0000147', low: '0.00000297', close: '0.0000118' },
+    ], 'w1w', now);
+    const valued = points.filter((p) => p.value !== undefined);
+    expect(valued).toEqual([
+      { time: bucketStart, value: 0.00000318 },
+      { time: now, value: 0.0000118 },
+    ]);
+    // Clock-skew / zero-elapsed fallback stays strictly increasing without jumping into the next hour.
+    const sameSec = buildContinuousLineSeries([
+      { bucketStart, open: '0.0000118', high: '0.0000118', low: '0.0000118', close: '0.0000118' },
+    ], 'w1w', bucketStart);
+    expect(sameSec.filter((p) => p.value !== undefined)).toEqual([
+      { time: bucketStart, value: 0.0000118 },
+      { time: bucketStart + 1, value: 0.0000118 },
+    ]);
+  });
 });
 

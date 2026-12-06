@@ -105,6 +105,23 @@ export function buildContinuousLineSeries(
     }
     carried.push({ time: time as UTCTimestamp, value: lastClose });
   }
+  // Lightweight Charts renders a 1-point AreaSeries as a bar-wide horizontal plateau centered on x
+  // (`[x - barWidth/2, x + barWidth/2]`), which puts the live endpoint dot in the middle of the line.
+  // Expand a single active bucket into `[bucketStart (open), endTime (close)]` so the line traces
+  // cleanly to the right edge and the pulsing dot always terminates the line.
+  if (carried.length === 1) {
+    const only = ordered[0]!;
+    const openRaw = Number(only.open);
+    const startVal = openRaw > 0 && Number.isFinite(openRaw) ? toChartValue(only.open) : lastClose;
+    const endTime = nowSeconds > firstTime
+      ? Math.min(Math.floor(nowSeconds), firstTime + spacing)
+      : firstTime + 1;
+    return [
+      ...leading,
+      { time: firstTime as UTCTimestamp, value: startVal },
+      { time: endTime as UTCTimestamp, value: lastClose },
+    ];
+  }
   return [...leading, ...carried];
 }
 
@@ -232,22 +249,26 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
   const latestCandle = ascendingCandles.at(-1);
   const firstCandle = ascendingCandles[0];
   const latestChained = chainedCandles.at(-1);
+  const linePoints = useMemo(
+    () => (chartStyle === 'line' && isDataCurrent ? buildContinuousLineSeries(ascendingCandles, activeRange, chartNow) : []),
+    [chartStyle, isDataCurrent, ascendingCandles, activeRange, chartNow],
+  );
   // Shared baseline across % change and line tone: Candles compare from the first candle's opening price
-  // (matching Pons/DEXScreener); Line charts compare from the first plotted line point (`firstCandle.close`)
-  // so the curve's visual slope and headline % change always agree.
+  // (matching Pons/DEXScreener); Line charts compare from the first plotted line point so the curve's
+  // visual slope and headline % change always agree (including single-bucket launches expanded to open -> close).
+  const firstLineValue = useMemo(
+    () => linePoints.find((point) => point.value !== undefined)?.value ?? null,
+    [linePoints],
+  );
   const startBaseline = firstCandle
     ? (chartStyle === 'line'
-        ? toChartValue(firstCandle.close)
+        ? (firstLineValue ?? toChartValue(firstCandle.close))
         : (Number(firstCandle.open) > 0 ? toChartValue(firstCandle.open) : toChartValue(firstCandle.close)))
     : null;
   const isBearish = chartStyle === 'candles'
     ? (latestChained !== undefined && latestChained.close < latestChained.open)
     : (startBaseline !== null && latestCandle !== undefined && toChartValue(latestCandle.close) < startBaseline);
   const lineToneColor = isBearish ? '#ef5350' : '#22c55e';
-  const linePoints = useMemo(
-    () => (chartStyle === 'line' && isDataCurrent ? buildContinuousLineSeries(ascendingCandles, activeRange, chartNow) : []),
-    [chartStyle, isDataCurrent, ascendingCandles, activeRange, chartNow],
-  );
   const liveDotPoint = useMemo(() => {
     if (chartStyle !== 'line' || !isDataCurrent) return null;
     const lastPoint = linePoints.at(-1);

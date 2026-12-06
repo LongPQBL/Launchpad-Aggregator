@@ -88,9 +88,22 @@ describe('PoolHistoryChart', () => {
       { time: 11 * DAY, value: 50000 },
       { time: 12 * DAY, value: 50000 },
     ]);
-    // Pulsing live dot stays anchored on the real snapshot (day 11), and carried day 12 preserves snapshotDay = day 11.
-    expect(extreme.latestPoint).toEqual({ time: 11 * DAY, value: 50000 });
+    // Pulsing live dot stays pinned to the rightmost plotted point (day 12), while snapshotDay preserves day 11.
+    expect(extreme.latestPoint).toEqual({ time: 12 * DAY, value: 50000 });
     expect(extreme.resolvedByTime.get(12 * DAY)?.snapshotDay).toBe(11 * DAY);
+
+    // Single-snapshot TVL expands to 2 points so AreaSeries never renders a centered 1-bar plateau with the dot in the middle.
+    const single = buildContinuousTvlSeries([
+      { day: 10 * DAY, tradeCount: 0, volumeUsd: '0', tvlUsd: null },
+      { day: 11 * DAY, tradeCount: 1, volumeUsd: '100', tvlUsd: '25000' },
+    ]);
+    expect(single.points).toEqual([
+      { time: 10 * DAY },
+      { time: 11 * DAY, value: 25000 },
+      { time: 11 * DAY + 1, value: 25000 },
+    ]);
+    expect(single.latestPoint).toEqual({ time: 11 * DAY + 1, value: 25000 });
+    expect(single.resolvedByTime.get(11 * DAY + 1)?.snapshotDay).toBe(11 * DAY);
   });
 
   it('draws TVL as a continuous area, trimming excessive leading nulls and carrying forward intermediate snapshot gaps', () => {
