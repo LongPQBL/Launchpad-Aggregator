@@ -53,7 +53,10 @@ export async function repriceNullPricedV4TradesFromPoolTrades(
        AND l.quote_asset_decimals IS NOT NULL
        AND l.token_decimals BETWEEN 0 AND 36
        AND l.quote_asset_decimals BETWEEN 0 AND 36
-       AND (lower(l.token_address) = lower(pc.currency0) OR lower(l.token_address) = lower(pc.currency1))
+       AND (
+         (lower(l.token_address) = lower(pc.currency0) AND lower(l.quote_asset_address) = lower(pc.currency1))
+         OR (lower(l.token_address) = lower(pc.currency1) AND lower(l.quote_asset_address) = lower(pc.currency0))
+       )
        AND pt.sqrt_price_x96 > 0
      ORDER BY t.chain_id ASC, t.tx_hash ASC, t.log_index ASC
      LIMIT $2`,

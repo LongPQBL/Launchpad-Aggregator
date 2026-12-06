@@ -14,9 +14,8 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx --env-file-if-exists=.env src/cli/migrate.ts",
     "dev:api": "tsx --env-file-if-exists=.env src/cli/api.ts",
-    "sync:envio-staging": "tsx --env-file-if-exists=.env src/cli/syncEnvioStaging.ts",
-    "sync:envio-staging:loop": "tsx --env-file-if-exists=.env src/cli/syncEnvioStagingLoop.ts",
-    "compare:envio-staging": "tsx --env-file-if-exists=.env src/cli/compareEnvioStaging.ts",
+    "sync:envio": "tsx --env-file-if-exists=.env src/cli/syncEnvio.ts",
+    "sync:envio-staging:loop": "tsx --env-file-if-exists=.env src/cli/syncEnvio.ts",
     "openapi:write": "tsx src/cli/openapi.ts --write",
     "openapi:check": "tsx src/cli/openapi.ts --check",
     "seed:known-quote-feeds": "tsx --env-file-if-exists=.env src/cli/seedKnownQuoteFeeds.ts",
@@ -33,15 +32,12 @@
     "fast-lane:parity": "tsx --env-file-if-exists=.env src/cli/compareFastLane.ts",
     "launch-stats:worker": "tsx --env-file-if-exists=.env src/cli/runLaunchStatsWorker.ts",
     "curve-pricing:worker": "tsx --env-file-if-exists=.env src/cli/runCurvePricingWorker.ts",
-    "mode:test": "bash ../scripts/mode.sh test",
-    "mode:prod": "bash ../scripts/mode.sh prod",
     "pools:candles:worker": "tsx --env-file-if-exists=.env src/cli/runPoolCandleWorker.ts",
     "prices:backfill-history": "tsx --env-file-if-exists=.env src/cli/backfillPriceHistory.ts",
     "prices:worker": "tsx --env-file-if-exists=.env src/cli/runPriceWorker.ts",
     "pools:tvl-snapshots:worker": "tsx --env-file-if-exists=.env src/cli/runPoolTvlSnapshotWorker.ts",
     "pools:tvl-backfill": "tsx --env-file-if-exists=.env src/cli/backfillPoolTvl.ts",
-    "pools:parity": "tsx --env-file-if-exists=.env src/cli/probePoolSources.ts",
-    "pools:import-envio-seed": "tsx --env-file-if-exists=.env src/cli/importEnvioPoolSeed.ts"
+    "pools:parity": "tsx --env-file-if-exists=.env src/cli/probePoolSources.ts"
   },
   "dependencies": {
     "@fastify/cors": "^11.3.0",

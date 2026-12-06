@@ -1,6 +1,5 @@
-import { Pool } from 'pg';
 import { createDatabase } from '../db/client.js';
-import { EnvioGraphqlClient, type EnvioReadSource } from '../envioSync/envioGraphql.js';
+import { EnvioGraphqlClient } from '../envioSync/envioGraphql.js';
 import { comparePoolSourceWindow, recordPoolSourceParity, rpcSourceLogReader } from '../pools/parity.js';
 import type { AdditionalPoolProtocol } from '../pools/sourceRegistry.js';
 
@@ -12,13 +11,10 @@ if (!['uniswap_v3', 'uniswap_v2'].includes(protocol) || !from || !to || !sampleP
   throw new Error('Usage: npm run pools:parity -- uniswap_v3|uniswap_v2 fromBlock toBlock samplePoolAddress');
 }
 const envioGraphqlUrl = process.env.ENVIO_GRAPHQL_URL;
-const envioUrl = process.env.ENVIO_DATABASE_URL;
-if (!envioGraphqlUrl && !envioUrl) throw new Error('ENVIO_GRAPHQL_URL or ENVIO_DATABASE_URL is required');
+if (!envioGraphqlUrl) throw new Error('ENVIO_GRAPHQL_URL is required');
 const appUrl = process.env.DATABASE_URL;
 if (!appUrl) throw new Error('DATABASE_URL is required');
-const envio: EnvioReadSource = envioGraphqlUrl
-  ? new EnvioGraphqlClient({ endpoint: envioGraphqlUrl, token: process.env.ENVIO_GRAPHQL_TOKEN || undefined })
-  : new Pool({ connectionString: envioUrl });
+const envio = new EnvioGraphqlClient({ endpoint: envioGraphqlUrl, token: process.env.ENVIO_GRAPHQL_TOKEN || undefined });
 const { db, pool } = createDatabase(appUrl);
 try {
   const report = await comparePoolSourceWindow(envio,

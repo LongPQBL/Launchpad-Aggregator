@@ -1,12 +1,4 @@
-import type { Pool } from 'pg';
-import { eq } from 'drizzle-orm';
-import { DEFAULT_CHAIN_ID } from '../chains/registry.js';
-import { launches } from '../db/schema.js';
-import { invalidateLaunchVolume } from '../market/launchVolume/store.js';
 import type { Database } from '../db/client.js';
-import { syncV1LegacyOnce, syncV1LegacyToReal, DEFAULT_ENVIO_TABLES, type EnvioTableNames } from './runSync.js';
-import { syncV2Once, syncV2ToReal, DEFAULT_ENVIO_V2_TABLES, type EnvioV2TableNames } from './runSyncV2.js';
-import { syncV4Once, syncV4ToReal, DEFAULT_ENVIO_V4_TABLES, type EnvioV4TableNames } from './runSyncV4.js';
 import { readEnvioProgress, recordEnvioChainProgress } from './envioDb.js';
 import { isEnvioGraphqlClient, type EnvioReadSource } from './envioGraphql.js';
 import { clearNonPonsCaches, DEFAULT_STREAM_TABLES, runTailPass, runHistoryPass, retryUnresolvedEvents, syncSourceCoverage, type SyncReport } from './incrementalSync.js';
@@ -17,62 +9,6 @@ import { DEFAULT_POOL_TABLES, detectV4PoolRollback, repairPoolWindow, resolveV4P
   type PoolRepairReport, type PoolSyncPageResult, type PoolStream } from '../pools/syncV4Pools.js';
 import { detectAdditionalPoolRollback, ensureAdditionalPoolSourceAudit, repairV3V2PoolWindow, resolveAdditionalPoolCursorState,
   syncV3V2PoolPage, updateAdditionalPoolCoverage, DEFAULT_ADDITIONAL_POOL_TABLES, type AdditionalPoolStream } from '../pools/syncV3V2Pools.js';
-
-export interface AllSyncTables {
-  v1: EnvioTableNames;
-  v2: EnvioV2TableNames;
-  v4: EnvioV4TableNames;
-}
-
-export type SyncTarget = 'staging' | 'real';
-
-export function resolveSyncTablesFromEnv(): AllSyncTables {
-  const progressTable = process.env.ENVIO_PROGRESS_TABLE;
-  return {
-    v1: {
-      rawLaunchTable: process.env.ENVIO_RAW_LAUNCH_TABLE ?? DEFAULT_ENVIO_TABLES.rawLaunchTable,
-      rawSwapTable: process.env.ENVIO_RAW_SWAP_TABLE ?? DEFAULT_ENVIO_TABLES.rawSwapTable,
-      ...(progressTable ? { progressTable } : {}),
-    },
-    v2: {
-      rawLaunchV2Table: process.env.ENVIO_RAW_LAUNCH_V2_TABLE ?? DEFAULT_ENVIO_V2_TABLES.rawLaunchV2Table,
-      rawCurveTradeTable: process.env.ENVIO_RAW_CURVE_TRADE_TABLE ?? DEFAULT_ENVIO_V2_TABLES.rawCurveTradeTable,
-      rawCurveBuybackTable: process.env.ENVIO_RAW_CURVE_BUYBACK_TABLE ?? DEFAULT_ENVIO_V2_TABLES.rawCurveBuybackTable,
-      rawLifecycleTable: process.env.ENVIO_RAW_LIFECYCLE_TABLE ?? DEFAULT_ENVIO_V2_TABLES.rawLifecycleTable,
-      ...(progressTable ? { progressTable } : {}),
-    },
-    v4: {
-      rawV4InitializeTable: process.env.ENVIO_RAW_V4_INITIALIZE_TABLE ?? DEFAULT_ENVIO_V4_TABLES.rawV4InitializeTable,
-      rawV4SwapTable: process.env.ENVIO_RAW_V4_SWAP_TABLE ?? DEFAULT_ENVIO_V4_TABLES.rawV4SwapTable,
-      ...(progressTable ? { progressTable } : {}),
-    },
-  };
-}
-
-export async function runAllSyncsOnce(envioPool: Pool, appDb: Database, tables: AllSyncTables, target: SyncTarget = 'staging',
-  options: { updateCoverage?: boolean; chainId?: number } = {}) {
-  const chainId = options.chainId ?? DEFAULT_CHAIN_ID;
-  const v1Result = target === 'real' ? await syncV1LegacyToReal(envioPool, appDb, tables.v1) : await syncV1LegacyOnce(envioPool, appDb, tables.v1);
-  const v2Result = target === 'real' ? await syncV2ToReal(envioPool, appDb, tables.v2) : await syncV2Once(envioPool, appDb, tables.v2);
-  const v4Result = target === 'real' ? await syncV4ToReal(envioPool, appDb, tables.v4) : await syncV4Once(envioPool, appDb, tables.v4);
-  // Only mirrored into envio_chain_progress for the real-table target — the API's safeHead()/
-  // coverage() only need to see Envio's head once Envio is (or may become) the actual write path;
-  // staging-target runs are a verification tool, not something coverage should react to (final
-  // review, Important 3).
-  if (target === 'real') {
-    const { headBlock } = await readEnvioProgress(envioPool, tables.v1.progressTable, chainId);
-    await recordEnvioChainProgress(appDb, chainId, headBlock);
-    // Full-table reconciliation can rewrite trades for any launch, so every launch's cached volume is stale.
-    const allLaunches = await appDb.select({ chainId: launches.chainId, tokenAddress: launches.tokenAddress })
-      .from(launches).where(eq(launches.chainId, chainId));
-    await invalidateLaunchVolume(appDb, allLaunches, new Date());
-  } else if (options.updateCoverage) {
-    const { headBlock } = await readEnvioProgress(envioPool, tables.v1.progressTable, chainId);
-    await recordEnvioChainProgress(appDb, chainId, headBlock);
-    await syncSourceCoverage(appDb, chainId, headBlock);
-  }
-  return { v1Result, v2Result, v4Result };
-}
 
 export interface EnvioChainProgress {
   processedBlock: bigint;
@@ -94,11 +30,9 @@ export interface IncrementalSyncDeps {
 }
 
 /**
- * One bounded tail pass (fresh activity) plus one bounded history pass (backfill), replacing
- * `runAllSyncsOnce`'s full-table reread as the live loop's unit of work — see
- * docs/superpowers/specs/2026-10-05-envio-near-realtime-sync-design.md. `runAllSyncsOnce` remains for
- * offline reconciliation; this is additive, not a replacement of that function. No RPC client is
- * needed here — a new launch's name/symbol/decimals are deferred to the core-metadata enrichment job.
+ * Runs one bounded tail pass (fresh activity) and/or history pass (backfill) from Envio, retries due
+ * unresolved events, and advances per-source coverage watermarks. No RPC client is needed here —
+ * token name/symbol/decimals are deferred to the asynchronous metadata enrichment loop.
  */
 export async function runIncrementalCycle(
   envioPool: EnvioReadSource, appDb: Database, chainId: number, deps: IncrementalSyncDeps = {},

@@ -12,6 +12,9 @@ const address0 = '0x1111111111111111111111111111111111111111';
 const address1 = '0x2222222222222222222222222222222222222222';
 
 beforeAll(async () => {
+  // Clear trigger-generated dirty buckets left behind by prior sequential test files on the shared _test DB
+  // so `refreshDirtyPoolCandles(pool, 10)` always processes this suite's private chainId deterministically.
+  await pool.query('DELETE FROM pool_candle_dirty_buckets');
   await pool.query(`INSERT INTO pool_catalog (chain_id,protocol,pool_id,currency0,currency1,fee,tick_spacing,hooks,
     block_number,block_hash,tx_hash,log_index,verified)
     VALUES ($1,'uniswap_v4',$2,$3,$4,3000,60,$5,100,$6,$7,0,true)

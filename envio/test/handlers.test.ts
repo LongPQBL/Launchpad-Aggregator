@@ -60,7 +60,7 @@ describe("PonsV3Pool Swap", () => {
             contract: "PonsV3Pool",
             event: "Swap",
             srcAddress: pool,
-            block: { number: 8600613 },
+            block: { number: 121_560_001 },
             transaction: { from: txFrom },
             params: {
               sender, recipient,

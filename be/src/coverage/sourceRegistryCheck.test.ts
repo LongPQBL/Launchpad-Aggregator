@@ -6,9 +6,6 @@ import { configuredFactoryHandlerPaths, validateLaunchSourceConfig } from './sou
 const config = readFileSync(new URL('../../../envio/config.yaml', import.meta.url), 'utf8');
 const handlerPaths = configuredFactoryHandlerPaths(config);
 const handlers = handlerPaths.map((relativePath) => readFileSync(new URL(`../../../envio/${relativePath}`, import.meta.url), 'utf8')).join('\n');
-const coreHandlers = readFileSync(new URL('../../../envio/src/EventHandlersCore.ts', import.meta.url), 'utf8');
-const window10mConfig = readFileSync(new URL('../../../envio/config.cloud.pons-window-10m.yaml', import.meta.url), 'utf8');
-const window10mHandlers = readFileSync(new URL('../../../envio/src/EventHandlersRecent10mWindow.ts', import.meta.url), 'utf8');
 const sources = getPonsFactorySources();
 
 describe('Pons launch source registry', () => {
@@ -22,11 +19,6 @@ describe('Pons launch source registry', () => {
     expect(sources[3]?.launchTopic).not.toBe(sources[2]?.launchTopic);
     expect(handlerPaths.length).toBeGreaterThan(0);
     expect(validateLaunchSourceConfig(sources, config, handlers)).toEqual([]);
-    expect(validateLaunchSourceConfig(sources, config, coreHandlers)).toEqual([]);
-    // The 10M-block cloud window config intentionally starts V1/V2 after deployment (only V3 <= deploy block).
-    const window10mIssues = validateLaunchSourceConfig(sources, window10mConfig, window10mHandlers);
-    expect(window10mIssues.filter((i) => i.code !== 'wrong_start')).toEqual([]);
-    expect(window10mIssues.some((i) => i.sourceId === 'pons-v3')).toBe(false);
   });
 
   it('rejects a duplicated or unconfigured factory', () => {

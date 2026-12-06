@@ -8,8 +8,18 @@ import { parseRawBigInt } from '../market/price.js';
 
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) throw new Error('DATABASE_URL is required');
-const concurrency = Math.max(1, Math.min(12, Number(process.env.CANDLE_BACKFILL_CONCURRENCY ?? 6)));
+const rawConcurrency = Number(process.env.CANDLE_BACKFILL_CONCURRENCY ?? 6);
+const concurrency = Number.isFinite(rawConcurrency) ? Math.max(1, Math.min(12, Math.trunc(rawConcurrency))) : 6;
 const pool = new Pool({ connectionString: databaseUrl, max: concurrency + 2 });
+
+const MAX_DEADLOCK_RETRIES = 4;
+function isPgDeadlock(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const record = error as { code?: unknown; cause?: unknown };
+  if (record.code === '40P01') return true;
+  if (record.cause && typeof record.cause === 'object' && (record.cause as { code?: unknown }).code === '40P01') return true;
+  return false;
+}
 
 type Row = Record<string, unknown>;
 
@@ -30,7 +40,7 @@ function asTrade(row: Row): Trade {
 
 const INSERT_CHUNK = 500;
 
-async function backfillOneLaunch(chainId: number, tokenAddress: string, quoteAssetAddress: string): Promise<number> {
+async function backfillOneLaunchOnce(chainId: number, tokenAddress: string, quoteAssetAddress: string): Promise<number> {
   const client = await pool.connect();
   let releaseError: Error | undefined;
   try {
@@ -129,6 +139,17 @@ async function backfillOneLaunch(chainId: number, tokenAddress: string, quoteAss
     throw error;
   } finally {
     client.release(releaseError);
+  }
+}
+
+async function backfillOneLaunch(chainId: number, tokenAddress: string, quoteAssetAddress: string): Promise<number> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await backfillOneLaunchOnce(chainId, tokenAddress, quoteAssetAddress);
+    } catch (error) {
+      if (!isPgDeadlock(error) || attempt >= MAX_DEADLOCK_RETRIES) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 50 * 2 ** attempt + Math.floor(Math.random() * 50)));
+    }
   }
 }
 

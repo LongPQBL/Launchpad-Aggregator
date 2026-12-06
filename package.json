@@ -4,6 +4,11 @@
   "workspaces": ["be", "fe"],
   "engines": { "node": ">=24" },
   "scripts": {
+    "up": "bash scripts/stack-up.sh",
+    "down": "bash scripts/stack-down.sh",
+    "status": "bash scripts/stack-status.sh",
+    "db:snapshot": "bash scripts/db-snapshot.sh",
+    "db:restore": "bash scripts/db-restore.sh",
     "test": "npm run test --workspaces --if-present",
     "lint": "npm run lint --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present",

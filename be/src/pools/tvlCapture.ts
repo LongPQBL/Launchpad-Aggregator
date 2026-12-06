@@ -5,6 +5,10 @@ import { isDirectOracleFeed } from '../market/quotePricing/derivedReference.js';
 import { resolveVerifiedFeed } from '../market/quotePricing/feedRegistry.js';
 import { getLaunchpadV4Hooks } from '../launchpads/registry.js';
 import { calculateTvlUsd } from '../market/tvlValue.js';
+import { readUsdPrice, type UsdPriceClient } from '../market/usdPricing.js';
+import { readPoolAmounts, type PoolAmounts } from './poolAmounts.js';
+import { assetDecimals } from './stats.js';
+import { insertTvlSnapshot, pruneTvlSnapshots } from './tvlSnapshots.js';
 
 /** True when a pool uses an official Pons V2 or V3 hook on `chainId` (whose single-sided launch liquidity is factory-initialized). */
 export function isPonsPoolHook(hooks: string | null | undefined, chainId: number = DEFAULT_CHAIN_ID): boolean {
@@ -24,10 +28,6 @@ export async function isOfficialLaunchPool(pool: Pool, chainId: number, poolId: 
 
 /** Max implied unverified-token-to-quote ratio for arbitrary non-Pons pools without a dual USD feed. */
 export const UNVERIFIED_TOKEN_TVL_CAP_MULTIPLE = 10n;
-import { readUsdPrice, type UsdPriceClient } from '../market/usdPricing.js';
-import { readPoolAmounts, type PoolAmounts } from './poolAmounts.js';
-import { assetDecimals } from './stats.js';
-import { insertTvlSnapshot, pruneTvlSnapshots } from './tvlSnapshots.js';
 
 export const MIN_RETENTION_HOURS = 26;
 const MIN_INTERVAL_SECONDS = 60;

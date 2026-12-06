@@ -59,16 +59,14 @@ function pairLabel(pool: PoolSummary, displayedToken?: PoolListDisplayedToken): 
     displayedToken && side(address) === side(displayedToken.address) ? displayedToken.symbol : (symbol ?? short(address));
   return `${label(pool.currency0, pool.currency0Symbol)} / ${label(pool.currency1, pool.currency1Symbol)}`;
 }
-// Mirrors LaunchRowsSkeleton in launches/launch-list.tsx: pulsing placeholder rows in the table's own layout.
-// Mirrors LaunchRowsSkeleton in launches/launch-list.tsx: pulsing placeholder rows in the table's own layout, each bar
-// spanning its column.
+// Mirrors LaunchRowsSkeleton in launches/launch-list.tsx: pulsing placeholder rows matching mobile card and desktop table chrome.
 const POOL_SKELETON_NUMERIC_CELLS = 5;
 
 function PoolRowsSkeleton({ count }: { count: number }) {
   return Array.from({ length: count }, (_, index) => (
-    <div key={index} role="row" aria-hidden="true" data-testid="pool-skeleton-row" className="rounded-lg p-3 md:table-row md:h-[60px] md:rounded-none md:p-0">
-      <div role="cell" className="md:table-cell md:px-4 md:py-0 md:align-middle"><span className="block h-4 w-4 animate-pulse rounded bg-muted" /></div>
-      <div role="cell" className="md:table-cell md:px-4 md:py-0 md:align-middle">
+    <div key={index} role="row" aria-hidden="true" data-testid="pool-skeleton-row" className="grid grid-cols-3 gap-x-3 gap-y-2.5 rounded-xl border border-border bg-card p-3.5 md:table-row md:h-[60px] md:rounded-none md:border-0 md:bg-transparent md:p-0">
+      <div role="cell" className="hidden md:table-cell md:px-4 md:py-0 md:align-middle"><span className="block h-4 w-4 animate-pulse rounded bg-muted" /></div>
+      <div role="cell" className="col-span-3 md:col-span-1 md:table-cell md:px-4 md:py-0 md:align-middle">
         <span className="flex items-center gap-3">
           <span className="h-9 w-9 shrink-0 animate-pulse rounded-full bg-muted" />
           <span className="flex flex-col gap-1.5">
@@ -79,7 +77,7 @@ function PoolRowsSkeleton({ count }: { count: number }) {
       </div>
       {Array.from({ length: POOL_SKELETON_NUMERIC_CELLS }, (_, cell) => (
         <div key={cell} role="cell" className="md:table-cell md:px-4 md:py-0 md:text-right md:align-middle">
-          <span className={`ml-auto block h-4 max-w-full animate-pulse rounded bg-muted ${['w-14', 'w-14', 'w-14', 'w-10', 'w-8'][cell]}`} />
+          <span className={`block h-4 max-w-full animate-pulse rounded bg-muted md:ml-auto ${['w-14', 'w-14', 'w-14', 'w-10', 'w-8'][cell]}`} />
         </div>
       ))}
     </div>

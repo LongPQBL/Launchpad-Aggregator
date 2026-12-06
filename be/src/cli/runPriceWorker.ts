@@ -12,12 +12,12 @@ import { assetDecimals } from '../pools/stats.js';
 // feed from the stock's own price (stock-reference, see market/quotePricing/stockReference.ts). One pass every PRICE_WORKER_INTERVAL_SECONDS (default 30).
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) throw new Error('DATABASE_URL is required');
-const intervalSeconds = Number(process.env.PRICE_WORKER_INTERVAL_SECONDS ?? 30);
-if (!Number.isFinite(intervalSeconds) || intervalSeconds < 5) throw new Error('PRICE_WORKER_INTERVAL_SECONDS must be a number of at least 5');
+const intervalSeconds = Number(process.env.PRICE_WORKER_INTERVAL_SECONDS ?? 15);
+if (!Number.isSafeInteger(intervalSeconds) || intervalSeconds < 5) throw new Error('PRICE_WORKER_INTERVAL_SECONDS must be an integer >= 5');
 const stockIntervalSeconds = Number(process.env.STOCK_REF_INTERVAL_SECONDS ?? 120);
-if (!Number.isFinite(stockIntervalSeconds) || stockIntervalSeconds < 10) throw new Error('STOCK_REF_INTERVAL_SECONDS must be a number of at least 10');
+if (!Number.isSafeInteger(stockIntervalSeconds) || stockIntervalSeconds < 10) throw new Error('STOCK_REF_INTERVAL_SECONDS must be an integer >= 10');
 const derivedIntervalSeconds = Number(process.env.DERIVED_REF_INTERVAL_SECONDS ?? 60);
-if (!Number.isFinite(derivedIntervalSeconds) || derivedIntervalSeconds < 10) throw new Error('DERIVED_REF_INTERVAL_SECONDS must be a number of at least 10');
+if (!Number.isSafeInteger(derivedIntervalSeconds) || derivedIntervalSeconds < 10) throw new Error('DERIVED_REF_INTERVAL_SECONDS must be an integer >= 10');
 const stockIntervalMs = stockIntervalSeconds * 1000;
 const derivedIntervalMs = derivedIntervalSeconds * 1000;
 const pool = new Pool({ connectionString: databaseUrl, max: 2, keepAlive: true });

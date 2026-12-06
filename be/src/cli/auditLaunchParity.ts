@@ -3,7 +3,7 @@ import { toHex } from 'viem';
 import { Pool } from 'pg';
 import { createRobinhoodPublicClient } from '../chains/robinhood.js';
 import { getPonsFactorySources } from '../launchpads/pons/sourceRegistry.js';
-import { validateLaunchSourceConfig } from '../coverage/sourceRegistryCheck.js';
+import { configuredFactoryHandlerPaths, validateLaunchSourceConfig } from '../coverage/sourceRegistryCheck.js';
 import { parseAuditRangeArgs, readLaunchEvidence, validateAuditFence, type LaunchLogFilter } from '../coverage/readLaunchEvidence.js';
 import { compareLaunchRange, readAppLaunchRange, readEnvioLaunchRange, repairLayers } from '../coverage/launchParity.js';
 import { saveParityReport } from '../coverage/parityStore.js';
@@ -14,7 +14,9 @@ const args = parseAuditRangeArgs(process.argv.slice(2));
 const source = getPonsFactorySources().find((item) => item.id === args.sourceId);
 if (!source) throw new Error(`Unknown launch source: ${args.sourceId}`);
 const config = await readFile(new URL('../../../envio/config.yaml', import.meta.url), 'utf8');
-const handlers = await readFile(new URL('../../../envio/src/EventHandlers.ts', import.meta.url), 'utf8');
+const handlerPaths = configuredFactoryHandlerPaths(config);
+const handlers = (await Promise.all(handlerPaths.map((relativePath) =>
+  readFile(new URL(`../../../envio/${relativePath}`, import.meta.url), 'utf8')))).join('\n');
 const issues = validateLaunchSourceConfig(getPonsFactorySources(), config, handlers);
 if (issues.length) throw new Error(`Envio source configuration differs from registry: ${JSON.stringify(issues)}`);
 

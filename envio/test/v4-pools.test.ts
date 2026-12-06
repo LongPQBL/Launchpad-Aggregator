@@ -30,8 +30,8 @@ describe('UniswapV4PoolManager pool source handlers', () => {
         hooks, sqrtPriceX96: 2n ** 96n, tick: 0n } }] } } });
     expect((await indexer.RawV4Initialize.getAll())[0].poolId).toBe(relevantPoolId);
 
-    await indexer.process({ chains: { 4663: { simulate: [{ contract: 'UniswapV4PoolManager', event: 'V4Swap',
-      srcAddress: poolManager, block: { number: 8600803 }, transaction: { from: trader },
+    await indexer.process({ chains: { 4663: { simulate: [{ contract: 'UniswapV4PoolManagerRealtime', event: 'V4Swap',
+      srcAddress: poolManager, block: { number: 121_560_003 }, transaction: { from: trader },
       params: { id: relevantPoolId, sender: trader, amount0: 1n, amount1: -1n,
         sqrtPriceX96: 2n ** 96n, liquidity: 1n, tick: 0n, fee: 3000n } }] } } });
     expect((await indexer.RawV4Swap.getAll())[0].txFrom).toBe(trader.toLowerCase());
@@ -45,8 +45,8 @@ describe('UniswapV4PoolManager pool source handlers', () => {
         hooks, sqrtPriceX96: 2n ** 96n, tick: 0n } }] } } });
     expect(await indexer.RawV4Initialize.getAll()).toHaveLength(0);
 
-    await indexer.process({ chains: { 4663: { simulate: [{ contract: 'UniswapV4PoolManager', event: 'V4Swap',
-      srcAddress: poolManager, block: { number: 8600803 }, transaction: { from: trader },
+    await indexer.process({ chains: { 4663: { simulate: [{ contract: 'UniswapV4PoolManagerRealtime', event: 'V4Swap',
+      srcAddress: poolManager, block: { number: 121_560_003 }, transaction: { from: trader },
       params: { id: otherPoolId, sender: trader, amount0: 1n, amount1: -1n,
         sqrtPriceX96: 2n ** 96n, liquidity: 1n, tick: 0n, fee: 3000n } }] } } });
     expect(await indexer.RawV4Swap.getAll()).toHaveLength(0);
