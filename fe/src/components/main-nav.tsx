@@ -19,8 +19,8 @@ export function MainNav() {
       {LINKS.map(({ href, label }) => {
         const active = pathname === href || pathname.startsWith(`${href}/`);
         return (
-          <Link key={href} href={href} aria-current={active ? 'page' : undefined}
-            className={cn('transition-colors', active ? 'text-brand-text' : 'text-foreground/70 hover:text-foreground')}>
+          <Link key={href} href={href} prefetch={false} aria-current={active ? 'page' : undefined}
+            className={cn('transition-[color,transform] duration-150 motion-safe:active:scale-[0.985]', active ? 'text-brand-text' : 'text-foreground/70 hover:text-foreground')}>
             {label}
           </Link>
         );

@@ -107,6 +107,15 @@ describe('refreshDueLaunchVolumes', () => {
       await new Promise((resolve) => setTimeout(resolve, 200));
       expect(received.map((payload) => JSON.parse(payload)))
         .toContainEqual({ type: 'launch.changed', chainId, tokenAddress: token });
+
+      // Re-running a scheduled check that computes the exact same score must not flood SSE with unchanged notifications.
+      received.length = 0;
+      await pool.query(`INSERT INTO launch_volume24h_jobs (chain_id, token_address, revision, due_at)
+        VALUES ($1, $2, 99, $3) ON CONFLICT (chain_id, token_address) DO UPDATE SET due_at = EXCLUDED.due_at`,
+      [chainId, token, new Date(now.getTime() - 1_000)]);
+      await refreshDueLaunchVolumes(pool, now, 10, headAtCompletion);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(received).toEqual([]);
     } finally {
       await listener.query('UNLISTEN launchpad_events');
       await listener.end();

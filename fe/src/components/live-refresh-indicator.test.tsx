@@ -4,7 +4,8 @@ import { LAUNCH_CHANGED_EVENT, POOL_CHANGED_EVENT, TRADE_CREATED_EVENT } from '@
 import { launchResourceKey } from '@/hooks/resource-keys';
 import { LiveRefreshIndicator } from './live-refresh-indicator';
 
-vi.mock('next/navigation', () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
+const refreshMock = vi.fn();
+vi.mock('next/navigation', () => ({ useRouter: () => ({ refresh: refreshMock }) }));
 
 type Listener = (event: { data: string }) => void;
 class MockEventSource {
@@ -24,7 +25,7 @@ class MockEventSource {
   }
 }
 
-beforeEach(() => { MockEventSource.instances = []; vi.stubGlobal('EventSource', MockEventSource); });
+beforeEach(() => { MockEventSource.instances = []; refreshMock.mockClear(); vi.stubGlobal('EventSource', MockEventSource); });
 afterEach(() => { vi.unstubAllGlobals(); });
 
 describe('LiveRefreshIndicator', () => {
@@ -65,5 +66,27 @@ describe('LiveRefreshIndicator', () => {
     expect(launch).toHaveBeenCalledWith({ chainId: 4663, tokenAddress: token });
     expect(poolChanged).toHaveBeenCalledWith({ chainId: 4663, poolId, poolTokens: [token] });
     expect(trade).not.toHaveBeenCalled();
+  });
+
+  it('skips router.refresh on per-item SSE events when skipRouterRefresh is set, while still dispatching window events and coverage refreshes', () => {
+    vi.useFakeTimers();
+    try {
+      const launch = vi.fn();
+      window.addEventListener(LAUNCH_CHANGED_EVENT, (event) => launch((event as CustomEvent).detail));
+      render(<LiveRefreshIndicator resourceKeys={['chain:4663']} skipRouterRefresh />);
+      act(() => {
+        MockEventSource.instances[0]!.dispatch('launch.changed', { chainId: 4663, tokenAddress: token });
+        vi.advanceTimersByTime(500);
+      });
+      expect(launch).toHaveBeenCalledWith({ chainId: 4663, tokenAddress: token });
+      expect(refreshMock).not.toHaveBeenCalled();
+      act(() => {
+        MockEventSource.instances[0]!.dispatch('coverage.changed', { chainId: 4663 });
+        vi.advanceTimersByTime(500);
+      });
+      expect(refreshMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

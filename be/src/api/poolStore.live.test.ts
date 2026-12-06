@@ -85,4 +85,26 @@ describe('pool creation time reads', () => {
     expect(readPoolStats).toHaveBeenCalledTimes(24);
     expect(maximum).toBeLessThanOrEqual(10);
   });
+
+  it('caches first-page listPools reads when an event bus is wired and invalidates immediately on pool.changed', async () => {
+    readPoolStats.mockClear();
+    const events = new ApiEventBus();
+    const row = { chain_id: 4663, protocol: 'uniswap_v4', pool_id: V4_ID, currency0: '0x0000000000000000000000000000000000000000',
+      currency1: '0x3333333333333333333333333333333333333333', fee: 3000, tick_spacing: 60,
+      hooks: '0x0000000000000000000000000000000000000000', block_number: '100', log_index: 0, pons_designated: false,
+      launch_token_address: null, sort_tvl_usd: '100' };
+    let listQueries = 0;
+    const db = { query: async (sql: string) => {
+      if (sql.includes('SELECT DISTINCT a.protocol')) return { rows: [{ protocol: 'uniswap_v4' }] };
+      if (sql.includes('FROM pool_catalog p')) { listQueries += 1; return { rows: [row] }; }
+      return { rows: [] };
+    } } as never;
+    const store = createPoolApiStore(db, rpcClient, undefined, events);
+    await store.listPools({ limit: 50 });
+    await store.listPools({ limit: 50 });
+    expect(listQueries).toBe(1);
+    events.publish({ type: 'pool.changed', chainId: 4663, poolId: V4_ID, poolTokens: [row.currency0, row.currency1] });
+    await store.listPools({ limit: 50 });
+    expect(listQueries).toBe(2);
+  });
 });

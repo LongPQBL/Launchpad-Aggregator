@@ -10,13 +10,15 @@ export interface TokenImageProps {
   logoUri: string | null;
   symbol: string;
   className?: string;
+  /** True only for above-the-fold hero detail logos so they load eagerly with high fetch priority. */
+  priority?: boolean;
 }
 
 // A failed/timed-out IPFS fetch must fall back to the placeholder, never a broken-image icon or an
 // infinite spinner — tracked with local state since onError only fires after the browser already
 // tried and failed to load the real image. Shared by TokenLogo (single token) and PoolLogo (two
 // tokens, clipped to halves) so both get the same fallback/SSR-race handling.
-export function TokenImage({ logoUri, symbol, className }: TokenImageProps) {
+export function TokenImage({ logoUri, symbol, className, priority = false }: TokenImageProps) {
   const [failed, setFailed] = useState(false);
   // Native ETH is not a token contract, so no API record carries its logo: use the bundled one.
   const resolved = logoUri === null && symbol === 'ETH' ? '/images/tokens/eth.svg' : resolveLogoUrl(logoUri);
@@ -35,7 +37,9 @@ export function TokenImage({ logoUri, symbol, className }: TokenImageProps) {
       alt="Token logo"
       // Logo URLs are chosen by whoever launched the token; never tell their server which page the visitor is on.
       referrerPolicy="no-referrer"
-      loading="lazy"
+      decoding="async"
+      loading={priority ? undefined : 'lazy'}
+      fetchPriority={priority ? 'high' : undefined}
       className={cn('object-cover', className)}
       onError={() => setFailed(true)}
       // The server-rendered <img> can start loading from the raw HTML stream before React
@@ -65,7 +69,7 @@ export function TokenLogo({ logoUri, symbol, chainId, size = 'default' }: TokenL
 
   return (
     <span className={`relative inline-flex ${logoSize} shrink-0`}>
-      <TokenImage logoUri={logoUri} symbol={symbol} className={`${logoSize} rounded-full`} />
+      <TokenImage logoUri={logoUri} symbol={symbol} className={`${logoSize} rounded-full`} priority={size === 'detail'} />
       {badgeIcon && chainId !== undefined && (
         <Image
           src={badgeIcon}

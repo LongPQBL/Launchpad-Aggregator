@@ -14,5 +14,5 @@ export default async function PoolsPage({ searchParams }: Props) {
   let page: PoolPage | null = null;
   try { page = await getPools({ cursor, chainId }); } catch { /* show retry state */ }
   const resourceKeys = [...new Set([...(page?.items.map((pool) => pool.chainId) ?? []), ...(chainId === undefined ? ROADMAP_CHAIN_IDS : [chainId])])].map(chainResourceKey);
-  return <>{page && <LiveRefreshIndicator resourceKeys={resourceKeys} />}<PoolList page={page} error={!page} /></>;
+  return <>{page && <LiveRefreshIndicator resourceKeys={resourceKeys} skipRouterRefresh />}<PoolList page={page} error={!page} /></>;
 }

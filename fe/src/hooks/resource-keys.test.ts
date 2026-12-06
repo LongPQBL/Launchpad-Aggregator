@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { chainResourceKey, launchResourceKey, matchesResourceKeys } from './resource-keys';
+import { chainResourceKey, launchResourceKey, matchesResourceKeys, poolResourceKey } from './resource-keys';
 
 describe('resource keys', () => {
-  it('builds distinct keys for a chain and for a specific launch on that chain', () => {
+  it('builds distinct keys for a chain, launch, and specific pool on that chain', () => {
     expect(chainResourceKey(4663)).toBe('chain:4663');
     expect(launchResourceKey(4663, '0xABC')).toBe('launch:4663:0xabc');
+    expect(poolResourceKey(4663, '0xDEF')).toBe('pool:4663:0xdef');
     expect(chainResourceKey(4663)).not.toBe(launchResourceKey(4663, '0xabc'));
   });
 });
@@ -39,5 +40,13 @@ describe('matchesResourceKeys', () => {
     const otherChainEvent = { chainId: 1, tokenAddress: '0xabc' };
 
     expect(matchesResourceKeys(otherChainEvent, [launchResourceKey(4663, '0xabc')])).toBe(false);
+  });
+
+  it('scopes pool-level subscribers to their own pool swaps and chain-wide coverage events only', () => {
+    const poolKey = poolResourceKey(4663, '0xpool1');
+    expect(matchesResourceKeys({ chainId: 4663, poolId: '0xPOOL1', poolTokens: ['0xa', '0xb'] }, [poolKey])).toBe(true);
+    expect(matchesResourceKeys({ chainId: 4663, poolId: '0xpool2', poolTokens: ['0xa', '0xb'] }, [poolKey])).toBe(false);
+    expect(matchesResourceKeys({ chainId: 4663, tokenAddress: '0xa' }, [poolKey])).toBe(false);
+    expect(matchesResourceKeys({ chainId: 4663 }, [poolKey])).toBe(true);
   });
 });

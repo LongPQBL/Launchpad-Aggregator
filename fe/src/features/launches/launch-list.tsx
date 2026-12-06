@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { launchColumnWidth } from './launch-columns';
 import { ChainFilter, ChevronIcon, SelectedCheck, SelectionIcons, toggleValue } from '@/components/chain-filter';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
@@ -408,7 +409,7 @@ export function LaunchList({ page, sources, error, rankingUnavailable = false, c
               onClick={(event) => { event.preventDefault(); void refreshFilters({ ...current, tab: value, sort: defaultSort(value), direction: defaultDirection(defaultSort(value)) }); }}
               aria-current={activeTab === value ? 'page' : undefined}
               className={cn(
-                'rounded-md px-3 py-1 text-sm transition-colors',
+                'rounded-md px-3 py-1 text-sm transition-[color,background-color,transform] duration-150 motion-safe:active:scale-[0.985]',
                 activeTab === value
                   ? 'bg-foreground/10 text-foreground hover:bg-foreground/15 dark:bg-white/10 dark:text-white dark:hover:bg-white/15'
                   : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground',
@@ -458,13 +459,15 @@ export function LaunchList({ page, sources, error, rankingUnavailable = false, c
                 key={`${launch.chainId}-${launch.tokenAddress}`}
                 role="row"
                 className={cn(
-                  'group relative cursor-pointer rounded-lg border border-border bg-card p-3',
-                  'md:table-row md:rounded-none md:border-0 md:border-b md:border-border md:bg-transparent md:p-0 md:transition-colors md:hover:bg-muted/60',
+                  'group relative cursor-pointer rounded-lg border border-border bg-card p-3 transition-colors duration-100',
+                  'md:table-row md:rounded-none md:border-0 md:border-b md:border-border md:bg-transparent md:p-0 md:hover:bg-muted/60',
+                  index >= 12 && 'deferred-card-row',
                 )}
               >
                 <div role="cell" className="pointer-events-none text-foreground md:table-cell md:p-2 md:align-middle lg:p-4">
-                  <a
+                  <Link
                     href={launchHref(launch.chainId, launch.tokenAddress)}
+                    prefetch={false}
                     aria-label={`View ${launch.name ?? launch.tokenAddress} details`}
                     className="pointer-events-auto absolute inset-0 z-0 rounded-sm focus-visible:z-30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
                   />

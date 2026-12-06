@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { matchesResourceKeys, type SseEventPayload } from './resource-keys';
 
 export type { SseEventPayload };
-export { chainResourceKey, launchResourceKey } from './resource-keys';
+export { chainResourceKey, launchResourceKey, poolResourceKey } from './resource-keys';
 
 export type LiveStatus = 'connecting' | 'live' | 'polling';
 
@@ -29,6 +29,10 @@ export type SseEventType = (typeof SSE_EVENT_TYPES)[number];
 
 export interface UseLiveRefreshOptions {
   retryWhilePending?: boolean;
+  /** Skip calling `refresh()` on per-item SSE events (trade.created, launch.changed, pool.changed)
+   * when client components on this route already update in place via `onEvent` + `useLiveFirstPage`.
+   * Coverage changes, outage reconnects, and the periodic recovery timer still trigger `refresh()`. */
+  skipEventRefresh?: boolean;
   // Called once per matching event as it arrives, ahead of the coalesced refetch, so a component can
   // apply a cheap partial update (e.g. fetch just the newest transactions) instead of waiting for a
   // full page refresh.
@@ -40,10 +44,12 @@ export function useLiveRefresh(resourceKeys: readonly string[], refresh: () => v
   const refreshRef = useRef(refresh);
   const resourceKeysRef = useRef(resourceKeys);
   const onEventRef = useRef(options?.onEvent);
+  const skipEventRefreshRef = useRef(options?.skipEventRefresh ?? false);
   useEffect(() => {
     refreshRef.current = refresh;
     resourceKeysRef.current = resourceKeys;
     onEventRef.current = options?.onEvent;
+    skipEventRefreshRef.current = options?.skipEventRefresh ?? false;
   });
   const key = resourceKeys.join(',');
   const retryWhilePending = options?.retryWhilePending ?? false;
@@ -113,7 +119,9 @@ export function useLiveRefresh(resourceKeys: readonly string[], refresh: () => v
       }
       if (!matchesResourceKeys(payload, resourceKeysRef.current)) return;
       onEventRef.current?.(type, payload);
-      scheduleRefresh();
+      if (!skipEventRefreshRef.current || type === 'coverage.changed') {
+        scheduleRefresh();
+      }
     };
 
     for (const type of SSE_EVENT_TYPES) source.addEventListener(type, onSseEvent(type));

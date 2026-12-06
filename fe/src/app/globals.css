@@ -117,6 +117,24 @@ a.chart-interval-tab[aria-current='page'] {
   .digit-roll-up, .digit-roll-down { animation: none; }
 }
 
+/* Defer layout/paint of below-the-fold mobile list cards without disturbing desktop CSS table-row layout. */
+@media (max-width: 767px) {
+  .deferred-card-row {
+    content-visibility: auto;
+    contain-intrinsic-size: auto none auto 266px;
+  }
+  @supports not (content-visibility: auto) {
+    .deferred-card-row {
+      contain: layout style paint;
+    }
+  }
+}
+
+html {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-border) transparent;
+}
+
 @layer base {
   th, b, strong {
     font-weight: 500;

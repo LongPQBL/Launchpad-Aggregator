@@ -29,7 +29,7 @@ export default async function TransactionsPage({ searchParams }: TransactionsPag
 
   return (
     <>
-      {page && <LiveRefreshIndicator resourceKeys={indexedChainIds.map(chainResourceKey)} />}
+      {page && <LiveRefreshIndicator resourceKeys={indexedChainIds.map(chainResourceKey)} skipRouterRefresh />}
       <div className="space-y-4">
         {page
           ? <GlobalTransactionList heading="Transactions" transactions={page.items} nextCursor={page.nextCursor} chainIds={chainIds} selectedChainIds={selectedChainIds} />

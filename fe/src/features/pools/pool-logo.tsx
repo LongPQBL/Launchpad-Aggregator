@@ -31,10 +31,10 @@ export function PoolLogo({ token0, token1, chainId, size = 'default' }: PoolLogo
   return (
     <span className={`relative inline-flex shrink-0 ${logoStack}`}>
       <span className={`absolute ${secondLogoOffset} top-0 ${circle} overflow-hidden rounded-full bg-card`}>
-        <TokenImage logoUri={token1.logoUri} symbol={token1.symbol} className={circle} />
+        <TokenImage logoUri={token1.logoUri} symbol={token1.symbol} className={circle} priority={detail} />
       </span>
       <span className={`absolute left-0 top-0 ${circle} overflow-hidden rounded-full bg-card`}>
-        <TokenImage logoUri={token0.logoUri} symbol={token0.symbol} className={circle} />
+        <TokenImage logoUri={token0.logoUri} symbol={token0.symbol} className={circle} priority={detail} />
       </span>
       {badgeIcon && chainId !== undefined && (
         <Image

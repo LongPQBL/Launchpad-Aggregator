@@ -187,21 +187,34 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
     inFlightBlockTimes.set(cacheKey, load);
     return load;
   }
-  async function supportedProtocols(chainId?: number): Promise<PoolKey['protocol'][]> {
+  const readSupportedProtocols = async (chainId?: number): Promise<PoolKey['protocol'][]> => {
     const result = await pool.query(`SELECT DISTINCT a.protocol FROM pool_source_audits a
       WHERE a.status='complete' AND ($1::integer IS NULL OR a.chain_id=$1)`, [chainId ?? null]);
     const additional = result.rows.map((row) => String(row.protocol)).filter((value): value is 'uniswap_v3' | 'uniswap_v2' =>
       value === 'uniswap_v3' || value === 'uniswap_v2');
     return ['uniswap_v4', ...additional];
+  };
+  const supportedProtocolsMemo = events
+    ? ttlMemo((_key: string, chainId?: number) => readSupportedProtocols(chainId), 15_000)
+    : null;
+  function supportedProtocols(chainId?: number): Promise<PoolKey['protocol'][]> {
+    return supportedProtocolsMemo ? supportedProtocolsMemo(chainId === undefined ? 'all' : String(chainId), chainId) : readSupportedProtocols(chainId);
   }
-  const volume30d = ttlMemo(async (cacheKey: string, arg?: { key: PoolKey; createdBlock: string; createdTimestamp: number | null }): Promise<string | null> => {
+  const volume30d = swrMemo(async (_cacheKey: string, arg?: { key: PoolKey; createdBlock: string; createdTimestamp: number | null }): Promise<string | null> => {
     if (!arg) return null;
     const { key } = arg;
     try {
       return await readPoolRollingVolume(pool, key, { seconds: 30 * 86_400, end: Math.floor(Date.now() / 1000), rpcClient: clientFor(key.chainId),
         createdTimestamp: arg.createdTimestamp });
     } catch { return null; }
-  }, 10_000);
+  }, 30_000, 300_000);
+  // First-page pool list cache (both global /v1/pools and per-token /v1/launches/:chain/:token/pools) when backed by an event bus:
+  // shares concurrent/recent reads and drops matching entries immediately on pool.changed / coverage.changed.
+  const POOL_LIST_CACHE_TTL_MS = 5_000;
+  const MAX_POOL_LIST_CACHE_ENTRIES = 64;
+  const poolListCache = events
+    ? new Map<string, { at: number; chainId?: number; tokenAddress?: string; value: Promise<PoolPage> }>()
+    : null;
   // Per-pool statistics cost about seven queries plus RPC reads each (a list of 50 pools: ~2.5 s), and a list or a live refresh asks for the same pools
   // again and again: fresh for 10 s, then served at once for up to 5 minutes while one background refresh recomputes them.
   const lastGoodPoolTvl = new Map<string, { tvlUsd: string; computedAt: number }>();
@@ -219,7 +232,22 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
   // A swap in a pool changes its figures: drop its cached statistics so the refetch the swap triggers in the browser sees them,
   // at most once a second per pool (a busy pool is not recomputed on every swap).
   events?.subscribe((event) => {
-    if (event.type !== 'pool.changed' || !event.poolId) return;
+    if (event.type === 'coverage.changed') {
+      supportedProtocolsMemo?.invalidate(() => true, 0);
+      poolListCache?.clear();
+      return;
+    }
+    if (event.type !== 'pool.changed') return;
+    if (poolListCache) {
+      const tokens = event.poolTokens?.length ? new Set(event.poolTokens.map((t) => t.toLowerCase())) : null;
+      for (const [key, entry] of poolListCache) {
+        if (entry.chainId !== undefined && entry.chainId !== event.chainId) continue;
+        if (entry.tokenAddress === undefined || tokens === null || tokens.has(entry.tokenAddress)) {
+          poolListCache.delete(key);
+        }
+      }
+    }
+    if (!event.poolId) return;
     const marker = `:${event.poolId.toLowerCase()}:`;
     // Its history charts too (the sync's announcement and the candle worker's, which arrives once the buckets are rebuilt).
     // Liquidity and depth are read from the chain at the latest block, so a swap moves the price they show: drop the cached read (at most once a second).
@@ -270,8 +298,7 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
       WHERE s.chain_id=p.chain_id AND s.protocol=p.protocol AND s.pool_id=p.pool_id AND s.tvl_usd IS NOT NULL
       ORDER BY s.block_number DESC LIMIT 1
     ) latest_tvl ON true`;
-  return {
-    async listPools(query) {
+  async function computeListPools(query: PoolListQuery): Promise<PoolPage> {
       if (!Number.isSafeInteger(query.limit) || query.limit < 1 || query.limit > 100) throw new Error('Invalid pool limit');
       const supported = await supportedProtocols(query.chainId);
       if (query.protocol && !supported.includes(query.protocol)) throw new Error('Unsupported pool protocol');
@@ -279,12 +306,13 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
       const args: unknown[] = [query.chainId ?? null, query.tokenAddress ?? null, query.protocol ?? null];
       if (cursor) args.push(cursor.tvl, cursor.block.toString(), cursor.log, cursor.chain, cursor.protocol, cursor.poolId);
       args.push(query.limit + 1);
-      const inWindowSql = onlyInWindowEntities()
-        ? 'AND p.block_number >= COALESCE((SELECT ecp.indexed_from_block FROM envio_chain_progress ecp WHERE ecp.chain_id=p.chain_id), 0)'
-        : '';
+      const inWindow = onlyInWindowEntities();
+      const inWindowJoinSql = inWindow ? 'LEFT JOIN envio_chain_progress ecp ON ecp.chain_id=p.chain_id' : '';
+      const inWindowWhereSql = inWindow ? 'AND p.block_number >= COALESCE(ecp.indexed_from_block, 0)' : '';
       const result = await pool.query(`${select}
+        ${inWindowJoinSql}
         WHERE p.verified=true AND ${supportedSourceSql} AND ($1::integer IS NULL OR p.chain_id=$1)
-        ${inWindowSql}
+        ${inWindowWhereSql}
         AND ($2::text IS NULL OR EXISTS (SELECT 1 FROM pool_members m WHERE m.chain_id=p.chain_id
           AND m.protocol=p.protocol AND m.pool_id=p.pool_id AND m.token_address=$2))
         AND ($3::text IS NULL OR p.protocol=$3)
@@ -301,6 +329,29 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
       const items = await mapWithConcurrency(visible, POOL_SUMMARY_CONCURRENCY, (row) => toSummary(row, query.tokenAddress));
       return { items, nextCursor: rows.length > query.limit && visible.length > 0 ? encodeCursor(visible.at(-1)!) : null,
         supportedProtocols: supported };
+  }
+  return {
+    listPools(query) {
+      if (!poolListCache || query.cursor) return computeListPools(query);
+      const normalizedToken = query.tokenAddress?.toLowerCase();
+      const cacheKey = JSON.stringify([
+        query.limit,
+        query.chainId ?? null,
+        normalizedToken ?? null,
+        query.protocol ?? null,
+        Boolean(query.excludeOfficial),
+        Boolean(query.hideHighFee),
+      ]);
+      const hit = poolListCache.get(cacheKey);
+      if (hit && Date.now() - hit.at < POOL_LIST_CACHE_TTL_MS) return hit.value;
+      const value = computeListPools(query);
+      if (poolListCache.size >= MAX_POOL_LIST_CACHE_ENTRIES) {
+        const oldest = poolListCache.keys().next().value;
+        if (oldest !== undefined) poolListCache.delete(oldest);
+      }
+      poolListCache.set(cacheKey, { at: Date.now(), chainId: query.chainId, tokenAddress: normalizedToken, value });
+      value.catch(() => { if (poolListCache.get(cacheKey)?.value === value) poolListCache.delete(cacheKey); });
+      return value;
     },
     async getPool(key, displayedToken) {
       const result = await pool.query(`${select} WHERE p.chain_id=$1 AND p.protocol=$2 AND p.pool_id=$3 AND p.verified=true

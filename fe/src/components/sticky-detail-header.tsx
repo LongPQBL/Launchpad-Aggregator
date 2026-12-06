@@ -5,21 +5,37 @@ import { cn } from '@/lib/utils';
 
 export function StickyDetailHeader({ children, className }: { children: ReactNode; className?: string }) {
   const headerRef = useRef<HTMLDivElement>(null);
+  const appHeaderHeightRef = useRef(60);
   const [compact, setCompact] = useState(false);
 
   useEffect(() => {
+    let rafId: number | null = null;
+    const readHeaderHeight = () => {
+      appHeaderHeightRef.current =
+        Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--app-header-height')) || 60;
+    };
     const updateCompactState = () => {
+      rafId = null;
       const top = headerRef.current?.getBoundingClientRect().top;
-      const headerHeight = Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--app-header-height')) || 60;
-      setCompact(top !== undefined && top <= headerHeight);
+      setCompact(top !== undefined && top <= appHeaderHeightRef.current);
+    };
+    const onScroll = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(updateCompactState);
+    };
+    const onResize = () => {
+      readHeaderHeight();
+      updateCompactState();
     };
 
+    readHeaderHeight();
     updateCompactState();
-    window.addEventListener('scroll', updateCompactState, { passive: true });
-    window.addEventListener('resize', updateCompactState);
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', onResize, { passive: true });
     return () => {
-      window.removeEventListener('scroll', updateCompactState);
-      window.removeEventListener('resize', updateCompactState);
+      window.removeEventListener('scroll', onScroll);
+      window.removeEventListener('resize', onResize);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
     };
   }, []);
 

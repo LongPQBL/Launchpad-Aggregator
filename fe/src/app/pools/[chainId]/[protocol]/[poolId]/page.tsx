@@ -3,7 +3,7 @@ import { getPoolCandles, getPoolDetail, getPoolHistory, getPoolTrades } from '@/
 import { parseChartRange } from '@/features/chart/ranges';
 import { PoolDetail } from '@/features/pools/pool-detail';
 import { LiveRefreshIndicator } from '@/components/live-refresh-indicator';
-import { chainResourceKey } from '@/hooks/resource-keys';
+import { poolResourceKey } from '@/hooks/resource-keys';
 
 interface Props {
   params: Promise<{ chainId: string; protocol: string; poolId: string }>;
@@ -39,5 +39,5 @@ export default async function PoolDetailPage({ params, searchParams }: Props) {
     sameDisplayed && speculativeCandles ? speculativeCandles : getPoolCandles(detail, chartRange).catch(() => null),
     sameDisplayed && speculativeHistory ? speculativeHistory : getPoolHistory(detail, chartRange).catch(() => null),
   ]);
-  return <><LiveRefreshIndicator resourceKeys={[chainResourceKey(chainId)]} /><PoolDetail pool={detail} trades={trades} candles={candles} history={history} chartRange={chartRange} liveTrades={!cursor} /></>;
+  return <><LiveRefreshIndicator resourceKeys={[poolResourceKey(chainId, poolId)]} /><PoolDetail pool={detail} trades={trades} candles={candles} history={history} chartRange={chartRange} liveTrades={!cursor} /></>;
 }

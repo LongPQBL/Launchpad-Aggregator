@@ -229,10 +229,10 @@ export function GlobalTransactionList({ transactions, nextCursor: initialCursor,
             const [soldAmount, receivedAmount] = row.side === 'buy' ? [row.quoteAmount, row.tokenAmount] : [row.tokenAmount, row.quoteAmount];
             const activity = row.activityKind ? formatActivityKind(row.activityKind) : null;
             const tokenPart = (side: typeof tokenSide & { address?: string }) => (side === tokenSide
-              ? <Link href={launchHref(row.token.chainId, row.token.tokenAddress)} className="hover:underline"><AssetSide {...side} /></Link>
+              ? <Link href={launchHref(row.token.chainId, row.token.tokenAddress)} prefetch={false} className="hover:underline"><AssetSide {...side} /></Link>
               : <AssetSide {...side} />);
             return (
-              <TableRow key={rowKey(row)} className="h-[60px] border-0 hover:bg-transparent">
+              <TableRow key={rowKey(row)} className="h-[60px] border-0 transition-colors duration-100 hover:bg-muted/40">
                 <TableCell className="pl-4 text-base text-muted-foreground tabular-nums whitespace-nowrap" title={new Date(row.timestamp * 1000).toLocaleString('en-US')}>
                   <RollingText text={formatRelativeTime(row.timestamp, now)} />
                 </TableCell>

@@ -84,7 +84,7 @@ export function PoolTransactionList({ trades: serverTrades, displayedSymbol, oth
           // every swap whenever the displayed token is currency1 (including every ETH-paired V4 pool).
           const side = trade.side;
           return (
-            <TableRow key={`${trade.blockNumber}-${trade.txHash}-${trade.logIndex}`} className="border-0 hover:bg-transparent">
+            <TableRow key={`${trade.blockNumber}-${trade.txHash}-${trade.logIndex}`} className="border-0 transition-colors duration-100 hover:bg-muted/40">
               <TableCell className="pl-4 text-base text-foreground tabular-nums" title={new Date(trade.timestamp * 1000).toLocaleString('en-US')}>
                 <RollingText text={formatRelativeTime(trade.timestamp, now)} />
               </TableCell>

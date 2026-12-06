@@ -161,7 +161,7 @@ export function TransactionList({ transactions, tokenSymbol, quoteAsset, explore
         {visibleItems.map((row) => {
           const activityLabel = row.source === 'official' ? formatActivityKind(row.activityKind ?? '') : null;
           return (
-            <TableRow key={`${row.blockNumber}-${row.txHash}-${row.logIndex}`} className="border-0 hover:bg-transparent">
+            <TableRow key={`${row.blockNumber}-${row.txHash}-${row.logIndex}`} className="border-0 transition-colors duration-100 hover:bg-muted/40">
               <TableCell className="pl-4 text-base text-foreground" title={new Date(row.timestamp * 1000).toLocaleString('en-US')}>
                 <RollingText text={formatRelativeTime(row.timestamp, now)} />
               </TableCell>

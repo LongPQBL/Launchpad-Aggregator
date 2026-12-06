@@ -1,7 +1,7 @@
 import type { Pool } from 'pg';
 import { readSafeHead } from '../../coverage/launchCoverageSql.js';
 import { calculateLaunchVolume } from './calculate.js';
-import { claimVolumeJobs, publishVolumeScore, releaseVolumeClaim, scheduleLaunchVolumeExpiry } from './store.js';
+import { claimVolumeJobs, publishVolumeScoreWithChange, releaseVolumeClaim, scheduleLaunchVolumeExpiry } from './store.js';
 
 const RETRY_DELAY_MS = 30_000;
 
@@ -26,9 +26,11 @@ export async function refreshDueLaunchVolumes(
         await releaseVolumeClaim(pool, claim, new Date(now.getTime() + RETRY_DELAY_MS), 'coverage incomplete; retaining last published score');
         continue;
       }
-      if (await publishVolumeScore(pool, claim, score)) {
+      const outcome = await publishVolumeScoreWithChange(pool, claim, score);
+      if (outcome.published) {
         report.published += 1;
-        published.push(claim.key);
+        // Skip noisy SSE notifications when a scheduled rolloff/sweep recomputed the exact same score.
+        if (outcome.changed) published.push(claim.key);
         if (score.nextExpiryAt) await scheduleLaunchVolumeExpiry(pool, claim.key, score.nextExpiryAt);
       } else {
         report.superseded += 1;

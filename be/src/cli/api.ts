@@ -8,6 +8,7 @@ import { createPoolApiStore } from '../api/poolStore.js';
 import { createSearchStore } from '../api/searchStore.js';
 import { createWalletStore } from '../api/walletStore.js';
 import { createDatabase } from '../db/client.js';
+import { DEFAULT_RANGE, rangeSpec } from '../charts/ranges.js';
 import { createChainClientRegistry } from '../chains/clients.js';
 
 const config = readApiConfig(process.env);
@@ -35,10 +36,17 @@ try {
     const first = results[0];
     if (first?.status !== 'fulfilled') return;
     const top = first.value.items.slice(0, 12);
+    const defaultHistoryWindow = rangeSpec(DEFAULT_RANGE);
     for (let index = 0; index < top.length; index += 3) {
-      await Promise.allSettled(top.slice(index, index + 3).map((launch) => data.getLaunch(launch.chainId, launch.tokenAddress)));
+      await Promise.allSettled(top.slice(index, index + 3).flatMap((launch, offset) => [
+        data.getLaunch(launch.chainId, launch.tokenAddress),
+        pools.listPools({ chainId: launch.chainId, tokenAddress: launch.tokenAddress, excludeOfficial: true, limit: 50 }),
+        ...(index + offset < 6 && data.listLaunchHistory
+          ? [data.listLaunchHistory(launch.chainId, launch.tokenAddress, { intervalSeconds: defaultHistoryWindow.intervalSeconds, buckets: defaultHistoryWindow.buckets })]
+          : []),
+      ]));
     }
-    app.log.info(`Warmed the detail of ${top.length} launches`);
+    app.log.info(`Warmed the detail, pools, and default chart history of ${top.length} launches`);
   });
 } catch (error) {
   stopLiveStats();

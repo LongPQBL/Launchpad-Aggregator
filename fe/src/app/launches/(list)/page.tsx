@@ -54,7 +54,7 @@ export default async function LaunchesPage({ searchParams }: LaunchesPageProps) 
 
   return (
     <>
-      {!error && <LiveRefreshIndicator resourceKeys={resourceKeys} />}
+      {!error && <LiveRefreshIndicator resourceKeys={resourceKeys} skipRouterRefresh />}
       <LaunchList page={page} sources={sources} error={error} rankingUnavailable={rankingUnavailable} chainId={chainIds} search={search} status={status} platform={platforms} tab={tab} sort={sort} direction={direction} />
     </>
   );

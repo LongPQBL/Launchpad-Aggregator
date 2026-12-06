@@ -222,7 +222,7 @@ export function GlobalSearch() {
         return demoEnabled
           ? <div key={option.key} id={`${listId}-${offset + index}`} role="option" aria-selected={activeIndex === offset + index} className={className}>{option.node}</div>
           : <Link key={option.key} id={`${listId}-${offset + index}`} role="option" aria-selected={activeIndex === offset + index}
-            href={option.href} onClick={close} className={className}>{option.node}</Link>;
+            href={option.href} prefetch={false} onClick={close} className={className}>{option.node}</Link>;
       })}
       {tab === 'all' && hasMore && <button type="button" aria-label={`View all ${label}`}
         onClick={() => selectTab(kind)} className="flex w-full items-center justify-center gap-1 rounded-lg px-3 py-2 text-sm text-muted-foreground hover:bg-muted hover:text-foreground">

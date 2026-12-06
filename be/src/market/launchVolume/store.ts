@@ -79,7 +79,20 @@ export async function claimVolumeJobs(pool: Pool, now: Date, limit: number): Pro
   }));
 }
 
-export async function publishVolumeScore(pool: Pool, claim: VolumeClaim, score: VolumeScore): Promise<boolean> {
+function normalizeDecimalString(value: string | null | undefined): string | null {
+  if (value === null || value === undefined) return null;
+  const trimmed = value.trim();
+  if (!trimmed.includes('.')) return trimmed === '-0' ? '0' : trimmed;
+  const stripped = trimmed.replace(/\.?0+$/, '');
+  return stripped === '' || stripped === '-0' ? '0' : stripped;
+}
+
+export interface PublishVolumeOutcome {
+  published: boolean;
+  changed: boolean;
+}
+
+export async function publishVolumeScoreWithChange(pool: Pool, claim: VolumeClaim, score: VolumeScore): Promise<PublishVolumeOutcome> {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -89,8 +102,16 @@ export async function publishVolumeScore(pool: Pool, claim: VolumeClaim, score: 
     const current = job.rows[0];
     if (!current || current.revision !== claim.revision || current.lease_id !== claim.leaseId) {
       await client.query('ROLLBACK');
-      return false;
+      return { published: false, changed: false };
     }
+    const previous = (await client.query<{ volume_usd: string | null; rank_category: string; completeness_reason: string }>(`
+      SELECT volume_usd::text AS volume_usd, rank_category, completeness_reason
+      FROM launch_volume24h_usd
+      WHERE chain_id = $1 AND token_address = $2`, [claim.key.chainId, claim.key.tokenAddress])).rows[0];
+    const changed = !previous
+      || normalizeDecimalString(previous.volume_usd) !== normalizeDecimalString(score.volumeUsd)
+      || previous.rank_category !== score.rankCategory
+      || previous.completeness_reason !== score.completenessReason;
     await client.query(`
       INSERT INTO launch_volume24h_usd (chain_id, token_address, volume_usd, rank_category, rank_order,
         completeness_reason, computed_at, window_end, next_expiry_at, revision, launch_block, launch_tx_hash, launch_log_index)
@@ -105,13 +126,17 @@ export async function publishVolumeScore(pool: Pool, claim: VolumeClaim, score: 
       score.launchBlock, score.launchTxHash, score.launchLogIndex]);
     await client.query('DELETE FROM launch_volume24h_jobs WHERE chain_id = $1 AND token_address = $2', [claim.key.chainId, claim.key.tokenAddress]);
     await client.query('COMMIT');
-    return true;
+    return { published: true, changed };
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;
   } finally {
     client.release();
   }
+}
+
+export async function publishVolumeScore(pool: Pool, claim: VolumeClaim, score: VolumeScore): Promise<boolean> {
+  return (await publishVolumeScoreWithChange(pool, claim, score)).published;
 }
 
 // Unlike invalidateLaunchVolume, scheduling leaves the published score in place: an expiry is a
