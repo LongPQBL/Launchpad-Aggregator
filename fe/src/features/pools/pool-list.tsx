@@ -338,7 +338,7 @@ export function PoolList({ page, error = false, tokenAddress, chainId, displayed
     {!tokenAddress && page && <PageHeading title="Pools">{hideHighFeeControl}</PageHeading>}
     {!tokenAddress && page && (
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <nav aria-label="Filter pools by tab" className="flex gap-2">
+        <nav aria-label="Filter pools by tab" className="flex flex-wrap gap-2">
           {POOL_TABS.map(({ value, label }) => (
             <a
               key={value}
@@ -390,36 +390,36 @@ export function PoolList({ page, error = false, tokenAddress, chainId, displayed
           })}
         </div>
       </div>
-      <div role="rowgroup" className="flex flex-col gap-3 p-3 md:table-row-group md:gap-0 md:p-0">
-        {curveRow && <div role="row" className="group relative cursor-pointer rounded-lg bg-transparent p-3 transition-colors duration-100 md:table-row md:h-[60px] md:rounded-none md:p-0 md:hover:bg-muted/60">
-          <div role="cell" className="pointer-events-none text-foreground md:table-cell md:px-4 md:py-0 md:align-middle">
-            <Link href={`/launches/${curveRow.chainId}/${curveRow.token.address}/curve`} prefetch={false} aria-label={`View bonding curve ${curveRow.token.symbol} / ${curveRow.quoteSymbol}`} className="pointer-events-auto absolute inset-0 z-0 rounded-sm focus-visible:z-30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset" />
-            1
+      <div role="rowgroup" className="flex flex-col gap-2.5 md:table-row-group md:gap-0">
+        {curveRow && <div role="row" className="group relative grid cursor-pointer grid-cols-3 gap-x-3 gap-y-2 rounded-xl border border-border bg-card p-3.5 transition-colors duration-100 md:table-row md:h-[60px] md:rounded-none md:border-0 md:bg-transparent md:p-0 md:hover:bg-muted/60">
+          <div role="cell" className="pointer-events-none absolute inset-0 text-foreground md:static md:table-cell md:px-4 md:py-0 md:align-middle">
+            <Link href={`/launches/${curveRow.chainId}/${curveRow.token.address}/curve`} prefetch={false} aria-label={`View bonding curve ${curveRow.token.symbol} / ${curveRow.quoteSymbol}`} className="pointer-events-auto absolute inset-0 z-0 rounded-xl focus-visible:z-30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset md:rounded-sm" />
+            <span className="hidden tabular-nums md:inline">1</span>
           </div>
-          <div role="cell" className="pointer-events-none relative z-10 md:table-cell md:px-4 md:py-0 md:align-middle">
+          <div role="cell" className="pointer-events-none relative z-10 col-span-3 min-w-0 md:table-cell md:px-4 md:py-0 md:align-middle">
             <span className="flex items-center gap-3">
               <PoolLogo size="small" token0={{ symbol: curveRow.token.symbol, logoUri: curveRow.token.logoUri }} token1={{ symbol: curveRow.quoteSymbol, logoUri: null }} chainId={curveRow.chainId} />
-              <span className="min-w-0"><span className="block text-base">{curveRow.token.symbol} / {curveRow.quoteSymbol}</span><span className="text-sm text-muted-foreground">Bonding curve · {launchpadOfficialPoolLabel(curveRow.platform)}</span></span>
+              <span className="min-w-0"><span className="block truncate text-base">{curveRow.token.symbol} / {curveRow.quoteSymbol}</span><span className="block truncate text-xs text-muted-foreground md:text-sm">Bonding curve · {launchpadOfficialPoolLabel(curveRow.platform)}</span></span>
             </span>
           </div>
-          {([['TVL', '—'], ['24H Volume', formatPoolUsd(curveRow.volume24hUsd ?? null)], ['30D Volume', '—'], ['1D Vol/TVL', '—'], ['Age', poolAge(curveRow.launchTimestamp ?? null)]] as const).map(([label, value]) => <div key={label} role="cell" className="pointer-events-none relative z-10 md:table-cell md:px-4 md:py-0 md:text-right md:align-middle"><span className="mr-1 text-xs text-muted-foreground md:hidden">{label}</span><span>{value}</span></div>)}
+          {([['TVL', '—'], ['24H Volume', formatPoolUsd(curveRow.volume24hUsd ?? null)], ['30D Volume', '—'], ['1D Vol/TVL', '—'], ['Age', poolAge(curveRow.launchTimestamp ?? null)]] as const).map(([label, value]) => <div key={label} role="cell" className="pointer-events-none relative z-10 flex flex-col gap-0.5 md:table-cell md:px-4 md:py-0 md:text-right md:align-middle"><span className="text-[11px] leading-tight text-muted-foreground md:hidden">{label}</span><span className="text-sm tabular-nums md:text-base">{value}</span></div>)}
         </div>}
-        {filtering ? <PoolRowsSkeleton count={8} /> : shownRows.map((pool, index) => <div key={`${pool.chainId}:${pool.protocol}:${pool.poolId}`} role="row" className={cn('group relative cursor-pointer rounded-lg bg-transparent p-3 transition-colors duration-100 md:table-row md:h-[60px] md:rounded-none md:bg-transparent md:p-0 md:hover:bg-muted/60', index >= 12 && 'deferred-card-row')}>
-          <div role="cell" className={cn('pointer-events-none text-foreground md:table-cell md:px-4 md:py-0 md:align-middle')}>
-            <Link href={poolHref(pool, tokenAddress ?? pool.displayedToken)} prefetch={false} aria-label={`View pool ${pairLabel(pool, displayedToken)}`} className="pointer-events-auto absolute inset-0 z-0 rounded-sm focus-visible:z-30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset" />
-            {index + 1 + (curveRow ? 1 : 0)}
+        {filtering ? <PoolRowsSkeleton count={8} /> : shownRows.map((pool, index) => <div key={`${pool.chainId}:${pool.protocol}:${pool.poolId}`} role="row" className={cn('group relative grid cursor-pointer grid-cols-3 gap-x-3 gap-y-2 rounded-xl border border-border bg-card p-3.5 transition-colors duration-100 md:table-row md:h-[60px] md:rounded-none md:border-0 md:bg-transparent md:p-0 md:hover:bg-muted/60', index >= 12 && 'deferred-card-row')}>
+          <div role="cell" className={cn('pointer-events-none absolute inset-0 text-foreground md:static md:table-cell md:px-4 md:py-0 md:align-middle')}>
+            <Link href={poolHref(pool, tokenAddress ?? pool.displayedToken)} prefetch={false} aria-label={`View pool ${pairLabel(pool, displayedToken)}`} className="pointer-events-auto absolute inset-0 z-0 rounded-xl focus-visible:z-30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset md:rounded-sm" />
+            <span className="hidden tabular-nums md:inline">{index + 1 + (curveRow ? 1 : 0)}</span>
           </div>
-          <div role="cell" className="pointer-events-none relative z-10 md:table-cell md:px-4 md:py-0 md:align-middle">
+          <div role="cell" className="pointer-events-none relative z-10 col-span-3 min-w-0 md:table-cell md:px-4 md:py-0 md:align-middle">
             <span className="flex items-center gap-3">
               <PoolLogo size="small" token0={poolLogoToken(pool, pool.currency0, pool.currency0Symbol, pool.currency0LogoUri, displayedToken)} token1={poolLogoToken(pool, pool.currency1, pool.currency1Symbol, pool.currency1LogoUri, displayedToken)} chainId={pool.chainId} />
-              <span className="min-w-0"><span className="block text-base">{pairLabel(pool, displayedToken)}</span><span className="text-sm text-muted-foreground">{pool.protocol.replace('uniswap_', '')} · {formatPoolFee(pool.fee, pool.hooks)}{isHighFeePool(pool.fee) && <span className="text-destructive"> · High fee</span>}{isOfficial(pool) && ` · ${launchpadOfficialPoolLabel(primaryVenue?.platform)}`}</span></span>
+              <span className="min-w-0"><span className="block truncate text-base">{pairLabel(pool, displayedToken)}</span><span className="block truncate text-xs text-muted-foreground md:text-sm">{pool.protocol.replace('uniswap_', '')} · {formatPoolFee(pool.fee, pool.hooks)}{isHighFeePool(pool.fee) && <span className="text-destructive"> · High fee</span>}{isOfficial(pool) && ` · ${launchpadOfficialPoolLabel(primaryVenue?.platform)}`}</span></span>
             </span>
           </div>
           {([
             ['TVL', formatPoolUsd(pool.tvlUsd), pool.tvlUsd], ['24H Volume', formatPoolUsd(pool.volume24hUsd), pool.volume24hUsd],
             ['30D Volume', formatPoolUsd(pool.volume30dUsd), pool.volume30dUsd], ['1D Vol/TVL', formatVolumeToTvl(volumeToTvl(pool)), volumeToTvl(pool)], ['Age', poolAge(pool.createdTimestamp), null],
-          ] as const).map(([label, value, raw]) => <div key={label} role="cell" className="pointer-events-none relative z-10 md:table-cell md:px-4 md:py-0 md:text-right md:align-middle">
-            <span className="mr-1 text-xs text-muted-foreground md:hidden">{label}</span><span><RollingText text={value} value={raw} flash={label !== 'Age'} /></span>
+          ] as const).map(([label, value, raw]) => <div key={label} role="cell" className="pointer-events-none relative z-10 flex flex-col gap-0.5 md:table-cell md:px-4 md:py-0 md:text-right md:align-middle">
+            <span className="text-[11px] leading-tight text-muted-foreground md:hidden">{label}</span><span className="text-sm tabular-nums md:text-base"><RollingText text={value} value={raw} flash={label !== 'Age'} /></span>
           </div>)}
         </div>)}
         {loadingMore && <PoolRowsSkeleton count={6} />}

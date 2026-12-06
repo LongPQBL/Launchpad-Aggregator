@@ -321,8 +321,10 @@ export async function syncV4PoolPage(envioPool: EnvioReadSource, appDb: Database
   let applied = 0;
   let pending = 0;
   const nextPosition = page.lastPosition ?? after;
-  const processedWatermark = page.rows.length === input.limit && page.lastPosition
-    ? (page.lastPosition.blockNumber > 0n ? page.lastPosition.blockNumber - 1n : 0n) : input.fence;
+  const processedWatermark = page.confirmedBlock !== undefined
+    ? page.confirmedBlock
+    : (page.rows.length === input.limit && page.lastPosition
+      ? (page.lastPosition.blockNumber > 0n ? page.lastPosition.blockNumber - 1n : 0n) : input.fence);
   // Only the tail lane announces swaps: the history lane replays old blocks and would flood the stream during a backfill.
   const changes: ChangeNotification[] = [];
   await appDb.transaction(async (tx) => {

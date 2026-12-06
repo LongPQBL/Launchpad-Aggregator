@@ -188,7 +188,7 @@ export function ChartTypePanel({ loadHistory, history, price, headerClassName, s
       {price && <div hidden={selected !== 'price'}>{price({ tabs, range: activeRange, onSelectRange: selectFromChart, chartStyle })}</div>}
       {(selected === 'liquidity' || selected === 'curve' || selected === 'depth') && extra?.[selected]?.({ tabs: kindTabs })}
       {history && (selected === 'volume' || selected === 'tvl') && (
-        <PoolHistoryChart items={data?.items ?? []} complete={data?.complete ?? history.complete} metric={selected} headerClassName={headerClassName}
+        <PoolHistoryChart key={selected} items={data?.items ?? []} complete={data?.complete ?? history.complete} metric={selected} headerClassName={headerClassName}
           intervalSeconds={data?.intervalSeconds} loading={loading} error={failed} allPools={allPools} unvaluedPools={data?.unvaluedPools ?? history.unvaluedPools ?? 0}
           leading={<ChartRangeTabs active={activeRange} onSelect={selectFromHistory} chartStyle={chartStyle} />} trailing={kindTabs} />
       )}

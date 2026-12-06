@@ -67,7 +67,9 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await pool.query('DELETE FROM pool_catalog WHERE pool_id = ANY($1)', [[poolOpen, poolOfficial]]);
+  await pool.query('DELETE FROM pool_candle_dirty_buckets WHERE chain_id = $1 AND pool_id = ANY($2)', [chainId, [poolOpen, poolOfficial]]);
   await pool.query('DELETE FROM trades WHERE venue_id = ANY($1)', [[venueA, venueB]]);
+  await pool.query('DELETE FROM candle_dirty_buckets WHERE chain_id = $1 AND token_address = ANY($2)', [chainId, [tokenA, tokenB]]);
   await pool.query('DELETE FROM venues WHERE id = ANY($1)', [[venueA, venueB, officialPoolVenue]]);
   await pool.query('DELETE FROM launches WHERE source_id = $1', [source]);
   await pool.query('DELETE FROM sources WHERE id = $1', [source]);

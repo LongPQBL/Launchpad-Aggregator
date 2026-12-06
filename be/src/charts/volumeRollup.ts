@@ -157,21 +157,28 @@ export async function rebuildPoolVolume(client: PoolClient, dirty: readonly Pool
 }
 
 // A new oracle round can price trades that were waiting for one. Re-queue only the minutes of trades that could be
-// affected (after the changed block, within a day of the rounds) so the candle workers rebuild their rollups.
-export async function redirtyVolumeForPriceChange(client: PoolClient, change: { chainId: number; quoteAssetAddress: string; fromBlock: bigint; minUpdatedAt?: number }): Promise<void> {
+// affected (after the changed block, and within the 24h freshness ceiling of the changed rounds) so the candle workers rebuild their rollups.
+export async function redirtyVolumeForPriceChange(
+  client: PoolClient,
+  change: { chainId: number; quoteAssetAddress: string; fromBlock: bigint; minUpdatedAt?: number; maxUpdatedAt?: number },
+): Promise<void> {
   const quote = change.quoteAssetAddress.toLowerCase();
   const defaultSince = Math.floor(Date.now() / 1000) - 2 * MAX_PRICE_AGE_SECONDS;
   // When historical rounds (e.g. newly registered derived-pool or backfilled oracle feeds) arrive earlier than
   // 48h ago, re-dirty from their earliest updatedAt so historical 30d/1Y pool_volume_buckets rebuild too.
   const since = change.minUpdatedAt !== undefined ? Math.min(defaultSince, Math.max(0, change.minUpdatedAt - 60)) : defaultSince;
+  // A round can never price trades more than MAX_PRICE_AGE_SECONDS after its updated_at timestamp.
+  const until = change.maxUpdatedAt !== undefined ? change.maxUpdatedAt + MAX_PRICE_AGE_SECONDS : null;
   await client.query(`INSERT INTO candle_dirty_buckets (chain_id, token_address, bucket_start)
     SELECT DISTINCT t.chain_id, t.token_address, (t.timestamp / 60) * 60
-    FROM launches l JOIN trades t ON t.chain_id = l.chain_id AND t.token_address = l.token_address
-    WHERE l.chain_id = $1 AND l.quote_asset_address = $2 AND t.block_number >= $3::bigint AND t.timestamp >= $4
-    ON CONFLICT DO NOTHING`, [change.chainId, quote, change.fromBlock.toString(), since]);
+    FROM trades t
+    WHERE t.chain_id = $1 AND t.quote_asset_address = $2 AND t.timestamp >= $4 AND t.block_number >= $3::bigint
+      AND ($5::integer IS NULL OR t.timestamp <= $5)
+    ON CONFLICT DO NOTHING`, [change.chainId, quote, change.fromBlock.toString(), since, until]);
   await client.query(`INSERT INTO pool_candle_dirty_buckets (chain_id, protocol, pool_id, bucket_start)
     SELECT DISTINCT pt.chain_id, pt.protocol, pt.pool_id, (pt.timestamp / 60) * 60
     FROM pool_catalog c JOIN pool_trades pt ON pt.chain_id = c.chain_id AND pt.protocol = c.protocol AND pt.pool_id = c.pool_id
     WHERE c.chain_id = $1 AND (c.currency0 = $2 OR c.currency1 = $2) AND pt.block_number >= $3::bigint AND pt.timestamp >= $4
-    ON CONFLICT DO NOTHING`, [change.chainId, quote, change.fromBlock.toString(), since]);
+      AND ($5::integer IS NULL OR pt.timestamp <= $5)
+    ON CONFLICT DO NOTHING`, [change.chainId, quote, change.fromBlock.toString(), since, until]);
 }

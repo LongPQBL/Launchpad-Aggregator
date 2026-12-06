@@ -463,6 +463,13 @@
       "when": 1796553742581,
       "tag": "0065_launch_v4_hooks",
       "breakpoints": true
+    },
+    {
+      "idx": 66,
+      "version": "7",
+      "when": 1796587800000,
+      "tag": "0066_performance_indexes",
+      "breakpoints": true
     }
   ]
 }

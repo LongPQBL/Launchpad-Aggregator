@@ -19,5 +19,8 @@ export function createRobinhoodPublicClient(httpUrl: string): PublicClient<HttpT
   // cleanly by viem's batcher (surfaces as a confusing "Cannot read properties of undefined"
   // instead of a retryable 429). indexer/blockDataBatch.ts does its own scoped, explicit batching
   // instead, only for block-data lookups, with error handling scan.ts's retry logic understands.
-  return createPublicClient({ chain: robinhood, transport: http(httpUrl) });
+  return createPublicClient({
+    chain: robinhood,
+    transport: http(httpUrl, { retryCount: 5, retryDelay: 500 }),
+  });
 }

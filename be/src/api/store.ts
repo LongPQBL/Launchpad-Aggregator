@@ -141,6 +141,26 @@ function cachedSupplyInfo(client: UsdPriceClient, tokenAddress: string) {
   return memo(tokenAddress);
 }
 
+function parseDecimalToScaledBigInt(value: string): { value: bigint; scale: number } | null {
+  const trimmed = value.trim();
+  if (!/^\d+(?:\.\d+)?$/.test(trimmed)) return null;
+  const dot = trimmed.indexOf('.');
+  const scale = dot === -1 ? 0 : trimmed.length - dot - 1;
+  const digits = dot === -1 ? trimmed : trimmed.slice(0, dot) + trimmed.slice(dot + 1);
+  return { value: BigInt(digits), scale };
+}
+
+function rescaleLiveUsdMetric(storedMetric: string | null, storedPrice: string | null, livePrice: string): string | null {
+  if (storedMetric === null || storedPrice === null) return storedMetric;
+  const m = parseDecimalToScaledBigInt(storedMetric);
+  const p0 = parseDecimalToScaledBigInt(storedPrice);
+  const p1 = parseDecimalToScaledBigInt(livePrice);
+  if (!m || !p0 || !p1 || p0.value <= 0n || p1.value <= 0n) return storedMetric;
+  const num = m.value * p1.value * 10n ** BigInt(p0.scale);
+  const den = p0.value * 10n ** BigInt(m.scale + p1.scale);
+  return formatPriceRational(num, den, 12);
+}
+
 // Stored figures were computed while coverage was complete; coverage can lapse later, so the read
 // applies the same rule as computeStats: FDV, extrema, and changes are withheld, TVL is kept.
 function statsForCoverage(stored: StatsFields | undefined): StatsFields {
@@ -656,7 +676,14 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
       const livePriceUsd = complete && priced && quotePriceUsd !== null
         ? multiplyRationalByUsd(parseRawBigInt(priced.price_numerator_raw), parseRawBigInt(priced.price_denominator_raw), Number(quotePriceUsd))
         : null;
-      const resolvedStats = livePriceUsd !== null ? { ...stats, priceUsd: livePriceUsd } : stats;
+      const resolvedStats = livePriceUsd !== null
+        ? {
+          ...stats,
+          priceUsd: livePriceUsd,
+          fdvUsd: rescaleLiveUsdMetric(stats.fdvUsd, stats.priceUsd, livePriceUsd),
+          marketCapUsd: rescaleLiveUsdMetric(stats.marketCapUsd, stats.priceUsd, livePriceUsd),
+        }
+        : stats;
       return { ...summary(row, complete, resolvedStats, snapshot?.computedAt.toISOString() ?? null),
         officialVolume24hUsd: volumeKnown ? nullableString(volumeRow.volume_usd) : null,
         officialVolume24hUsdApprox: volumeRow?.rank_category === 'positive',

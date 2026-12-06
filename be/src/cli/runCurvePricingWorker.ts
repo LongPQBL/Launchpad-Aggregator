@@ -16,7 +16,11 @@ const tickMs = Number(process.env.CURVE_PRICING_TICK_MS ?? 3_000);
 const pool = new Pool({ connectionString: databaseUrl, keepAlive: true });
 pool.on('error', (error) => { console.error('Curve pricing worker pool error:', error); });
 const envioPool: EnvioReadSource = envioGraphqlUrl
-  ? new EnvioGraphqlClient({ endpoint: envioGraphqlUrl, token: process.env.ENVIO_GRAPHQL_TOKEN || undefined })
+  ? new EnvioGraphqlClient({
+    endpoint: envioGraphqlUrl,
+    token: process.env.ENVIO_GRAPHQL_TOKEN || undefined,
+    minRequestIntervalMs: Number(process.env.ENVIO_GRAPHQL_MIN_INTERVAL_MS ?? 600),
+  })
   : new Pool({ connectionString: envioDatabaseUrl });
 const client = createRobinhoodPublicClient(process.env.RH_HTTP_RPC_URL ?? 'https://rpc.mainnet.chain.robinhood.com');
 let stopping = false;

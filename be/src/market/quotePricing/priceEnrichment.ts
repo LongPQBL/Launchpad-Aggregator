@@ -3,7 +3,15 @@ import type { Address } from 'viem';
 import { claimDuePriceJobs, enqueueRoundBackfillJob, finishPriceJob } from './priceJobStore.js';
 import { discoverAndVerifyFeed, type DiscoveryClient } from './feedDiscovery.js';
 import { isAggregatorBackfillableFeed, resolveVerifiedFeedByFeedAddress, upsertQuoteFeed } from './feedRegistry.js';
-import { backfillRoundsForFeed, type BackfillRpcClient } from './roundBackfill.js';
+import { backfillRoundsForFeed, syncLatestAggregatorRounds, type BackfillRpcClient } from './roundBackfill.js';
+
+export async function syncLiveAggregatorHeads(
+  pool: Pool, client: BackfillRpcClient, chainId: number,
+): Promise<{ checked: number; inserted: number }> {
+  const result = await syncLatestAggregatorRounds(client, pool, chainId);
+  if (result.inserted > 0) await announcePricesChanged(pool, chainId);
+  return result;
+}
 
 // A chain-wide `coverage.changed` makes every page watching the chain refetch; announced through Postgres because the price worker is its own process.
 async function announcePricesChanged(pool: Pool, chainId: number): Promise<void> {

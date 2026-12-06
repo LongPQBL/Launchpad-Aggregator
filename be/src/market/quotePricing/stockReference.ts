@@ -2,6 +2,7 @@ import type { Pool } from 'pg';
 import { parseUnits } from 'viem';
 import type { Address } from 'viem';
 import { mapWithConcurrency } from '../../indexer/concurrency.js';
+import { DERIVED_POOL_SOURCE } from './derivedReference.js';
 import { upsertQuoteFeed } from './feedRegistry.js';
 import { upsertPriceRounds, type PriceRound } from './priceRounds.js';
 
@@ -15,6 +16,19 @@ const DECIMALS = 8;
 const HISTORY_SECONDS = 90 * 86_400;
 // `logIndex` is a Postgres integer: the largest value places the round after every trade of the block it is located in.
 const MAX_LOG_INDEX = 2_147_483_647;
+// Synthetic carry-forward rounds occupy `[1e13, 2e13)`, disjoint from small Chainlink aggregator IDs,
+// Unix-epoch Robinhood bar IDs (~1.8e9), and 64-bit phase-encoded Chainlink proxy IDs (>= 2^64).
+const SYNTHETIC_CARRY_ROUND_ID_OFFSET = 10_000_000_000_000n;
+const SYNTHETIC_CARRY_ROUND_ID_END = 20_000_000_000_000n;
+const MAX_PRICE_USD = 1e12;
+const SAFE_SYMBOL_PATTERN = /^[A-Z0-9.-]{1,16}$/;
+// Tokenized equity feeds pause during US weekends & 3-day market holidays (up to ~80h from Fri close to Tue open).
+// Bridge gaps in (18h, 96h] first with real Robinhood 24/7 historical bars and, for remaining closed-exchange
+// intervals, carry forward the verified closing price every 12h. Gaps > 96h still fail closed.
+const CLOSURE_GAP_MIN_SECONDS = 18 * 3600;
+const CLOSURE_GAP_MAX_SECONDS = 96 * 3600;
+const CLOSURE_STEP_SECONDS = 12 * 3600;
+const DOWNSTREAM_MAX_PRICE_AGE_SECONDS = 86_400;
 
 export interface StockBar { begins_at: string; close_price: string }
 export type BlockLocate = (seconds: number) => Promise<{ block: bigint; timestamp: number } | null>;
@@ -31,10 +45,14 @@ export function parseStockBars(response: unknown): StockBar[] {
   const historicals = Array.isArray(results) ? (results[0] as { historicals?: unknown } | undefined)?.historicals : undefined;
   if (!Array.isArray(historicals)) return [];
   const bars: StockBar[] = [];
-  for (const raw of historicals as { begins_at?: unknown; close_price?: unknown }[]) {
-    if (typeof raw.begins_at !== 'string' || typeof raw.close_price !== 'string' || Number.isNaN(Date.parse(raw.begins_at))) continue;
-    if (!/^\d+(\.\d+)?$/.test(raw.close_price) || Number(raw.close_price) <= 0) continue;
-    bars.push({ begins_at: raw.begins_at, close_price: raw.close_price });
+  for (const raw of historicals as unknown[]) {
+    if (!raw || typeof raw !== 'object') continue;
+    const item = raw as { begins_at?: unknown; close_price?: unknown };
+    if (typeof item.begins_at !== 'string' || typeof item.close_price !== 'string' || Number.isNaN(Date.parse(item.begins_at))) continue;
+    if (!/^\d+(\.\d+)?$/.test(item.close_price)) continue;
+    const parsed = Number(item.close_price);
+    if (!Number.isFinite(parsed) || parsed <= 0 || parsed > MAX_PRICE_USD) continue;
+    bars.push({ begins_at: item.begins_at, close_price: item.close_price });
   }
   return bars;
 }
@@ -50,10 +68,17 @@ export async function barsToRounds(bars: readonly StockBar[], barSeconds: number
     .map((bar) => ({ bar, end: Math.floor(Date.parse(bar.begins_at) / 1000) + barSeconds }))
     .filter(({ end }) => end <= nowSeconds && end > afterSeconds);
   const locatedList = await mapWithConcurrency(eligible, BAR_LOCATE_CONCURRENCY, async ({ bar, end }) => {
+    let answerRaw: bigint;
+    try {
+      answerRaw = parseUnits(bar.close_price, DECIMALS);
+    } catch {
+      return null;
+    }
+    if (answerRaw <= 0n) return null;
     const located = await locate(end);
     if (!located) return null;
     return {
-      roundId: BigInt(end), answerRaw: parseUnits(bar.close_price, DECIMALS),
+      roundId: BigInt(end), answerRaw,
       decimals: DECIMALS, startedAt: end - barSeconds, updatedAt: end, blockNumber: located.block, logIndex: MAX_LOG_INDEX,
     } satisfies PriceRound;
   });
@@ -83,8 +108,154 @@ async function uncoveredQuoteAssets(pool: Pool, chainId: number): Promise<string
 }
 
 async function fetchBars(deps: StockReferenceDeps, symbol: string, window: Window): Promise<StockBar[]> {
+  if (!SAFE_SYMBOL_PATTERN.test(symbol)) return [];
   const query = new URLSearchParams({ symbols: symbol, interval: window.interval, span: window.span, bounds: '24_7' });
   return parseStockBars(await deps.fetchJson(`${HISTORICALS_URL}?${query.toString()}`));
+}
+
+/** Excludes rounds whose located block already contains a canonical on-chain Chainlink round, preventing same-block MAX_LOG_INDEX shadowing. */
+async function filterOutCanonicalBlocks(pool: Pool, chainId: number, feedAddress: string, rounds: readonly PriceRound[]): Promise<PriceRound[]> {
+  if (rounds.length === 0) return [];
+  const blocks = [...new Set(rounds.map((r) => r.blockNumber.toString()))];
+  const existing = await pool.query<{ block_number: string }>(
+    `SELECT DISTINCT block_number::text AS block_number
+     FROM quote_usd_price_rounds
+     WHERE chain_id = $1 AND feed_address = $2 AND log_index < $3 AND block_number = ANY($4::bigint[])`,
+    [chainId, feedAddress.toLowerCase(), MAX_LOG_INDEX, blocks],
+  );
+  if (existing.rows.length === 0) return [...rounds];
+  const occupied = new Set(existing.rows.map((r) => r.block_number));
+  return rounds.filter((r) => !occupied.has(r.blockNumber.toString()));
+}
+
+/**
+ * Bridges weekend / US holiday market-closure gaps `(18h, 96h]` for a tokenized-equity feed:
+ * first populates any real Robinhood 24/7 hourly bars inside the gap, then carries forward the
+ * verified closing price every 12h during genuine closed-exchange intervals so `MAX_PRICE_AGE_SECONDS`
+ * (24h) never blanks out Sunday/Monday volume or 52W High/Low.
+ *
+ * Synthetic carry-forward rounds live in `[SYNTHETIC_CARRY_ROUND_ID_OFFSET, SYNTHETIC_CARRY_ROUND_ID_END)`
+ * and are excluded from the anchor query, and open-tail targets are strictly clamped to
+ * `lastReal.updatedAt + 96h - 24h`, so a genuinely dead feed ALWAYS fails closed past 96h across
+ * repeated worker ticks.
+ */
+async function bridgeMarketClosureGaps(
+  pool: Pool,
+  chainId: number,
+  feedAddress: string,
+  symbol: string,
+  nowSeconds: number,
+  deps: StockReferenceDeps,
+  cachedLocate: BlockLocate,
+  avoidCanonicalBlocks: boolean,
+): Promise<number> {
+  const since = nowSeconds - HISTORY_SECONDS;
+  // Exclude synthetic carry-forward rounds ([1e13, 2e13)) so repeated ticks can never self-bootstrap
+  // a dead feed past CLOSURE_GAP_MAX_SECONDS. Canonical Chainlink phase-encoded IDs (>= 2^64) are kept.
+  const rows = (await pool.query<{ updated_at: string | number; answer_raw: string; decimals: number }>(
+    `SELECT updated_at, answer_raw::text AS answer_raw, decimals
+     FROM quote_usd_price_rounds
+     WHERE chain_id = $1 AND feed_address = $2 AND updated_at >= $3 AND updated_at <= $4
+       AND NOT (round_id >= $5::numeric AND round_id < $6::numeric)
+     ORDER BY updated_at ASC`,
+    [chainId, feedAddress.toLowerCase(), since, nowSeconds,
+      SYNTHETIC_CARRY_ROUND_ID_OFFSET.toString(), SYNTHETIC_CARRY_ROUND_ID_END.toString()],
+  )).rows;
+  if (rows.length === 0) return 0;
+
+  interface Anchor { updatedAt: number; answerRaw: bigint; decimals: number }
+  const anchors: Anchor[] = rows.map((r) => ({
+    updatedAt: Number(r.updated_at),
+    answerRaw: BigInt(r.answer_raw),
+    decimals: Number(r.decimals),
+  }));
+
+  const gaps: { start: Anchor; endTime: number; isOpenTail: boolean }[] = [];
+  for (let i = 0; i < anchors.length - 1; i++) {
+    const cur = anchors[i]!;
+    const next = anchors[i + 1]!;
+    const span = next.updatedAt - cur.updatedAt;
+    if (span > CLOSURE_GAP_MIN_SECONDS && span <= CLOSURE_GAP_MAX_SECONDS) {
+      gaps.push({ start: cur, endTime: next.updatedAt, isOpenTail: false });
+    }
+  }
+  const last = anchors[anchors.length - 1]!;
+  const tailSpan = nowSeconds - last.updatedAt;
+  if (tailSpan > CLOSURE_GAP_MIN_SECONDS && tailSpan <= CLOSURE_GAP_MAX_SECONDS) {
+    gaps.push({ start: last, endTime: nowSeconds, isOpenTail: true });
+  }
+  if (gaps.length === 0) return 0;
+
+  let historyBars: { end: number; bar: StockBar }[] | null = null;
+  const loadHistoryBars = async () => {
+    if (historyBars !== null) return historyBars;
+    try {
+      const raw = await fetchBars(deps, symbol, HOURLY_HISTORY);
+      historyBars = raw
+        .map((bar) => ({ bar, end: Math.floor(Date.parse(bar.begins_at) / 1000) + HOURLY_HISTORY.barSeconds }))
+        .filter(({ end }) => end <= nowSeconds)
+        .sort((a, b) => a.end - b.end);
+    } catch {
+      historyBars = [];
+    }
+    return historyBars;
+  };
+
+  const toInsert: PriceRound[] = [];
+  const bars = await loadHistoryBars();
+  for (const gap of gaps) {
+    // 1. Collect any real Robinhood 24/7 hourly bars strictly inside this gap.
+    const inGap = bars.filter(({ end }) => end > gap.start.updatedAt && end < gap.endTime);
+    const barRounds = await barsToRounds(
+      inGap.map((b) => b.bar),
+      HOURLY_HISTORY.barSeconds,
+      gap.endTime - 1,
+      gap.start.updatedAt,
+      cachedLocate,
+    );
+    toInsert.push(...barRounds);
+
+    // 2. Across [gap.start, ...barRounds, gap.endTime], bridge any remaining closed-exchange sub-gaps in (18h, 96h].
+    const chain: Anchor[] = [
+      gap.start,
+      ...barRounds.map((r) => ({ updatedAt: r.updatedAt, answerRaw: r.answerRaw, decimals: r.decimals })),
+    ].sort((a, b) => a.updatedAt - b.updatedAt);
+
+    // For an open tail gap, cap synthetic timestamps so downstream freshness (+24h) expires at exact 96h from last real anchor.
+    const openTailMaxTarget = gap.start.updatedAt + CLOSURE_GAP_MAX_SECONDS - DOWNSTREAM_MAX_PRICE_AGE_SECONDS;
+    const syntheticTargets: { ts: number; answerRaw: bigint; decimals: number; startedAt: number }[] = [];
+    for (let i = 0; i < chain.length; i++) {
+      const a = chain[i]!;
+      const isLastSegment = i + 1 === chain.length;
+      const bTime = isLastSegment ? gap.endTime : chain[i + 1]!.updatedAt;
+      const subSpan = bTime - a.updatedAt;
+      if (subSpan <= CLOSURE_GAP_MIN_SECONDS || subSpan > CLOSURE_GAP_MAX_SECONDS) continue;
+      const maxTarget = gap.isOpenTail && isLastSegment ? Math.min(bTime - 1, openTailMaxTarget) : bTime - 1;
+      for (let t = a.updatedAt + CLOSURE_STEP_SECONDS; t <= maxTarget; t += CLOSURE_STEP_SECONDS) {
+        syntheticTargets.push({ ts: t, answerRaw: a.answerRaw, decimals: a.decimals, startedAt: a.updatedAt });
+      }
+    }
+    const syntheticRounds = await mapWithConcurrency(syntheticTargets, BAR_LOCATE_CONCURRENCY, async (target) => {
+      const located = await cachedLocate(target.ts);
+      if (!located) return null;
+      return {
+        roundId: SYNTHETIC_CARRY_ROUND_ID_OFFSET + BigInt(target.ts),
+        answerRaw: target.answerRaw,
+        decimals: target.decimals,
+        startedAt: target.startedAt,
+        updatedAt: target.ts,
+        blockNumber: located.block,
+        logIndex: MAX_LOG_INDEX,
+      } satisfies PriceRound;
+    });
+    for (const round of syntheticRounds) {
+      if (round) toInsert.push(round);
+    }
+  }
+
+  const finalRounds = avoidCanonicalBlocks ? await filterOutCanonicalBlocks(pool, chainId, feedAddress, toInsert) : toInsert;
+  if (finalRounds.length === 0) return 0;
+  return upsertPriceRounds(pool, chainId, feedAddress, finalRounds);
 }
 
 /**
@@ -95,85 +266,113 @@ export async function syncStockReferenceFeeds(pool: Pool, chainId: number, deps:
   const nowSeconds = Math.floor(now.getTime() / 1000);
   const report: StockReferenceReport = { registered: 0, feeds: 0, inserted: 0 };
   // All Robinhood equities share identical 5-minute / hourly bar timestamps; memoize `locate(ts)`
-  // across every feed in this pass to eliminate duplicate binary-search RPC bursts (20-60x fewer calls).
+  // across every feed in this pass, evicting failed/null lookups so transient RPC errors never poison other feeds.
   const locateCache = new Map<number, Promise<{ block: bigint; timestamp: number } | null>>();
   const cachedLocate: BlockLocate = (seconds) => {
     let pending = locateCache.get(seconds);
     if (!pending) {
-      pending = deps.locate(seconds).catch(() => null);
+      pending = deps.locate(seconds)
+        .then((hit) => { if (hit === null) locateCache.delete(seconds); return hit; })
+        .catch(() => { locateCache.delete(seconds); return null; });
       locateCache.set(seconds, pending);
     }
     return pending;
   };
 
+  // Weekend / holiday market-hours continuity for Chainlink 24/5 tokenized-equity feeds:
+  // Run FIRST (only ~5 feeds, e.g. NVDA, AMZN, SPY, TSM, PLTR) so major equity-paired launches
+  // never wait behind ~74 lower-volume stock-reference feeds when Chainlink pauses over weekends.
+  // Only activates when the feed's newest stored non-synthetic round is >12h old so live weekday
+  // Chainlink rounds remain 100% authoritative and untouched during 24/5 market hours.
+  const WEEKEND_FALLBACK_STALE_SECONDS = 12 * 3600;
+  const staleAggregatorFeeds = await pool.query(
+    `SELECT f.quote_asset_address, f.feed_address,
+            COALESCE((SELECT max(r.updated_at) FROM quote_usd_price_rounds r
+              WHERE r.chain_id = f.chain_id AND r.feed_address = f.feed_address
+                AND NOT (r.round_id >= $4::numeric AND r.round_id < $5::numeric)), 0) AS newest
+     FROM quote_usd_feeds f
+     WHERE f.chain_id = $1
+       AND f.discovery_source NOT IN ($2, $3)
+       AND f.verification_status = 'verified'`,
+    [chainId, STOCK_REFERENCE_SOURCE, DERIVED_POOL_SOURCE,
+      SYNTHETIC_CARRY_ROUND_ID_OFFSET.toString(), SYNTHETIC_CARRY_ROUND_ID_END.toString()],
+  );
+  for (const row of staleAggregatorFeeds.rows as { quote_asset_address: string; feed_address: string; newest: string | number }[]) {
+    try {
+      const newest = Number(row.newest);
+      const symbol = await deps.symbolOf(row.quote_asset_address);
+      if (!symbol || !SAFE_SYMBOL_PATTERN.test(symbol)) continue;
+      let added = 0;
+      if (newest === 0 || nowSeconds - newest > WEEKEND_FALLBACK_STALE_SECONDS) {
+        const from = Math.max(newest, nowSeconds - HOURLY_WEEK.lookbackSeconds);
+        const hourlyBars = await fetchBars(deps, symbol, HOURLY_WEEK);
+        const hourlyRounds = await barsToRounds(hourlyBars, HOURLY_WEEK.barSeconds, nowSeconds, from, cachedLocate);
+        const recentBars = await fetchBars(deps, symbol, RECENT_DAY);
+        const latestFinished5m = recentBars.filter((b) => Math.floor(Date.parse(b.begins_at) / 1000) + RECENT_DAY.barSeconds <= nowSeconds).slice(-1);
+        const latestFrom = hourlyRounds.length > 0 ? Math.max(from, hourlyRounds[hourlyRounds.length - 1]!.updatedAt) : from;
+        const latest5mRounds = await barsToRounds(latestFinished5m, RECENT_DAY.barSeconds, nowSeconds, latestFrom, cachedLocate);
+        const rounds = await filterOutCanonicalBlocks(pool, chainId, row.feed_address, [...hourlyRounds, ...latest5mRounds]);
+        if (rounds.length > 0) {
+          added += await upsertPriceRounds(pool, chainId, row.feed_address, rounds);
+        }
+      }
+      added += await bridgeMarketClosureGaps(pool, chainId, row.feed_address, symbol, nowSeconds, deps, cachedLocate, true);
+      if (added > 0) {
+        report.feeds += 1;
+        report.inserted += added;
+      }
+    } catch {
+      // Per-feed isolation: a transient HTTP/RPC failure on one ticker must not abort remaining feeds.
+    }
+  }
+
   for (const address of await uncoveredQuoteAssets(pool, chainId)) {
-    const symbol = await deps.symbolOf(address);
-    if (!symbol) continue;
-    // Only a symbol the price API actually serves is registered; the directory also lists assets without a stock behind them.
-    if ((await fetchBars(deps, symbol, RECENT_DAY)).length === 0 && (await fetchBars(deps, symbol, RECENT_WEEK)).length === 0) continue;
-    await upsertQuoteFeed(pool, { chainId, quoteAssetAddress: address as Address, feedAddress: address as Address, aggregatorAddress: null,
-      discoverySource: STOCK_REFERENCE_SOURCE, verificationStatus: 'verified', now });
-    report.registered += 1;
+    try {
+      const symbol = await deps.symbolOf(address);
+      if (!symbol || !SAFE_SYMBOL_PATTERN.test(symbol)) continue;
+      // Only a symbol the price API actually serves is registered; the directory also lists assets without a stock behind them.
+      if ((await fetchBars(deps, symbol, RECENT_DAY)).length === 0 && (await fetchBars(deps, symbol, RECENT_WEEK)).length === 0) continue;
+      await upsertQuoteFeed(pool, { chainId, quoteAssetAddress: address as Address, feedAddress: address as Address, aggregatorAddress: null,
+        discoverySource: STOCK_REFERENCE_SOURCE, verificationStatus: 'verified', now });
+      report.registered += 1;
+    } catch {
+      // Unsupported ticker (HTTP 400/404) or transient error: skip without aborting remaining discovery or sync.
+    }
   }
 
   const feeds = await pool.query(
     `SELECT f.quote_asset_address, f.feed_address,
-            COALESCE((SELECT min(r.updated_at) FROM quote_usd_price_rounds r WHERE r.chain_id = f.chain_id AND r.feed_address = f.feed_address), 0) AS oldest,
-            COALESCE((SELECT max(r.updated_at) FROM quote_usd_price_rounds r WHERE r.chain_id = f.chain_id AND r.feed_address = f.feed_address), 0) AS newest,
+            COALESCE((SELECT min(r.updated_at) FROM quote_usd_price_rounds r WHERE r.chain_id = f.chain_id AND r.feed_address = f.feed_address
+              AND NOT (r.round_id >= $3::numeric AND r.round_id < $4::numeric)), 0) AS oldest,
+            COALESCE((SELECT max(r.updated_at) FROM quote_usd_price_rounds r WHERE r.chain_id = f.chain_id AND r.feed_address = f.feed_address
+              AND NOT (r.round_id >= $3::numeric AND r.round_id < $4::numeric)), 0) AS newest,
             (SELECT min(t.timestamp) FROM trades t WHERE t.chain_id = f.chain_id AND t.quote_asset_address = f.quote_asset_address) AS first_trade
      FROM quote_usd_feeds f
-     WHERE f.chain_id = $1 AND f.discovery_source = $2 AND f.verification_status = 'verified'`, [chainId, STOCK_REFERENCE_SOURCE]);
+     WHERE f.chain_id = $1 AND f.discovery_source = $2 AND f.verification_status = 'verified'`,
+    [chainId, STOCK_REFERENCE_SOURCE, SYNTHETIC_CARRY_ROUND_ID_OFFSET.toString(), SYNTHETIC_CARRY_ROUND_ID_END.toString()]);
   for (const row of feeds.rows as { quote_asset_address: string; feed_address: string; oldest: string | number; newest: string | number; first_trade: string | number | null }[]) {
-    const symbol = await deps.symbolOf(row.quote_asset_address);
-    if (!symbol) continue;
-    report.feeds += 1;
-    const oldest = Number(row.oldest);
-    const newest = Number(row.newest);
-    // History only reaches back to a day before the first trade that needs a price (older rounds could never value anything), and only as far as the
-    // price API's three months. When an older trade shows up later, the next pass extends the history back to it.
-    const needFrom = Math.max(nowSeconds - HISTORY_SECONDS, (row.first_trade === null ? nowSeconds : Number(row.first_trade)) - 86_400);
-    const store = async (window: Window, from: number, to: number) => {
-      const bars = (await fetchBars(deps, symbol, window)).filter((bar) => {
-        const end = Math.floor(Date.parse(bar.begins_at) / 1000) + window.barSeconds;
-        return end <= to;
-      });
-      report.inserted += await upsertPriceRounds(pool, chainId, row.feed_address, await barsToRounds(bars, window.barSeconds, nowSeconds, from, cachedLocate));
-    };
-    if (oldest === 0 || oldest > needFrom + 2 * 3600) await store(HOURLY_HISTORY, needFrom, oldest === 0 ? nowSeconds : oldest);
-    const recent = newest > 0 && nowSeconds - newest > 6 * 3600 ? RECENT_WEEK : RECENT_DAY;
-    await store(recent, Math.max(newest, needFrom, nowSeconds - recent.lookbackSeconds), nowSeconds);
-  }
-
-  // Weekend / holiday market-hours continuity for Chainlink 24/5 tokenized-equity feeds:
-  // Chainlink directory equity feeds pause over US market weekends (Fri 21:00 UTC -> Mon 14:30 UTC),
-  // going >24h stale while Robinhood's 24_7 stock historicals API continues publishing live bars.
-  // Only activate when the feed's newest stored round is >12h old so live weekday Chainlink rounds
-  // remain 100% authoritative and untouched during 24/5 market hours. Uses hourly bars + latest 5m
-  // close with shared timestamp memoization so all ~20 weekend stocks share one tiny RPC budget.
-  const WEEKEND_FALLBACK_STALE_SECONDS = 12 * 3600;
-  const staleDirectoryFeeds = await pool.query(
-    `SELECT f.quote_asset_address, f.feed_address,
-            COALESCE((SELECT max(r.updated_at) FROM quote_usd_price_rounds r WHERE r.chain_id = f.chain_id AND r.feed_address = f.feed_address), 0) AS newest
-     FROM quote_usd_feeds f
-     WHERE f.chain_id = $1 AND f.discovery_source = 'directory' AND f.verification_status = 'verified'`,
-    [chainId],
-  );
-  for (const row of staleDirectoryFeeds.rows as { quote_asset_address: string; feed_address: string; newest: string | number }[]) {
-    const newest = Number(row.newest);
-    if (newest > 0 && nowSeconds - newest <= WEEKEND_FALLBACK_STALE_SECONDS) continue;
-    const symbol = await deps.symbolOf(row.quote_asset_address);
-    if (!symbol) continue;
-    const from = Math.max(newest, nowSeconds - HOURLY_WEEK.lookbackSeconds);
-    const hourlyBars = await fetchBars(deps, symbol, HOURLY_WEEK);
-    const hourlyRounds = await barsToRounds(hourlyBars, HOURLY_WEEK.barSeconds, nowSeconds, from, cachedLocate);
-    const recentBars = await fetchBars(deps, symbol, RECENT_DAY);
-    const latestFinished5m = recentBars.filter((b) => Math.floor(Date.parse(b.begins_at) / 1000) + RECENT_DAY.barSeconds <= nowSeconds).slice(-1);
-    const latestFrom = hourlyRounds.length > 0 ? Math.max(from, hourlyRounds[hourlyRounds.length - 1]!.updatedAt) : from;
-    const latest5mRounds = await barsToRounds(latestFinished5m, RECENT_DAY.barSeconds, nowSeconds, latestFrom, cachedLocate);
-    const rounds = [...hourlyRounds, ...latest5mRounds];
-    if (rounds.length > 0) {
+    try {
+      const symbol = await deps.symbolOf(row.quote_asset_address);
+      if (!symbol || !SAFE_SYMBOL_PATTERN.test(symbol)) continue;
       report.feeds += 1;
-      report.inserted += await upsertPriceRounds(pool, chainId, row.feed_address, rounds);
+      const oldest = Number(row.oldest);
+      const newest = Number(row.newest);
+      // History only reaches back to a day before the first trade that needs a price (older rounds could never value anything), and only as far as the
+      // price API's three months. When an older trade shows up later, the next pass extends the history back to it.
+      const needFrom = Math.max(nowSeconds - HISTORY_SECONDS, (row.first_trade === null ? nowSeconds : Number(row.first_trade)) - 86_400);
+      const store = async (window: Window, from: number, to: number) => {
+        const bars = (await fetchBars(deps, symbol, window)).filter((bar) => {
+          const end = Math.floor(Date.parse(bar.begins_at) / 1000) + window.barSeconds;
+          return end <= to;
+        });
+        report.inserted += await upsertPriceRounds(pool, chainId, row.feed_address, await barsToRounds(bars, window.barSeconds, nowSeconds, from, cachedLocate));
+      };
+      if (oldest === 0 || oldest > needFrom + 2 * 3600) await store(HOURLY_HISTORY, needFrom, oldest === 0 ? nowSeconds : oldest);
+      const recent = newest > 0 && nowSeconds - newest > 6 * 3600 ? RECENT_WEEK : RECENT_DAY;
+      await store(recent, Math.max(newest, needFrom, nowSeconds - recent.lookbackSeconds), nowSeconds);
+      report.inserted += await bridgeMarketClosureGaps(pool, chainId, row.feed_address, symbol, nowSeconds, deps, cachedLocate, false);
+    } catch {
+      // Per-feed isolation: a transient HTTP/RPC failure on one stock feed must not starve others.
     }
   }
   return report;

@@ -129,7 +129,7 @@ describe('readUsdPrice — known feed', () => {
     expect(result).toEqual({ priceUsd: 2691.70223591, updatedAt: 1790859457, source: 'chainlink' });
   });
 
-  it('serves the cached price on a second call within 60s, without a second RPC round-trip', async () => {
+  it('serves the cached price on a second call within 15s, without a second RPC round-trip', async () => {
     let calls = 0;
     const readContract = vi.fn(async ({ functionName }: { functionName: string }) => {
       calls += 1;
@@ -142,7 +142,7 @@ describe('readUsdPrice — known feed', () => {
     const now = () => fakeNow;
     await readUsdPrice(pool, client, 4663, ETH_ADDRESS, now);
     const callsAfterFirst = calls;
-    fakeNow += 59_000;
+    fakeNow += 14_000;
     const second = await readUsdPrice(pool, client, 4663, ETH_ADDRESS, now);
     expect(calls).toBe(callsAfterFirst); // no new RPC call
     expect(second).toEqual({ priceUsd: 3000, updatedAt: 1000, source: 'chainlink' });

@@ -92,12 +92,16 @@ export function computePriceChange(trades: readonly { timestamp: number; price: 
   if (current === null || past === null) return null;
   const currentNum = Number(current);
   const pastNum = Number(past);
-  if (pastNum === 0) return null;
+  if (!Number.isFinite(currentNum) || !Number.isFinite(pastNum) || pastNum <= 0) return null;
   const change = ((currentNum - pastNum) / pastNum) * 100;
+  if (!Number.isFinite(change)) return null;
   // Fixed precision, never scientific/exponent notation: a raw `String(change)` can produce a
   // 16-digit float or "1e-8"-style notation for a real trade price, which is unusable as a
-  // displayed percentage (final-review Important 1).
-  const trimmed = change.toFixed(4).replace(/\.?0+$/, '') || '0';
+  // displayed percentage (final-review Important 1). Guard `|change| >= 1e21` where `toFixed`
+  // itself emits scientific notation.
+  const fixed = change.toFixed(4);
+  if (fixed.includes('e') || fixed.includes('E')) return null;
+  const trimmed = fixed.replace(/\.?0+$/, '') || '0';
   return trimmed === '-0' ? '0' : trimmed;
 }
 

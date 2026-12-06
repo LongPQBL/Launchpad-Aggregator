@@ -7,7 +7,7 @@ import { classifyReadError, ponsExtendedMetadataAbi, readExtendedTokenMetadataOu
   type BlockReadClient, type ExtendedMetadataReadClient, type ReadOutcome } from './extendedMetadata.js';
 import { claimDueMetadataLaunches, finishCoreMetadataLaunch, finishMetadataLaunch, type ClaimedMetadataLaunch } from './metadataEnrichmentStore.js';
 import { notifyChanged } from '../../envioSync/notifyChanges.js';
-import { lookupLaunch, repriceNullPricedTrades } from '../../envioSync/incrementalSync.js';
+import { lookupLaunch, repriceNullPricedTrades, repriceNullPricedTradesBatch } from '../../envioSync/incrementalSync.js';
 import { v1GraduationAbi, v1TokenAbi } from './v1/abi.js';
 import type { V1ReadClient } from './v1/state.js';
 import type { V2QuoteClient } from './v2/adapter.js';
@@ -198,17 +198,20 @@ export async function enrichMetadataOnce(
   db: Database, envioPool: EnvioReadSource, client: MulticallCapableClient,
   now: Date, limit = 10,
 ): Promise<MetadataEnrichmentReport> {
-  const claims = await claimDueMetadataLaunches(db, now, limit, 600_000);
+  const claims = await claimDueMetadataLaunches(db, now, limit, 120_000);
   const batchClient = claims.length > 0 ? await buildBatchMetadataClient(db, client, claims) : client;
   let completed = 0;
   let pending = 0;
   let transportFailures = 0;
   let unknownFailures = 0;
   const concurrency = Math.max(1, Math.min(8, Number(process.env.METADATA_ENRICHMENT_CONCURRENCY ?? 6)));
+  const corePendingByClaim = new Map<string, boolean>();
+  const coreSavedClaims: ClaimedMetadataLaunch[] = [];
+
+  // Pass 1: Core metadata (name/symbol/decimals; V1 graduation; V2 unknown quote asset) saved first,
+  // before extended fields — finishCoreMetadataLaunch never clears the shared lease.
   await mapWithConcurrency(claims, concurrency, async (claim) => {
-    // Core metadata (name/symbol/decimals; V1 graduation; V2 unknown quote asset) is read and saved
-    // FIRST, before extended fields — see finishCoreMetadataLaunch's own comment for why the order
-    // matters (it never clears the shared lease; finishMetadataLaunch below always does).
+    const claimKey = `${claim.chainId}:${claim.tokenAddress}`;
     let corePending = false;
     if (claim.coreMetadataReadState === 'pending') {
       const core = claim.protocolVersion === 'v1'
@@ -219,26 +222,38 @@ export async function enrichMetadataOnce(
         if (outcome.state === 'pending' && outcome.errorKind === 'unknown') unknownFailures++;
       }
       const coreSaved = await finishCoreMetadataLaunch(db, claim, core, now);
-      // Not wrapped in a transaction (finishCoreMetadataLaunch is its own atomic UPDATE) — notify
-      // right after a successful save, same as "verified metadata arrives" in the spec's near-
-      // realtime design, even if some individual fields (e.g. decimals alone) are still pending.
-      if (coreSaved) {
-        // Decimals may have just gone from unknown to known — reprice any previously-unpriced trades
-        // BEFORE requesting launch_stats refresh & notifying listeners so the very first stats
-        // recomputation sees the freshly repriced curve/swap trades instead of missing them.
-        const launch = await lookupLaunch(db, claim.chainId, claim.tokenAddress);
-        if (launch) await repriceNullPricedTrades(envioPool, db, launch);
-        // Trigger immediate launch_stats recompute so decimals_unknown clears without waiting for TTL.
-        await db.$client.query(
-          'UPDATE launch_stats SET refresh_requested_at = now() WHERE chain_id = $1 AND token_address = $2',
-          [claim.chainId, claim.tokenAddress],
-        ).catch(() => {});
-        await notifyChanged(db, [{ kind: 'launch.changed', chainId: claim.chainId, tokenAddress: claim.tokenAddress, refreshStats: true }]);
-      }
+      if (coreSaved) coreSavedClaims.push(claim);
       corePending = !coreSaved || [core.name, core.symbol, core.decimals, core.graduated, core.quoteAssetSymbol, core.quoteAssetDecimals]
         .some((outcome) => outcome.state === 'pending');
     }
+    corePendingByClaim.set(claimKey, corePending);
+  });
 
+  // Batch-reprice ALL newly decimal-resolved launches in ONE Envio PK lookup pass instead of N serial calls.
+  if (coreSavedClaims.length > 0) {
+    const launchesToReprice = (await Promise.all(
+      coreSavedClaims.map((claim) => lookupLaunch(db, claim.chainId, claim.tokenAddress)),
+    )).filter((l): l is NonNullable<typeof l> => l !== null);
+    if (launchesToReprice.length === 1) {
+      await repriceNullPricedTrades(envioPool, db, launchesToReprice[0]!);
+    } else if (launchesToReprice.length > 1) {
+      await repriceNullPricedTradesBatch(envioPool, db, launchesToReprice);
+    }
+    for (const claim of coreSavedClaims) {
+      await db.$client.query(
+        'UPDATE launch_stats SET refresh_requested_at = now() WHERE chain_id = $1 AND token_address = $2',
+        [claim.chainId, claim.tokenAddress],
+      ).catch(() => {});
+    }
+    await notifyChanged(db, coreSavedClaims.map((claim) => ({
+      kind: 'launch.changed' as const, chainId: claim.chainId, tokenAddress: claim.tokenAddress, refreshStats: true,
+    })));
+  }
+
+  // Pass 2: Extended metadata + launch timestamp, releasing the shared lease atomically in finishMetadataLaunch.
+  await mapWithConcurrency(claims, concurrency, async (claim) => {
+    const claimKey = `${claim.chainId}:${claim.tokenAddress}`;
+    const corePending = corePendingByClaim.get(claimKey) ?? false;
     const functions: ('logo' | 'description' | 'socials')[] = [];
     if (claim.logoReadState === 'pending') functions.push('logo');
     if (claim.descriptionReadState === 'pending') functions.push('description');

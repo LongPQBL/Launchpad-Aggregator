@@ -450,7 +450,7 @@ export function LaunchList({ page, sources, error, rankingUnavailable = false, c
         <p className="text-xs text-muted-foreground">Official 24h volume as of <RollingText text={freshestAsOf.replace('T', ' ').slice(0, 16)} /> UTC</p>
       )}
       <div className="relative z-20 flex min-h-10 flex-wrap items-center justify-between gap-2">
-        <nav aria-label="Filter by tab" className="flex items-center gap-2">
+        <nav aria-label="Filter by tab" className="flex flex-wrap items-center gap-2">
           {TABS.map(({ value, label }) => (
             <a
               key={value}

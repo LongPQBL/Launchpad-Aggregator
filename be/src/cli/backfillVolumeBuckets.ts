@@ -13,7 +13,7 @@ if (only !== null && only !== 'volume' && only !== 'usd') throw new Error('--onl
 const concurrencyIndex = process.argv.indexOf('--concurrency');
 const concurrency = concurrencyIndex === -1 ? 4 : Number(process.argv[concurrencyIndex + 1]);
 if (!Number.isInteger(concurrency) || concurrency < 1) throw new Error('--concurrency must be a positive integer');
-const pool = new Pool({ connectionString: databaseUrl, max: process.argv.includes('--unpriced') ? concurrency + 2 : 2 });
+const pool = new Pool({ connectionString: databaseUrl, max: concurrency + 2 });
 try {
   if (process.argv.includes('--unpriced')) {
     const result = await rebuildUnpriced(pool, { concurrency, log: console.log });
@@ -27,10 +27,10 @@ try {
   }
   let summary = '';
   if (only !== 'usd') {
-    const launches = await backfillLaunchVolume(pool, console.log);
-    const pools = await backfillPoolVolume(pool, console.log);
+    const launches = await backfillLaunchVolume(pool, console.log, concurrency);
+    const pools = await backfillPoolVolume(pool, console.log, concurrency);
     summary += `${launches} launches and ${pools} pools with volume`;
   }
-  if (only !== 'volume') summary += `${summary ? ', ' : ''}${await backfillUsdCandles(pool, console.log)} launches with USD candles`;
+  if (only !== 'volume') summary += `${summary ? ', ' : ''}${await backfillUsdCandles(pool, console.log, concurrency)} launches with USD candles`;
   console.log(`done: ${summary}`);
 } finally { await pool.end(); }

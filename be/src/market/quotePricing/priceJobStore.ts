@@ -35,7 +35,10 @@ export async function claimDuePriceJobs(pool: Pool, now: Date, limit: number, le
        WHERE status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= $1)
          AND (lease_until IS NULL OR lease_until <= $1)
          AND ($3::integer IS NULL OR chain_id = $3)
-       ORDER BY created_at LIMIT $2 FOR UPDATE SKIP LOCKED`,
+       ORDER BY CASE WHEN job_type = 'round_backfill' THEN 0 ELSE 1 END,
+                CASE WHEN job_type = 'round_backfill' THEN COALESCE(range_end, 0) ELSE 0 END DESC,
+                created_at ASC
+       LIMIT $2 FOR UPDATE SKIP LOCKED`,
       [now, limit, chainId ?? null],
     );
     const claims: PriceJob[] = [];

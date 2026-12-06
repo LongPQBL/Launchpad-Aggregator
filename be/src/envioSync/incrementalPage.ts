@@ -5,6 +5,10 @@ export interface RawPage {
   rows: Record<string, unknown>[];
   /** The last row's position, for the caller's next `after`; `null` when the page is empty. */
   lastPosition: CursorPosition | null;
+  /** Exact confirmed upper block bound when multi-slice batching scanned a bounded sub-range `< fence`. */
+  confirmedBlock?: bigint;
+  /** Explicit flag indicating unread blocks remain before `fence`. */
+  hasMore?: boolean;
 }
 
 export interface ReadRawPageInput {
@@ -83,7 +87,7 @@ export async function readRawRowByTxLog(envioPool: EnvioReadSource, table: strin
 
 /** Batch lookup of raw Envio rows by `(txHash, logIndex)` in a single query, keyed by `${txHash.toLowerCase()}:${logIndex}`. */
 export async function readRawRowsByTxLogBatch(
-  envioPool: EnvioReadSource, table: string, chainId: number, keys: readonly { txHash: string; logIndex: number }[],
+  envioPool: EnvioReadSource, table: string, chainId: number, keys: readonly { txHash: string; logIndex: number; blockHash?: string }[],
 ): Promise<Map<string, Record<string, unknown>>> {
   if (isEnvioGraphqlClient(envioPool)) return envioPool.readRawRowsByTxLogBatch(table, chainId, keys);
   assertSafeTable(table);

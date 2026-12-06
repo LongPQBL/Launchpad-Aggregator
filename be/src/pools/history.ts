@@ -30,9 +30,10 @@ function trimFractionZeros(value: string): string {
 
 /** The side whose raw amounts value a swap in USD: prefers a Tier-0 direct oracle feed (currency1 then currency0) before falling back to a Tier-1 derived-pool feed (matching stats.ts and tvlCapture.ts). */
 export async function pickPricedSide(pool: Pool, chainId: number, catalog: { currency0: string; currency1: string }, rpcClient?: UsdPriceClient): Promise<{ decimals: number; side: 0 | 1 } | null> {
+  const dbLookup = { pool, chainId };
   const [decimals0, decimals1, feed0, feed1] = await Promise.all([
-    assetDecimals(rpcClient, catalog.currency0),
-    assetDecimals(rpcClient, catalog.currency1),
+    assetDecimals(rpcClient, catalog.currency0, dbLookup),
+    assetDecimals(rpcClient, catalog.currency1, dbLookup),
     resolveVerifiedFeed(pool, chainId, catalog.currency0),
     resolveVerifiedFeed(pool, chainId, catalog.currency1),
   ]);

@@ -18,8 +18,8 @@ export function SwapShell({ venueLabel, settings, onSettingsChange, venueKind, c
     <div className="flex flex-col gap-1.5">
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
-          <span className="rounded-full bg-muted px-3 py-2 text-sm">Swap</span>
-          <Badge variant="outline" className="px-3 py-1 text-sm">{venueLabel}</Badge>
+          <span className="rounded-full bg-muted px-3 py-1.5 text-sm text-foreground">Swap</span>
+          <Badge variant="outline" className="rounded-full border-border px-3 py-1.5 text-xs text-muted-foreground">{venueLabel}</Badge>
         </div>
         <TradeSettingsPopover settings={settings} onChange={onSettingsChange} venueKind={venueKind} />
       </div>

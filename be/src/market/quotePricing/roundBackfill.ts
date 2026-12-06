@@ -274,10 +274,6 @@ export async function backfillRoundsForFeed(
     [chainId, feedAddress.toLowerCase(), effectiveStart, rangeStart],
   ).catch(() => ({ rows: [] as { max_end: string | number | null }[] }));
   const maxCoveredEnd = covered.rows[0]?.max_end;
-  if (maxCoveredEnd !== null && maxCoveredEnd !== undefined && Number(maxCoveredEnd) > effectiveStart) {
-    effectiveStart = Math.max(effectiveStart, Number(maxCoveredEnd) - 60);
-  }
-
   let anchor: { headTs: number; blocksPerSec: number } | undefined;
   if (head > 10_000n) {
     const sampleBack = 4096n;
@@ -288,6 +284,13 @@ export async function backfillRoundsForFeed(
     const headTs = Number(headBlock.timestamp);
     const dt = headTs - Number(sampleBlock.timestamp);
     if (dt > 0) anchor = { headTs, blocksPerSec: Number(sampleBack) / dt };
+  }
+  if (maxCoveredEnd !== null && maxCoveredEnd !== undefined) {
+    const cappedCovered = anchor ? Math.min(Number(maxCoveredEnd), anchor.headTs) : Number(maxCoveredEnd);
+    if (cappedCovered > effectiveStart) {
+      // 300s overlap guards against RPC node head lagging wall-clock by a few minutes on the prior tick.
+      effectiveStart = Math.max(effectiveStart, cappedCovered - 300);
+    }
   }
 
   const [fromBlock, toBlock, decimalsResult] = await Promise.all([
@@ -308,4 +311,108 @@ export async function backfillRoundsForFeed(
     rounds = decodeAnswerUpdatedLogs(logs, aggregatorAddress, decimalsResult);
   }
   return upsertPriceRounds(pool, chainId, feedAddress, rounds);
+}
+
+const LIVE_HEAD_MAX_LOOKBACK_BLOCKS = 10_000n;
+
+/**
+ * Fast live-head sync for all verified Chainlink aggregator feeds on `chainId`.
+ * Uses a single Multicall3 batch to read `latestRoundData()`, `aggregator()`, and `decimals()`
+ * across all verified feeds, and only issues `eth_getLogs` for feeds whose on-chain head has
+ * advanced past the newest stored round in `quote_usd_price_rounds`. This keeps USD candles,
+ * 24h volume, and trade valuations locked to the live on-chain oracle without waiting for a
+ * 5-minute rolling bucket or queueing behind unrelated `feed_resolution` jobs.
+ */
+export async function syncLatestAggregatorRounds(
+  client: BackfillRpcClient, pool: Pool, chainId: number,
+): Promise<{ checked: number; inserted: number }> {
+  const feedsResult = await pool.query<{
+    feed_address: string;
+    max_updated_at: string | number | null;
+    max_block_number: string | number | null;
+    max_round_id: string | null;
+  }>(
+    `SELECT f.feed_address,
+            MAX(r.updated_at) AS max_updated_at,
+            MAX(r.block_number) AS max_block_number,
+            MAX(r.round_id)::text AS max_round_id
+     FROM (
+       SELECT DISTINCT feed_address FROM quote_usd_feeds
+       WHERE chain_id = $1 AND verification_status = 'verified'
+         AND discovery_source NOT IN ('stock-reference', 'derived-pool')
+     ) f
+     LEFT JOIN quote_usd_price_rounds r
+       ON r.chain_id = $1 AND r.feed_address = f.feed_address
+       AND r.log_index < 2147483647
+     GROUP BY f.feed_address`,
+    [chainId],
+  );
+  const feeds = feedsResult.rows;
+  if (feeds.length === 0) return { checked: 0, inserted: 0 };
+
+  const contracts = feeds.flatMap((row) => {
+    const addr = row.feed_address as Address;
+    return [
+      { address: addr, abi: roundDataAbi, functionName: 'latestRoundData' as const },
+      { address: addr, abi: aggregatorAbi, functionName: 'aggregator' as const },
+      { address: addr, abi: decimalsAbi, functionName: 'decimals' as const },
+    ];
+  });
+
+  let results: (unknown | null)[];
+  if (client.multicall) {
+    const raw = await client.multicall({ contracts, allowFailure: true });
+    results = raw.map((entry) => {
+      const item = entry as { status?: string; result?: unknown } | null;
+      return item && item.status === 'success' ? item.result : null;
+    });
+  } else {
+    results = await Promise.all(
+      contracts.map((c) => client.readContract({ address: c.address, abi: c.abi, functionName: c.functionName }).catch(() => null)),
+    );
+  }
+
+  let head: bigint | null = null;
+  let inserted = 0;
+
+  for (let i = 0; i < feeds.length; i += 1) {
+    const feed = feeds[i]!;
+    const latest = results[i * 3];
+    const aggregatorResult = results[i * 3 + 1];
+    const decimalsResult = results[i * 3 + 2];
+    if (
+      !Array.isArray(latest) || typeof latest[0] !== 'bigint' || typeof latest[1] !== 'bigint' || typeof latest[3] !== 'bigint'
+      || latest[1] <= 0n
+      || typeof aggregatorResult !== 'string' || !aggregatorResult.startsWith('0x')
+      || typeof decimalsResult !== 'number' || !Number.isInteger(decimalsResult) || decimalsResult < 0 || decimalsResult > 255
+    ) {
+      continue;
+    }
+    const latestAggRound = latest[0] & ((1n << 64n) - 1n);
+    const latestUpdatedAt = Number(latest[3]);
+    const dbMaxUpdatedAt = feed.max_updated_at === null ? null : Number(feed.max_updated_at);
+    const dbMaxRoundId = feed.max_round_id === null ? null : BigInt(feed.max_round_id);
+    if (dbMaxUpdatedAt !== null && latestUpdatedAt <= dbMaxUpdatedAt && dbMaxRoundId !== null && latestAggRound <= dbMaxRoundId) {
+      continue;
+    }
+
+    if (head === null) head = await client.getBlockNumber();
+    const minBlock = head > LIVE_HEAD_MAX_LOOKBACK_BLOCKS ? head - LIVE_HEAD_MAX_LOOKBACK_BLOCKS : 0n;
+    const dbMaxBlock = feed.max_block_number === null ? null : BigInt(String(feed.max_block_number));
+    const fromBlock = dbMaxBlock !== null && dbMaxBlock > minBlock
+      ? dbMaxBlock
+      : (head >= MAX_LOG_RANGE_BLOCKS && dbMaxBlock === null ? head - (MAX_LOG_RANGE_BLOCKS - 1n) : minBlock);
+    if (fromBlock > head) continue;
+
+    try {
+      const logs = await getLogsChunked(client, aggregatorResult as Address, fromBlock, head, answerUpdatedEvent);
+      const decoded = decodeAnswerUpdatedLogs(logs, aggregatorResult as Address, decimalsResult);
+      if (decoded.length > 0) {
+        inserted += await upsertPriceRounds(pool, chainId, feed.feed_address, decoded);
+      }
+    } catch {
+      // Transient RPC failure on one feed must not abort live-head updates for other feeds.
+    }
+  }
+  return { checked: feeds.length, inserted };
 }

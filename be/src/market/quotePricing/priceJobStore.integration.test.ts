@@ -93,4 +93,24 @@ describe('priceJobStore', () => {
       await pool.query('DELETE FROM price_jobs WHERE feed_address = $1', [coverageFeed]);
     });
   });
+
+  it('prioritizes newest round_backfill jobs ahead of older feed_resolution and backlog jobs', async () => {
+    const prioChain = 990_002;
+    const staleQuote = '0xprioquote000000000000000000000000000001';
+    const prioFeed = '0xpriofeed0000000000000000000000000000002';
+    try {
+      await enqueueFeedResolutionJob(pool, prioChain, staleQuote);
+      await enqueueRoundBackfillJob(pool, prioChain, prioFeed, 1000, 1300);
+      await enqueueRoundBackfillJob(pool, prioChain, prioFeed, 5000, 5300);
+      const claimed = await claimDuePriceJobs(pool, new Date(), 3, 60_000, prioChain);
+      expect(claimed).toHaveLength(3);
+      expect(claimed[0]!.jobType).toBe('round_backfill');
+      expect(claimed[0]!.rangeEnd).toBe(5300);
+      expect(claimed[1]!.jobType).toBe('round_backfill');
+      expect(claimed[1]!.rangeEnd).toBe(1300);
+      expect(claimed[2]!.jobType).toBe('feed_resolution');
+    } finally {
+      await pool.query('DELETE FROM price_jobs WHERE chain_id = $1', [prioChain]);
+    }
+  });
 });

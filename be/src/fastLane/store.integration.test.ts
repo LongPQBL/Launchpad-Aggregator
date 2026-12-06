@@ -32,10 +32,12 @@ beforeAll(async () => {
 });
 afterAll(async () => {
   await pool.query('DELETE FROM pool_trades WHERE chain_id=$1 AND pool_id=$2', [chainId, generalPoolId]);
+  await pool.query('DELETE FROM pool_candle_dirty_buckets WHERE chain_id=$1', [chainId]);
   await pool.query('DELETE FROM pool_catalog WHERE chain_id=$1 AND pool_id=$2', [chainId, generalPoolId]);
   await db.delete(fastLaneRows).where(eq(fastLaneRows.chainId, chainId));
   await db.delete(fastLaneState).where(eq(fastLaneState.chainId, chainId));
   await db.delete(trades).where(eq(trades.chainId, chainId));
+  await pool.query('DELETE FROM candle_dirty_buckets WHERE chain_id = $1', [chainId]);
   await pool.query('DELETE FROM launch_volume24h_jobs WHERE chain_id = $1', [chainId]);
   await pool.query('DELETE FROM launch_curve_reserves WHERE chain_id = $1', [chainId]);
   await pool.query('DELETE FROM venues WHERE source_id = $1', [source]);

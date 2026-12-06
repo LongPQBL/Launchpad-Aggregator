@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createEnvioGraphqlPageCache, EnvioGraphqlClient, ENVIO_GRAPHQL_MAX_PAGE_SIZE, isEnvioGraphqlClient, resolveEnvioEntityName } from './envioGraphql.js';
+import { createEnvioGraphqlPageCache, createEnvioGraphqlRateLimiter, EnvioGraphqlClient, ENVIO_GRAPHQL_MAX_PAGE_SIZE, isEnvioGraphqlClient, resolveEnvioEntityName } from './envioGraphql.js';
 
-function jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), { status, headers: { 'content-type': 'application/json' } });
+function jsonResponse(payload: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
+  return new Response(JSON.stringify(payload), { status, headers: { 'content-type': 'application/json', ...extraHeaders } });
 }
 
 describe('EnvioGraphqlClient', () => {
@@ -242,5 +242,203 @@ describe('EnvioGraphqlClient', () => {
     ]);
     expect(fetchImpl).toHaveBeenCalledTimes(2);
     expect(bounded.get('v4-swap')?.rows[0]?.id).toBe('4663-bounded');
+  });
+
+  it('honors x-ratelimit-reset on HTTP 429 when retry-after is absent and pre-emptively paces on x-ratelimit-remaining', async () => {
+    vi.useFakeTimers();
+    try {
+      const limiter = createEnvioGraphqlRateLimiter(100, 2);
+      // Envio Cloud returns x-ratelimit-reset without retry-after on 429.
+      const backoffMs = limiter.onRateLimited(null, 0, 12);
+      expect(backoffMs).toBeGreaterThanOrEqual(12_250);
+      expect(backoffMs).toBeLessThanOrEqual(12_750);
+
+      // Advance past the 429 backoff window, then verify pre-emptive pause when remaining <= 3.
+      await vi.advanceTimersByTimeAsync(13_000);
+      limiter.onHeaders?.(2, 5);
+      let settled = false;
+      const pacing = limiter.pace().then(() => { settled = true; });
+      await vi.advanceTimersByTimeAsync(4_500);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await pacing;
+      expect(settled).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('passes x-ratelimit-remaining and x-ratelimit-reset headers from responses to the rate limiter and retries 429 cleanly', async () => {
+    vi.useFakeTimers();
+    try {
+      const onHeaders = vi.fn();
+      const onRateLimited = vi.fn(() => 50);
+      let call = 0;
+      const fetchImpl = vi.fn(async () => {
+        call += 1;
+        if (call === 1) {
+          return jsonResponse({ error: 'rate limited' }, 429, { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '15' });
+        }
+        return jsonResponse(
+          { data: { _meta: [{ chainId: 4663, progressBlock: 131_580_000, sourceBlock: 131_580_001, isReady: true }] } },
+          200,
+          { 'x-ratelimit-remaining': '99', 'x-ratelimit-reset': '59' },
+        );
+      });
+      const client = new EnvioGraphqlClient({
+        endpoint: 'https://indexer.dev.hyperindex.xyz/test/v1/graphql',
+        fetchImpl: fetchImpl as never,
+        rateLimiter: { pace: async () => {}, onHeaders, onRateLimited, onSuccess: () => {} },
+      });
+      const promise = client.readProgress(4663);
+      await vi.advanceTimersByTimeAsync(100);
+      const progress = await promise;
+      expect(progress.processedBlock).toBe(131_580_000n);
+      expect(onRateLimited).toHaveBeenCalledWith(null, 0, 15);
+      expect(onHeaders).toHaveBeenCalledWith(99, 59);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('caps concurrent in-flight requests via acquire()', async () => {
+    const limiter = createEnvioGraphqlRateLimiter(10, 2);
+    const r1 = await limiter.acquire!();
+    const r2 = await limiter.acquire!();
+    let thirdAcquired = false;
+    const third = limiter.acquire!().then((release) => {
+      thirdAcquired = true;
+      return release;
+    });
+    await Promise.resolve();
+    expect(thirdAcquired).toBe(false);
+    r1();
+    const r3 = await third;
+    expect(thirdAcquired).toBe(true);
+    r2();
+    r3();
+  });
+
+  it('stitches contiguous historyMultiSlice ranges losslessly in 1 HTTP call and truncates safely on slice overflow', async () => {
+    let call = 0;
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      call += 1;
+      const body = JSON.parse(String(init?.body)) as { query: string; variables: Record<string, unknown> };
+      expect(body.query).toContain('s0_0: RawV4Swap(');
+      expect(body.query).toContain('s0_1: RawV4Swap(');
+      if (call === 1) {
+        // All slices < limit (100) -> stitch every slice cleanly and confirm exact end of final slice.
+        const data: Record<string, unknown> = {};
+        for (let k = 0; k < 10; k += 1) {
+          const baseBlock = 120_000_000 + k * 12_000 + 50;
+          data[`s0_${k}`] = k < 2 ? [{ id: `4663-${k}`, blockNumber: String(baseBlock), logIndex: k }] : [];
+        }
+        return jsonResponse({ data });
+      }
+      // Call 2: slice 1 hits limit (100 rows) -> keep slices 0+1, discard slice 2+, and confirm lastRow.blockNumber - 1.
+      const overflowSlice = Array.from({ length: 100 }, (_, i) => ({
+        id: `4663-ov-${i}`,
+        blockNumber: String(120_200_000 + i),
+        logIndex: i,
+      }));
+      const data: Record<string, unknown> = {
+        s0_0: [{ id: '4663-first', blockNumber: '120100010', logIndex: 1 }],
+        s0_1: overflowSlice,
+        s0_2: [{ id: '4663-must-discard', blockNumber: '120300010', logIndex: 0 }],
+      };
+      for (let k = 3; k < 10; k += 1) data[`s0_${k}`] = [];
+      return jsonResponse({ data });
+    });
+
+    const client = new EnvioGraphqlClient({
+      endpoint: 'https://indexer.dev.hyperindex.xyz/test/v1/graphql',
+      fetchImpl: fetchImpl as never,
+      historyMultiSlice: true,
+    });
+
+    const page1 = await client.readRawPagesBatch([{
+      key: 'v4-swap',
+      table: 'envio."RawV4Swap"',
+      chainId: 4663,
+      after: { blockNumber: 120_000_000n, logIndex: -1, rawId: '' },
+      fence: 130_000_000n,
+      limit: 100,
+    }]);
+    const p1 = page1.get('v4-swap')!;
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(p1.rows.map((r) => r.id)).toEqual(['4663-0', '4663-1']);
+    expect(p1.confirmedBlock).toBe(120_120_000n);
+    expect(p1.lastPosition).toEqual({ blockNumber: 120_120_000n, logIndex: 2_147_483_647, rawId: '' });
+    expect(p1.hasMore).toBe(true);
+
+    const page2 = await client.readRawPagesBatch([{
+      key: 'v4-swap',
+      table: 'envio."RawV4Swap"',
+      chainId: 4663,
+      after: p1.lastPosition!,
+      fence: 130_000_000n,
+      limit: 100,
+    }]);
+    const p2 = page2.get('v4-swap')!;
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(p2.rows).toHaveLength(101);
+    expect(p2.rows.some((r) => r.id === '4663-must-discard')).toBe(false);
+    expect(p2.lastPosition).toEqual({ blockNumber: 120_200_099n, logIndex: 99, rawId: '4663-ov-99' });
+    expect(p2.confirmedBlock).toBe(120_200_098n);
+    expect(p2.hasMore).toBe(true);
+  });
+
+  it('uses Envio primary-key id lookup in readRawRowsByTxLogBatch when blockHash is supplied and falls back to txHash only for misses', async () => {
+    const queries: string[] = [];
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { query: string; variables: Record<string, unknown> };
+      queries.push(body.query);
+      if (body.query.includes('query EnvioByIds')) {
+        return jsonResponse({
+          data: {
+            RawV4Swap: [{
+              id: '4663-0xblk1-0xtx1-5',
+              txHash: '0xtx1',
+              logIndex: 5,
+              sqrtPriceX96: '12345',
+            }],
+          },
+        });
+      }
+      return jsonResponse({
+        data: {
+          RawV4Swap: [{
+            id: '4663-0xreorged-0xtx2-9',
+            txHash: '0xtx2',
+            logIndex: 9,
+            sqrtPriceX96: '67890',
+          }],
+        },
+      });
+    });
+    const client = new EnvioGraphqlClient({
+      endpoint: 'https://indexer.dev.hyperindex.xyz/test/v1/graphql',
+      fetchImpl: fetchImpl as never,
+    });
+
+    // 100% hit via primary key -> zero EnvioByTx scan queries.
+    const pkOnly = await client.readRawRowsByTxLogBatch('envio."RawV4Swap"', 4663, [
+      { txHash: '0xTX1', logIndex: 5, blockHash: '0xBLK1' },
+    ]);
+    expect(pkOnly.get('0xtx1:5')?.sqrtPriceX96).toBe('12345');
+    expect(queries).toHaveLength(1);
+    expect(queries[0]).toContain('query EnvioByIds');
+
+    // Partial PK miss falls back cleanly to EnvioByTx only for the missed key.
+    queries.length = 0;
+    const mixed = await client.readRawRowsByTxLogBatch('envio."RawV4Swap"', 4663, [
+      { txHash: '0xtx1', logIndex: 5, blockHash: '0xblk1' },
+      { txHash: '0xtx2', logIndex: 9, blockHash: '0xoldblk' },
+    ]);
+    expect(mixed.get('0xtx1:5')?.sqrtPriceX96).toBe('12345');
+    expect(mixed.get('0xtx2:9')?.sqrtPriceX96).toBe('67890');
+    expect(queries).toHaveLength(2);
+    expect(queries[0]).toContain('query EnvioByIds');
+    expect(queries[1]).toContain('query EnvioByTx');
   });
 });

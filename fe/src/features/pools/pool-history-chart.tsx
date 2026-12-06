@@ -362,7 +362,7 @@ export function PoolHistoryChart({ items, complete, metric, intervalSeconds, loa
       <div className="mb-2 min-h-20" data-testid="pool-history-readout">
         {!loading && !error && items.length > 0 && <>
           <p className={headerClassName}>
-            {figure === null ? 'Unavailable' : <RollingText text={`${formatUsdCompact(figure, 2)}${partial ? '+' : ''}`} value={figure} flash />}
+            {figure === null ? 'Unavailable' : <RollingText key={metric} text={`${formatUsdCompact(figure, 2)}${partial ? '+' : ''}`} value={figure} flash={hovered === null} />}
           </p>
           <p className="text-sm text-muted-foreground" suppressHydrationWarning>
             {label} · {caption} <span className="text-xs">{tzLabel}</span>

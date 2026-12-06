@@ -31,7 +31,10 @@ export function createChainPublicClient(
   chain: ChainConfig,
   env: Record<string, string | undefined> = process.env,
 ): PublicClient<HttpTransport, Chain> {
-  return createPublicClient({ chain: chain.viemChain, transport: http(rpcUrlFor(chain, env)) });
+  return createPublicClient({
+    chain: chain.viemChain,
+    transport: http(rpcUrlFor(chain, env), { retryCount: 5, retryDelay: 500 }),
+  });
 }
 
 /**

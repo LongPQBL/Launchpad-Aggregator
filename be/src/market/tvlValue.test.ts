@@ -25,4 +25,28 @@ describe('calculateTvlUsd', () => {
       basis: 'curve_real_quote', sqrtPriceX96: null, tokenIsCurrency0: null }, 0, 18, 1e-8))
       .toBe('1');
   });
+
+  it('values dual-feed pools directly via both verified USD feeds, ignoring spoofed sqrtPriceX96', () => {
+    // 0 ETH + 500M tokens with verified tokenUsdPrice = $0.00035, even when sqrtPriceX96 = 2^96 (1 ETH/token)
+    expect(calculateTvlUsd({
+      tokenRaw: 500_000_000n * 10n ** 18n, quoteRaw: 0n, blockNumber: 1n,
+      basis: 'pool_principal', sqrtPriceX96: 2n ** 96n, tokenIsCurrency0: false,
+    }, 18, 18, 1442.92, { tokenUsdPrice: 0.00035, maxUnverifiedTokenMultiple: 10n }))
+      .toBe('175000');
+  });
+
+  it('blocks single-sided zero-quote and dust-quote fake-tick TVL inflation on unverified pools', () => {
+    // Classic $725B single-sided fake-tick attack: 0 ETH + 502.6M tokens at 1 ETH/token
+    expect(calculateTvlUsd({
+      tokenRaw: 502_644_009n * 10n ** 18n, quoteRaw: 0n, blockNumber: 1n,
+      basis: 'pool_principal', sqrtPriceX96: 2n ** 96n, tokenIsCurrency0: false,
+    }, 18, 18, 1442.92, { maxUnverifiedTokenMultiple: 10n }))
+      .toBe('0');
+    // 12 wei quote dust + massive token at fake tick: capped at 11 * 12 wei = $0
+    expect(calculateTvlUsd({
+      tokenRaw: 502_644_009n * 10n ** 18n, quoteRaw: 12n, blockNumber: 1n,
+      basis: 'pool_custody', sqrtPriceX96: 2n ** 96n, tokenIsCurrency0: false,
+    }, 18, 18, 1442.92, { maxUnverifiedTokenMultiple: 10n }))
+      .toBe('0');
+  });
 });

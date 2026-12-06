@@ -3,6 +3,7 @@ import { invalidateLaunchVolume, type LaunchKey, type SqlExecutor } from './stor
 
 const VOLUME_WINDOW_SECONDS = 86_400;
 const PRICE_FRESHNESS_SECONDS = 86_400;
+const CLOCK_SKEW_MARGIN_SECONDS = 300;
 
 export interface PriceChange {
   chainId: number;
@@ -31,43 +32,63 @@ function textArray(values: readonly string[]): SQL {
 // small. Over-invalidating is safe because each recomputation is exact; missing a launch is not.
 export async function invalidateForPriceChange(tx: SqlExecutor, change: PriceChange): Promise<number> {
   const windowStart = Math.floor(Date.now() / 1000) - VOLUME_WINDOW_SECONDS;
+  const feed = change.feedAddress.toLowerCase();
   const boundsResult = await tx.execute(sql`
     SELECT min(updated_at)::bigint AS min_updated, max(updated_at)::bigint AS max_updated
     FROM quote_usd_price_rounds
-    WHERE chain_id = ${change.chainId} AND feed_address = ${change.feedAddress}
+    WHERE chain_id = ${change.chainId} AND feed_address = ${feed}
       AND block_number BETWEEN ${change.fromBlock.toString()}::bigint AND ${change.toBlock.toString()}::bigint`);
   const bounds: { min_updated: string | null; max_updated: string | null } | undefined = readRows<{ min_updated: string | null; max_updated: string | null }>(boundsResult)[0];
   const minUpdated = bounds?.min_updated == null ? null : Number(bounds.min_updated);
   const maxUpdated = bounds?.max_updated == null ? null : Number(bounds.max_updated);
 
+  const quote = change.quoteAssetAddress.toLowerCase();
+
   // Historical USD candles also depend on these rounds. Rebuild every affected official-trade
   // minute so an earlier unpriced_count does not keep 52-week high/low unavailable after the
-  // missing oracle history has been filled. The time bounds are deliberately conservative: a
-  // round can price trades until it is replaced, and at most for the freshness ceiling.
+  // missing oracle history has been filled (or after a feed revocation/remap with 0 rounds yet).
+  // Subtract CLOCK_SKEW_MARGIN_SECONDS from minUpdated to catch forward-skewed round timestamps,
+  // and ORDER BY key to prevent deadlocks with concurrent candle workers.
   if (minUpdated !== null && maxUpdated !== null) {
     await tx.execute(sql`
       INSERT INTO candle_dirty_buckets (chain_id, token_address, bucket_start)
       SELECT DISTINCT t.chain_id, t.token_address, floor(t.timestamp / 60.0)::int * 60
-      FROM launches l
-      JOIN venues v ON v.chain_id = l.chain_id AND v.token_address = l.token_address AND v.official = true
-      JOIN trades t ON t.chain_id = v.chain_id AND t.token_address = v.token_address AND t.venue_id = v.id
-      WHERE l.chain_id = ${change.chainId} AND l.quote_asset_address = ${change.quoteAssetAddress.toLowerCase()}
+      FROM trades t
+      JOIN venues v ON v.id = t.venue_id AND v.official = true
+      WHERE t.chain_id = ${change.chainId} AND t.quote_asset_address = ${quote}
         AND t.block_number >= ${change.fromBlock.toString()}::bigint
-        AND t.timestamp >= ${minUpdated}
+        AND t.timestamp >= ${Math.max(0, minUpdated - CLOCK_SKEW_MARGIN_SECONDS)}
         AND t.timestamp <= ${maxUpdated + PRICE_FRESHNESS_SECONDS}
+      ORDER BY 1, 2, 3
+      ON CONFLICT (chain_id, token_address, bucket_start) DO NOTHING`);
+  } else {
+    // Feed revoked or remapped to an unpopulated feed: dirty recent official-trade minutes for this quote.
+    await tx.execute(sql`
+      INSERT INTO candle_dirty_buckets (chain_id, token_address, bucket_start)
+      SELECT DISTINCT t.chain_id, t.token_address, floor(t.timestamp / 60.0)::int * 60
+      FROM trades t
+      JOIN venues v ON v.id = t.venue_id AND v.official = true
+      WHERE t.chain_id = ${change.chainId} AND t.quote_asset_address = ${quote}
+        AND t.block_number >= ${change.fromBlock.toString()}::bigint
+        AND t.timestamp >= ${windowStart}
+      ORDER BY 1, 2, 3
       ON CONFLICT (chain_id, token_address, bucket_start) DO NOTHING`);
   }
 
+  // Rounds strictly older than 48h cannot price any trade inside the live 24-hour volume window.
+  if (maxUpdated !== null && maxUpdated + PRICE_FRESHNESS_SECONDS < windowStart) {
+    return 0;
+  }
+
+  const effectiveMin = minUpdated !== null ? Math.max(windowStart, minUpdated - CLOCK_SKEW_MARGIN_SECONDS) : windowStart;
   const affectedResult = await tx.execute(sql`
-    SELECT DISTINCT l.chain_id, l.token_address
-    FROM launches l
-    JOIN venues v ON v.chain_id = l.chain_id AND v.token_address = l.token_address AND v.official = true
-    JOIN trades t ON t.chain_id = v.chain_id AND t.token_address = v.token_address AND t.venue_id = v.id
-    WHERE l.chain_id = ${change.chainId} AND l.quote_asset_address = ${change.quoteAssetAddress.toLowerCase()}
+    SELECT DISTINCT t.chain_id, t.token_address
+    FROM trades t
+    JOIN venues v ON v.id = t.venue_id AND v.official = true
+    WHERE t.chain_id = ${change.chainId} AND t.quote_asset_address = ${quote}
       AND t.block_number >= ${change.fromBlock.toString()}::bigint
-      AND t.timestamp >= ${windowStart}
-      AND (${minUpdated}::bigint IS NULL OR t.timestamp >= ${minUpdated})
-      AND (${maxUpdated}::bigint IS NULL OR t.timestamp <= ${maxUpdated === null ? 0 : maxUpdated + VOLUME_WINDOW_SECONDS})`);
+      AND t.timestamp >= ${effectiveMin}
+      AND (${maxUpdated}::bigint IS NULL OR t.timestamp <= ${maxUpdated === null ? 0 : maxUpdated + PRICE_FRESHNESS_SECONDS})`);
   const keys = toKeys(readRows<KeyRow>(affectedResult));
   await invalidateLaunchVolume(tx, keys, new Date());
   return keys.length;

@@ -8,47 +8,78 @@ export interface PriceRound {
   blockNumber: bigint; logIndex: number;
 }
 
+function isPgDeadlockError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const e = error as { code?: unknown; cause?: unknown };
+  if (e.code === '40P01') return true;
+  if (e.cause && typeof e.cause === 'object' && (e.cause as { code?: unknown }).code === '40P01') return true;
+  return false;
+}
+
+const MAX_DEADLOCK_RETRIES = 4;
+
 export async function upsertPriceRounds(pool: Pool, chainId: number, feedAddress: string, rounds: readonly PriceRound[]): Promise<number> {
   if (rounds.length === 0) return 0;
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const feed = feedAddress.toLowerCase();
-    let inserted = 0;
-    let fromBlock: bigint | null = null;
-    let toBlock: bigint | null = null;
-    let minUpdatedAt: number | null = null;
-    for (const round of rounds) {
-      const result = await client.query(
-        `INSERT INTO quote_usd_price_rounds (chain_id, feed_address, round_id, answer_raw, decimals, started_at, updated_at, block_number, log_index)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-         ON CONFLICT (chain_id, feed_address, round_id) DO NOTHING`,
-        [chainId, feed, round.roundId.toString(), round.answerRaw.toString(), round.decimals,
-          round.startedAt, round.updatedAt, round.blockNumber.toString(), round.logIndex],
-      );
-      const added = result.rowCount ?? 0;
-      inserted += added;
-      if (added > 0) {
-        if (fromBlock === null || round.blockNumber < fromBlock) fromBlock = round.blockNumber;
-        if (toBlock === null || round.blockNumber > toBlock) toBlock = round.blockNumber;
-        if (minUpdatedAt === null || round.updatedAt < minUpdatedAt) minUpdatedAt = round.updatedAt;
+  // Canonical ascending roundId order prevents opposite-order lock deadlocks across concurrent workers.
+  const ordered = [...rounds].sort((a, b) => (a.roundId < b.roundId ? -1 : a.roundId > b.roundId ? 1 : 0));
+  for (let attempt = 0; ; attempt += 1) {
+    const client = await pool.connect();
+    let releaseError: Error | undefined;
+    try {
+      await client.query('BEGIN');
+      const feed = feedAddress.toLowerCase();
+      let inserted = 0;
+      let fromBlock: bigint | null = null;
+      let toBlock: bigint | null = null;
+      let minUpdatedAt: number | null = null;
+      let maxUpdatedAt: number | null = null;
+      for (const round of ordered) {
+        const result = await client.query(
+          `INSERT INTO quote_usd_price_rounds (chain_id, feed_address, round_id, answer_raw, decimals, started_at, updated_at, block_number, log_index)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           ON CONFLICT (chain_id, feed_address, round_id) DO NOTHING`,
+          [chainId, feed, round.roundId.toString(), round.answerRaw.toString(), round.decimals,
+            round.startedAt, round.updatedAt, round.blockNumber.toString(), round.logIndex],
+        );
+        const added = result.rowCount ?? 0;
+        inserted += added;
+        if (added > 0) {
+          if (fromBlock === null || round.blockNumber < fromBlock) fromBlock = round.blockNumber;
+          if (toBlock === null || round.blockNumber > toBlock) toBlock = round.blockNumber;
+          if (minUpdatedAt === null || round.updatedAt < minUpdatedAt) minUpdatedAt = round.updatedAt;
+          if (maxUpdatedAt === null || round.updatedAt > maxUpdatedAt) maxUpdatedAt = round.updatedAt;
+        }
       }
-    }
-    if (fromBlock !== null && toBlock !== null) {
-      const mapped = await client.query('SELECT quote_asset_address FROM quote_usd_feeds WHERE chain_id = $1 AND feed_address = $2', [chainId, feed]);
-      const executor = drizzle(client);
-      for (const row of mapped.rows) {
-        await invalidateForPriceChange(executor, { chainId, quoteAssetAddress: row.quote_asset_address, feedAddress: feed, fromBlock, toBlock });
-        await redirtyVolumeForPriceChange(client, { chainId, quoteAssetAddress: row.quote_asset_address, fromBlock, minUpdatedAt: minUpdatedAt ?? undefined });
+      if (fromBlock !== null && toBlock !== null) {
+        const mapped = await client.query(
+          'SELECT quote_asset_address FROM quote_usd_feeds WHERE chain_id = $1 AND feed_address = $2 ORDER BY quote_asset_address ASC',
+          [chainId, feed],
+        );
+        const executor = drizzle(client);
+        for (const row of mapped.rows) {
+          await invalidateForPriceChange(executor, { chainId, quoteAssetAddress: row.quote_asset_address, feedAddress: feed, fromBlock, toBlock });
+          await redirtyVolumeForPriceChange(client, {
+            chainId, quoteAssetAddress: row.quote_asset_address, fromBlock,
+            minUpdatedAt: minUpdatedAt ?? undefined, maxUpdatedAt: maxUpdatedAt ?? undefined,
+          });
+        }
       }
+      await client.query('COMMIT');
+      return inserted;
+    } catch (error) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rbErr) {
+        releaseError = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+      }
+      if (!isPgDeadlockError(error) || attempt >= MAX_DEADLOCK_RETRIES) {
+        throw error;
+      }
+    } finally {
+      // Release the pooled connection BEFORE retry sleep (and destroy it if ROLLBACK failed).
+      client.release(releaseError);
     }
-    await client.query('COMMIT');
-    return inserted;
-  } catch (error) {
-    await client.query('ROLLBACK');
-    throw error;
-  } finally {
-    client.release();
+    await new Promise((resolve) => setTimeout(resolve, 50 * 2 ** attempt + Math.floor(Math.random() * 50)));
   }
 }
 

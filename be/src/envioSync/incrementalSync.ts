@@ -793,12 +793,18 @@ async function prefetchMissingParents(
   appDb: Database,
   chainId: number,
   stream: Stream,
+  lane: Lane,
   rows: readonly Record<string, unknown>[],
   tables: Record<Stream, string>,
   fence: bigint,
   includeV3 = false,
 ): Promise<OnDemandParents | null> {
-  if (rows.length === 0 || historyStartBlockFromEnv() === null || indexedFromBlockFromEnv() !== null) return null;
+  const historyStart = historyStartBlockFromEnv();
+  if (rows.length === 0 || historyStart === null || indexedFromBlockFromEnv() !== null) return null;
+  // On `history` lane, `v4-initialize` and `v4-swap` are strictly fenced by `v3-launch`'s confirmed
+  // watermark via HISTORY_STREAM_PARENTS. When historyStart <= v3Factory.startBlock, zero pre-window
+  // V3 launches can exist — every V3 launch up to fence is already in `launches` locally.
+  const canHavePreWindowV3 = !(lane === 'history' && v3Factory && v3Factory.chainId === chainId && historyStart <= v3Factory.startBlock);
   const parents: OnDemandParents = { v1Launches: [], v2Launches: [], v3Launches: [], v2Lifecycles: [], v4Initializes: [] };
   const nowMs = Date.now();
   const safeCacheBlock = fence > TAIL_SEED_DEPTH ? fence - TAIL_SEED_DEPTH : 0n;
@@ -851,7 +857,7 @@ async function prefetchMissingParents(
     if (missing.length > 0) {
       parents.v2Launches = await readRawRowsByFieldValues(envioPool, tables['v2-launch'], chainId, 'tokenAddress', missing);
       for (const r of parents.v2Launches) foundV2Tokens.add(String(r.tokenAddress).toLowerCase());
-      if (includeV3) {
+      if (includeV3 && canHavePreWindowV3) {
         const missingAfterV2 = missing.filter((t) => !foundV2Tokens.has(t));
         if (missingAfterV2.length > 0) {
           parents.v3Launches = await readRawRowsByFieldValues(envioPool, tables['v3-launch'], chainId, 'tokenAddress', missingAfterV2);
@@ -913,7 +919,7 @@ async function prefetchMissingParents(
       if (missingTokens.length > 0) {
         parents.v2Launches = await readRawRowsByFieldValues(envioPool, tables['v2-launch'], chainId, 'tokenAddress', missingTokens);
         for (const r of parents.v2Launches) foundV2Tokens.add(String(r.tokenAddress).toLowerCase());
-        if (includeV3) {
+        if (includeV3 && canHavePreWindowV3) {
           const missingAfterV2 = missingTokens.filter((t) => !foundV2Tokens.has(t));
           if (missingAfterV2.length > 0) {
             parents.v3Launches = await readRawRowsByFieldValues(envioPool, tables['v3-launch'], chainId, 'tokenAddress', missingAfterV2);
@@ -1017,7 +1023,7 @@ export async function applyEnvioPage(envioPool: EnvioReadSource, appDb: Database
   const page = input.prefetchedPage ?? await readRawPage(envioPool, {
     table: tables[input.stream], chainId: input.chainId, after: effectiveAfter, fence: input.fence, limit: input.limit,
   });
-  const onDemandParents = await prefetchMissingParents(envioPool, appDb, input.chainId, input.stream, page.rows, tables, input.fence, input.includeV3 === true);
+  const onDemandParents = await prefetchMissingParents(envioPool, appDb, input.chainId, input.stream, input.lane, page.rows, tables, input.fence, input.includeV3 === true);
 
   const newQuoteAssets: QuoteAssetToEnqueue[] = [];
   const changes: ChangeNotification[] = [];
@@ -1050,10 +1056,12 @@ export async function applyEnvioPage(envioPool: EnvioReadSource, appDb: Database
     // up to (but not including) the last row's block, since more rows may share that exact block
     // number beyond what this page read. Claiming the fence here would let coverage lie about
     // history it never actually applied (final review, Critical 3/Important 4).
-    const pageFull = page.rows.length >= input.limit;
-    const confirmedBlock = pageFull && page.lastPosition
-      ? (page.lastPosition.blockNumber > 0n ? page.lastPosition.blockNumber - 1n : 0n)
-      : input.fence;
+    const pageFull = page.hasMore ?? (page.rows.length >= input.limit);
+    const confirmedBlock = page.confirmedBlock !== undefined
+      ? page.confirmedBlock
+      : (pageFull && page.lastPosition
+        ? (page.lastPosition.blockNumber > 0n ? page.lastPosition.blockNumber - 1n : 0n)
+        : input.fence);
     await flushPendingTrades(tx, changes);
     await advanceSyncCursor(tx, key, page.lastPosition ?? effectiveAfter, confirmedBlock);
     const volumeKeys = launchKeysFromChanges(changes).sort((a, b) => a.chainId - b.chainId || a.tokenAddress.localeCompare(b.tokenAddress));
@@ -1328,87 +1336,112 @@ export async function syncSourceCoverage(appDb: Database, chainId: number, headB
 // the exact same pool-price formula hydrateV1SwapFromDecoded/hydrateV4SwapFromDecoded use — never an
 // approximation from tokenAmountRaw/quoteAmountRaw, which is the trade's execution ratio, not the
 // pool's price (final review, Critical 2).
+export async function repriceNullPricedTradesBatch(
+  envioPool: EnvioReadSource, db: DbOrTx, launchList: readonly Launch[], tablesOverride: Partial<Record<Stream, string>> = {},
+): Promise<number> {
+  const valid = launchList.filter((launch) =>
+    launch.tokenDecimals !== null && launch.quoteAsset.decimals !== null
+    && Number.isInteger(launch.tokenDecimals) && launch.tokenDecimals >= 0 && launch.tokenDecimals <= 36
+    && Number.isInteger(launch.quoteAsset.decimals) && launch.quoteAsset.decimals >= 0 && launch.quoteAsset.decimals <= 36);
+  if (valid.length === 0) return 0;
+  const tableByStream = { ...DEFAULT_STREAM_TABLES, ...tablesOverride };
+  const byChain = new Map<number, Map<string, Launch>>();
+  for (const launch of valid) {
+    let map = byChain.get(launch.chainId);
+    if (!map) { map = new Map(); byChain.set(launch.chainId, map); }
+    map.set(launch.tokenAddress.toLowerCase(), launch);
+  }
+  const q192 = 2n ** 192n;
+  const REPRICE_CHUNK = 2_000;
+  let totalUpdated = 0;
+
+  for (const [chainId, launchByToken] of byChain) {
+    const tokenAddresses = [...launchByToken.keys()];
+    const rows: { trade: typeof trades.$inferSelect; venueKind: string }[] = [];
+    for (let i = 0; i < tokenAddresses.length; i += 500) {
+      const batch = await db.select({ trade: trades, venueKind: venues.kind }).from(trades)
+        .innerJoin(venues, eq(trades.venueId, venues.id))
+        .where(and(eq(trades.chainId, chainId), inArray(trades.tokenAddress, tokenAddresses.slice(i, i + 500)),
+          inArray(trades.sourceEvent, ['Swap', 'CurveBuy', 'CurveSell']),
+          or(isNull(trades.priceNumeratorRaw), isNull(trades.priceDenominatorRaw))));
+      rows.push(...batch);
+    }
+    if (rows.length === 0) continue;
+
+    // Batch-read Envio raw swaps per table across the ENTIRE batch (1 PK lookup per 500 trades instead of N per launch).
+    const swapRows = rows.filter(({ trade }) => trade.sourceEvent === 'Swap');
+    const byTable = new Map<string, { txHash: string; logIndex: number; blockHash?: string }[]>();
+    for (const { trade, venueKind } of swapRows) {
+      const table = venueKind === 'v3_pool' ? tableByStream['v1-swap'] : tableByStream['v4-swap'];
+      const list = byTable.get(table) ?? [];
+      list.push({ txHash: trade.txHash, logIndex: trade.logIndex, blockHash: trade.blockHash });
+      byTable.set(table, list);
+    }
+    const rawByKey = new Map<string, Record<string, unknown>>();
+    await Promise.all([...byTable.entries()].map(async ([table, keys]) => {
+      for (let i = 0; i < keys.length; i += REPRICE_CHUNK) {
+        const batch = await readRawRowsByTxLogBatch(envioPool, table, chainId, keys.slice(i, i + REPRICE_CHUNK));
+        for (const [k, v] of batch) rawByKey.set(k, v);
+      }
+    }));
+
+    const updates: { txHash: string; logIndex: number; num: string; den: string }[] = [];
+    for (const { trade } of rows) {
+      const launch = launchByToken.get(trade.tokenAddress.toLowerCase());
+      if (!launch || launch.tokenDecimals === null || launch.quoteAsset.decimals === null) continue;
+      const decimalScale = 10n ** BigInt(launch.tokenDecimals);
+      const quoteScale = 10n ** BigInt(launch.quoteAsset.decimals);
+      if (trade.sourceEvent === 'CurveBuy' || trade.sourceEvent === 'CurveSell') {
+        const quoteRaw = BigInt(trade.quoteAmountRaw);
+        const tokenRaw = BigInt(trade.tokenAmountRaw);
+        if (quoteRaw <= 0n || tokenRaw <= 0n) continue;
+        updates.push({
+          txHash: trade.txHash,
+          logIndex: trade.logIndex,
+          num: (quoteRaw * decimalScale).toString(),
+          den: (tokenRaw * quoteScale).toString(),
+        });
+        continue;
+      }
+      const raw = rawByKey.get(`${trade.txHash.toLowerCase()}:${trade.logIndex}`);
+      if (!raw) continue; // a reorg replaced/removed the raw row since this trade was recorded
+      const sqrtPriceX96 = BigInt(String(raw.sqrtPriceX96));
+      if (sqrtPriceX96 <= 0n) continue;
+      const tokenIsBase = launch.tokenAddress.toLowerCase() < launch.quoteAsset.address.toLowerCase();
+      const sqrtSquared = sqrtPriceX96 * sqrtPriceX96;
+      const priceNumeratorRaw = tokenIsBase ? sqrtSquared * decimalScale : q192 * decimalScale;
+      const priceDenominatorRaw = tokenIsBase ? q192 * quoteScale : sqrtSquared * quoteScale;
+      updates.push({ txHash: trade.txHash, logIndex: trade.logIndex, num: priceNumeratorRaw.toString(), den: priceDenominatorRaw.toString() });
+    }
+    if (updates.length === 0) continue;
+    // Chunked unnest UPDATE (<= 8,001 bind params per 2,000-row chunk, well under PostgreSQL's 65,535 param ceiling).
+    for (let i = 0; i < updates.length; i += REPRICE_CHUNK) {
+      const chunk = updates.slice(i, i + REPRICE_CHUNK);
+      const updated = await db.execute(sql`UPDATE trades t
+        SET price_numerator_raw = u.num, price_denominator_raw = u.den
+        FROM unnest(
+          ${sql`ARRAY[${sql.join(chunk.map((u) => sql`${u.txHash}`), sql`, `)}]::text[]`},
+          ${sql`ARRAY[${sql.join(chunk.map((u) => sql`${u.logIndex}`), sql`, `)}]::int[]`},
+          ${sql`ARRAY[${sql.join(chunk.map((u) => sql`${u.num}`), sql`, `)}]::text[]`},
+          ${sql`ARRAY[${sql.join(chunk.map((u) => sql`${u.den}`), sql`, `)}]::text[]`}
+        ) AS u(tx_hash, log_index, num, den)
+        WHERE t.chain_id = ${chainId} AND t.tx_hash = u.tx_hash AND t.log_index = u.log_index`);
+      totalUpdated += Number((updated as { rowCount?: number }).rowCount ?? chunk.length);
+    }
+  }
+  return totalUpdated;
+}
+
 export async function repriceNullPricedTrades(
   envioPool: EnvioReadSource, db: DbOrTx, launch: Launch, tablesOverride: Partial<Record<Stream, string>> = {},
 ): Promise<number> {
-  if (launch.tokenDecimals === null || launch.quoteAsset.decimals === null
-    || !Number.isInteger(launch.tokenDecimals) || launch.tokenDecimals < 0 || launch.tokenDecimals > 36
-    || !Number.isInteger(launch.quoteAsset.decimals) || launch.quoteAsset.decimals < 0 || launch.quoteAsset.decimals > 36) return 0;
-  const tableByStream = { ...DEFAULT_STREAM_TABLES, ...tablesOverride };
-  const rows = await db.select({ trade: trades, venueKind: venues.kind }).from(trades)
-    .innerJoin(venues, eq(trades.venueId, venues.id))
-    .where(and(eq(trades.chainId, launch.chainId), eq(trades.tokenAddress, launch.tokenAddress.toLowerCase()),
-      inArray(trades.sourceEvent, ['Swap', 'CurveBuy', 'CurveSell']),
-      or(isNull(trades.priceNumeratorRaw), isNull(trades.priceDenominatorRaw))));
-  if (rows.length === 0) return 0;
-  const tokenIsBase = launch.tokenAddress.toLowerCase() < launch.quoteAsset.address.toLowerCase();
-  const q192 = 2n ** 192n;
-  const decimalScale = 10n ** BigInt(launch.tokenDecimals);
-  const quoteScale = 10n ** BigInt(launch.quoteAsset.decimals);
-  // Batch-read Envio raw swaps per table (1 query per venue type instead of N+1). Curve trades
-  // compute their exact Pons execution price directly from stored token/quote legs with 0 Envio I/O.
-  const swapRows = rows.filter(({ trade }) => trade.sourceEvent === 'Swap');
-  const byTable = new Map<string, { txHash: string; logIndex: number }[]>();
-  for (const { trade, venueKind } of swapRows) {
-    const table = venueKind === 'v3_pool' ? tableByStream['v1-swap'] : tableByStream['v4-swap'];
-    const list = byTable.get(table) ?? [];
-    list.push({ txHash: trade.txHash, logIndex: trade.logIndex });
-    byTable.set(table, list);
-  }
-  const REPRICE_CHUNK = 2_000;
-  const rawByKey = new Map<string, Record<string, unknown>>();
-  await Promise.all([...byTable.entries()].map(async ([table, keys]) => {
-    for (let i = 0; i < keys.length; i += REPRICE_CHUNK) {
-      const batch = await readRawRowsByTxLogBatch(envioPool, table, launch.chainId, keys.slice(i, i + REPRICE_CHUNK));
-      for (const [k, v] of batch) rawByKey.set(k, v);
-    }
-  }));
-  const updates: { txHash: string; logIndex: number; num: string; den: string }[] = [];
-  for (const { trade } of rows) {
-    if (trade.sourceEvent === 'CurveBuy' || trade.sourceEvent === 'CurveSell') {
-      const quoteRaw = BigInt(trade.quoteAmountRaw);
-      const tokenRaw = BigInt(trade.tokenAmountRaw);
-      if (quoteRaw <= 0n || tokenRaw <= 0n) continue;
-      updates.push({
-        txHash: trade.txHash,
-        logIndex: trade.logIndex,
-        num: (quoteRaw * decimalScale).toString(),
-        den: (tokenRaw * quoteScale).toString(),
-      });
-      continue;
-    }
-    const raw = rawByKey.get(`${trade.txHash.toLowerCase()}:${trade.logIndex}`);
-    if (!raw) continue; // a reorg replaced/removed the raw row since this trade was recorded
-    const sqrtPriceX96 = BigInt(String(raw.sqrtPriceX96));
-    if (sqrtPriceX96 <= 0n) continue;
-    const sqrtSquared = sqrtPriceX96 * sqrtPriceX96;
-    const priceNumeratorRaw = tokenIsBase ? sqrtSquared * decimalScale : q192 * decimalScale;
-    const priceDenominatorRaw = tokenIsBase ? q192 * quoteScale : sqrtSquared * quoteScale;
-    updates.push({ txHash: trade.txHash, logIndex: trade.logIndex, num: priceNumeratorRaw.toString(), den: priceDenominatorRaw.toString() });
-  }
-  if (updates.length === 0) return 0;
-  // Chunked unnest UPDATE (<= 8,001 bind params per 2,000-row chunk, well under PostgreSQL's 65,535 param ceiling).
-  let totalUpdated = 0;
-  for (let i = 0; i < updates.length; i += REPRICE_CHUNK) {
-    const chunk = updates.slice(i, i + REPRICE_CHUNK);
-    const updated = await db.execute(sql`UPDATE trades t
-      SET price_numerator_raw = u.num, price_denominator_raw = u.den
-      FROM unnest(
-        ${sql`ARRAY[${sql.join(chunk.map((u) => sql`${u.txHash}`), sql`, `)}]::text[]`},
-        ${sql`ARRAY[${sql.join(chunk.map((u) => sql`${u.logIndex}`), sql`, `)}]::int[]`},
-        ${sql`ARRAY[${sql.join(chunk.map((u) => sql`${u.num}`), sql`, `)}]::text[]`},
-        ${sql`ARRAY[${sql.join(chunk.map((u) => sql`${u.den}`), sql`, `)}]::text[]`}
-      ) AS u(tx_hash, log_index, num, den)
-      WHERE t.chain_id = ${launch.chainId} AND t.tx_hash = u.tx_hash AND t.log_index = u.log_index`);
-    totalUpdated += Number((updated as { rowCount?: number }).rowCount ?? chunk.length);
-  }
-  return totalUpdated;
+  return repriceNullPricedTradesBatch(envioPool, db, [launch], tablesOverride);
 }
 
 export interface SyncReport {
   lane: Lane;
   fence: bigint;
-  results: Partial<Record<Stream, { applied: number; unresolved: number; skipped?: number }>>;
+  results: Partial<Record<Stream, { applied: number; unresolved: number; skipped?: number; watermark?: bigint | null }>>;
 }
 export interface RunPassInput {
   chainId: number;
@@ -1505,7 +1538,12 @@ async function runPass(lane: Lane, input: RunPassInput): Promise<SyncReport> {
       prefetchedPage, includeV3,
     });
     watermarks.set(stream, result.cursor.processedWatermark);
-    results[stream] = { applied: result.applied, unresolved: result.unresolved, skipped: result.skipped };
+    results[stream] = {
+      applied: result.applied,
+      unresolved: result.unresolved,
+      skipped: result.skipped,
+      watermark: result.cursor.processedWatermark,
+    };
   }
   return { lane, fence: input.fence, results };
 }

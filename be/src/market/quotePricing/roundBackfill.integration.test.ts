@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { Pool } from 'pg';
-import { backfillRoundsForFeed } from './roundBackfill.js';
+import { backfillRoundsForFeed, syncLatestAggregatorRounds } from './roundBackfill.js';
 import { findRoundAtOrBefore } from './priceRounds.js';
 import { MAX_PRICE_AGE_SECONDS } from './tradeValuation.js';
 
@@ -130,5 +130,49 @@ describe('backfillRoundsForFeed', () => {
     await expect(backfillRoundsForFeed(client as never, pool, chainId, negativeFeed as never, 4000, 6000))
       .rejects.toThrow(/invalid/i);
     expect(await findRoundAtOrBefore(pool, chainId, negativeFeed, 500n, 0)).toBeNull();
+  });
+
+  it('syncLatestAggregatorRounds inserts new live rounds when on-chain head advances and skips getLogs when already current', async () => {
+    const liveChain = 990_003;
+    const liveQuote = '0xlivequote000000000000000000000000000001';
+    const liveFeed = '0xlivefeed0000000000000000000000000000002';
+    const liveAgg = '0xliveagg00000000000000000000000000000003';
+    let getLogsCalls = 0;
+    const client = {
+      getBlockNumber: async () => 5_000n,
+      getBlock: async ({ blockNumber }: { blockNumber: bigint }) => ({ timestamp: blockNumber * 10n }),
+      getLogs: async ({ address }: { address: string }) => {
+        getLogsCalls++;
+        if (address !== liveAgg) return [];
+        return [answerUpdatedLog(4_995n, 2, 144_292_000_000n, 4641n, 1_796_577_800n)];
+      },
+      readContract: async ({ functionName }: { functionName: string }) => {
+        if (functionName === 'latestRoundData') return [4641n, 144_292_000_000n, 1_796_577_800n, 1_796_577_800n, 4641n];
+        if (functionName === 'aggregator') return liveAgg;
+        if (functionName === 'decimals') return 8;
+        throw new Error(`unexpected ${functionName}`);
+      },
+    };
+    try {
+      await pool.query(
+        `INSERT INTO quote_usd_feeds (chain_id, quote_asset_address, feed_address, aggregator_address, discovery_source, verification_status, last_checked_at)
+         VALUES ($1, $2, $3, $4, 'known-seed', 'verified', now())`,
+        [liveChain, liveQuote, liveFeed, liveAgg],
+      );
+      const first = await syncLatestAggregatorRounds(client as never, pool, liveChain);
+      expect(first).toEqual({ checked: 1, inserted: 1 });
+      expect(getLogsCalls).toBe(1);
+      const round = await findRoundAtOrBefore(pool, liveChain, liveFeed, 5_000n, 0);
+      expect(round?.roundId).toBe(4641n);
+      expect(round?.answerRaw).toBe(144_292_000_000n);
+
+      // Second call when already caught up must issue 0 getLogs calls.
+      const second = await syncLatestAggregatorRounds(client as never, pool, liveChain);
+      expect(second).toEqual({ checked: 1, inserted: 0 });
+      expect(getLogsCalls).toBe(1);
+    } finally {
+      await pool.query('DELETE FROM quote_usd_price_rounds WHERE chain_id = $1', [liveChain]);
+      await pool.query('DELETE FROM quote_usd_feeds WHERE chain_id = $1', [liveChain]);
+    }
   });
 });

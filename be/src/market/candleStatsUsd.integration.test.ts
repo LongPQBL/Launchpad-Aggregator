@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { createDatabase } from '../db/client.js';
+import { markRollupBackfilled } from '../charts/rollupState.js';
 import { read52WeekHighLowUsd } from './candleStats.js';
 
 const databaseUrl = process.env.TEST_DATABASE_URL ?? 'postgres://launchpad:launchpad_local@127.0.0.1:55432/launchpad_test';
@@ -16,6 +17,7 @@ async function addDay(address: string, daysAgo: number, high: string, low: strin
 }
 
 beforeAll(async () => {
+  await markRollupBackfilled(pool, 'launch_usd_candles');
   await addDay(token, 3, '0.00004', '0.00001');
   await addDay(token, 2, '0.00009', '0.00002');
   await addDay(token, 400, '5', '0.000001'); // older than 52 weeks: ignored

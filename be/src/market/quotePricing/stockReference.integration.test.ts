@@ -91,4 +91,118 @@ describe('syncStockReferenceFeeds', () => {
     await syncStockReferenceFeeds(pool, CHAIN, deps(), new Date(NOW * 1000));
     expect(await maintainRollingWindows(pool, CHAIN, new Date(NOW * 1000))).toBe(0);
   });
+
+  it('fills weekend 24/7 bars for known-seed tokenized-equity Chainlink feeds (e.g. NVDA) when stale > 12h', async () => {
+    const seededEquity = '0x000000000000000000000000000000000000e901';
+    const seededFeed = '0x000000000000000000000000000000000000f901';
+    try {
+      await pool.query(
+        `INSERT INTO quote_usd_feeds (chain_id, quote_asset_address, feed_address, aggregator_address, discovery_source, verification_status, last_checked_at)
+         VALUES ($1, $2, $3, $3, 'known-seed-2026-10-04', 'verified', now())`,
+        [CHAIN, seededEquity, seededFeed],
+      );
+      const baseDeps = deps();
+      await syncStockReferenceFeeds(pool, CHAIN, {
+        ...baseDeps,
+        symbolOf: async (address) => (address.toLowerCase() === seededEquity ? 'NVDA' : baseDeps.symbolOf(address)),
+      }, new Date(NOW * 1000));
+      const rounds = await pool.query(
+        `SELECT answer_raw, decimals FROM quote_usd_price_rounds WHERE chain_id = $1 AND feed_address = $2 ORDER BY updated_at DESC LIMIT 1`,
+        [CHAIN, seededFeed],
+      );
+      expect(rounds.rows).toHaveLength(1);
+      expect(Number(rounds.rows[0].answer_raw)).toBeGreaterThan(0);
+    } finally {
+      await pool.query('DELETE FROM quote_usd_price_rounds WHERE chain_id = $1 AND feed_address = $2', [CHAIN, seededFeed]);
+      await pool.query('DELETE FROM quote_usd_feeds WHERE chain_id = $1 AND quote_asset_address = $2', [CHAIN, seededEquity]);
+    }
+  });
+
+  it('bridges 24.5h Sat-to-Sun and 55h Fri-to-Mon market-closure gaps but leaves >96h dead feeds unbridged', async () => {
+    const spyAsset = '0x000000000000000000000000000000000000e902';
+    const spyFeed = '0x000000000000000000000000000000000000f902';
+    const deadAsset = '0x000000000000000000000000000000000000e903';
+    const deadFeed = '0x000000000000000000000000000000000000f903';
+    const tSat = NOW - 30 * 3600; // Sat 09:10
+    const tSun = tSat + 24.5 * 3600; // Sun 09:40 (24.5h > 24h max price age)
+    const tDead = NOW - 120 * 3600; // 5 days old (> 96h ceiling)
+    try {
+      await pool.query(
+        `INSERT INTO quote_usd_feeds (chain_id, quote_asset_address, feed_address, aggregator_address, discovery_source, verification_status, last_checked_at)
+         VALUES ($1, $2, $3, $3, 'directory', 'verified', now()),
+                ($1, $4, $5, $5, 'directory', 'verified', now())`,
+        [CHAIN, spyAsset, spyFeed, deadAsset, deadFeed],
+      );
+      await pool.query(
+        `INSERT INTO quote_usd_price_rounds (chain_id, feed_address, round_id, answer_raw, decimals, started_at, updated_at, block_number, log_index)
+         VALUES ($1, $2, 100, 72327200000, 8, $3::int, $3::int, $3::bigint, 1),
+                ($1, $2, 101, 72327200000, 8, $4::int, $4::int, $4::bigint, 1),
+                ($1, $5, 200, 50000000000, 8, $6::int, $6::int, $6::bigint, 1)`,
+        [CHAIN, spyFeed, tSat, tSun, deadFeed, tDead],
+      );
+      const baseDeps = deps({ fetchJson: async () => ({ results: [{ historicals: [] }] }) });
+      await syncStockReferenceFeeds(pool, CHAIN, {
+        ...baseDeps,
+        symbolOf: async (address) => {
+          if (address.toLowerCase() === spyAsset) return 'SPY';
+          if (address.toLowerCase() === deadAsset) return 'DEAD';
+          return null;
+        },
+      }, new Date(NOW * 1000));
+
+      // Trade 24h20m after Saturday close is now priced via the bridged 12h carry-forward tick!
+      const sundayTradeTs = tSat + 24 * 3600 + 1200;
+      const valued = await valueTradeUsd(pool, CHAIN, spyAsset, {
+        timestamp: sundayTradeTs, quoteAmountRaw: 10n ** 18n, quoteAssetDecimals: 18,
+        blockNumber: BigInt(sundayTradeTs), logIndex: 5,
+      });
+      expect(valued).toEqual({ status: 'priced', usdValue: '723.272' });
+
+      // Dead feed (> 96h stale) must NOT be bridged and must still fail closed!
+      const deadRounds = await pool.query(
+        'SELECT count(*)::int AS cnt FROM quote_usd_price_rounds WHERE chain_id = $1 AND feed_address = $2',
+        [CHAIN, deadFeed],
+      );
+      expect(deadRounds.rows[0].cnt).toBe(1);
+    } finally {
+      await pool.query('DELETE FROM quote_usd_price_rounds WHERE chain_id = $1 AND feed_address IN ($2, $3)', [CHAIN, spyFeed, deadFeed]);
+      await pool.query('DELETE FROM quote_usd_feeds WHERE chain_id = $1 AND quote_asset_address IN ($2, $3)', [CHAIN, spyAsset, deadAsset]);
+    }
+  });
+
+  it('never self-bootstraps synthetic carry-forward rounds across repeated ticks: a dead feed fails closed past 96h', async () => {
+    const asset = '0x000000000000000000000000000000000000e904';
+    const feed = '0x000000000000000000000000000000000000f904';
+    const t0 = NOW;
+    try {
+      await pool.query(
+        `INSERT INTO quote_usd_feeds (chain_id, quote_asset_address, feed_address, aggregator_address, discovery_source, verification_status, last_checked_at)
+         VALUES ($1, $2, $3, $3, 'directory', 'verified', now())`,
+        [CHAIN, asset, feed],
+      );
+      await pool.query(
+        `INSERT INTO quote_usd_price_rounds (chain_id, feed_address, round_id, answer_raw, decimals, started_at, updated_at, block_number, log_index)
+         VALUES ($1, $2, 500, 10000000000, 8, $3::int, $3::int, $3::bigint, 1)`,
+        [CHAIN, feed, t0],
+      );
+      const baseDeps = deps({
+        fetchJson: async () => ({ results: [{ historicals: [] }] }),
+        symbolOf: async (address) => (address.toLowerCase() === asset ? 'NVDA' : null),
+      });
+      // Advance wall clock repeatedly every 12h well past 96h (simulating a permanently dead feed).
+      for (const hours of [20, 32, 44, 56, 68, 80, 92, 104, 120, 144]) {
+        await syncStockReferenceFeeds(pool, CHAIN, baseDeps, new Date((t0 + hours * 3600) * 1000));
+      }
+      // At t0 + 97h (past the 96h closure ceiling), the feed MUST fail closed!
+      const after96h = t0 + 97 * 3600;
+      const pricedAfter96h = await valueTradeUsd(pool, CHAIN, asset, {
+        timestamp: after96h, quoteAmountRaw: 10n ** 18n, quoteAssetDecimals: 18,
+        blockNumber: BigInt(after96h), logIndex: 5,
+      });
+      expect(pricedAfter96h.status).not.toBe('priced');
+    } finally {
+      await pool.query('DELETE FROM quote_usd_price_rounds WHERE chain_id = $1 AND feed_address = $2', [CHAIN, feed]);
+      await pool.query('DELETE FROM quote_usd_feeds WHERE chain_id = $1 AND quote_asset_address = $2', [CHAIN, asset]);
+    }
+  });
 });

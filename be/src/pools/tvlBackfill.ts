@@ -3,7 +3,8 @@ import { DEFAULT_CHAIN_ID } from '../chains/registry.js';
 import { readUsdPriceAtBlock, type UsdPriceClient } from '../market/usdPricing.js';
 import { readPoolAmounts } from './poolAmounts.js';
 import { assetDecimals } from './stats.js';
-import { pickQuoteSide, tvlFromAmounts, type CatalogRow } from './tvlCapture.js';
+import { resolveVerifiedFeed } from '../market/quotePricing/feedRegistry.js';
+import { isOfficialLaunchPool, pickQuoteSide, tvlFromAmounts, type CatalogRow } from './tvlCapture.js';
 import { createBlockLocator } from '../chains/blockLocator.js';
 import { TVL_BUCKET_INTERVALS } from './tvlSnapshots.js';
 
@@ -64,8 +65,15 @@ export async function backfillPoolTvl(pool: Pool, client: BackfillClient, option
 
   async function backfillOne(row: CatalogRow & { block_number: string }): Promise<void> {
     const quote = await pickQuoteSide(pool, chainId, row.currency0, row.currency1);
-    const [decimals0, decimals1] = await Promise.all([assetDecimals(client, row.currency0), assetDecimals(client, row.currency1)]);
+    const dbLookup = { pool, chainId };
+    const [decimals0, decimals1, officialLaunch] = await Promise.all([
+      assetDecimals(client, row.currency0, dbLookup),
+      assetDecimals(client, row.currency1, dbLookup),
+      isOfficialLaunchPool(pool, chainId, row.pool_id),
+    ]);
     if (quote === null || decimals0 === null || decimals1 === null) return;
+    const other = quote === row.currency0 ? row.currency1 : row.currency0;
+    const otherHasFeed = (await resolveVerifiedFeed(pool, chainId, other)) !== null;
     const existing = new Set((await pool.query('SELECT interval_seconds, bucket_start FROM pool_tvl_buckets WHERE chain_id = $1 AND protocol = $2 AND pool_id = $3',
       [chainId, row.protocol, row.pool_id])).rows.map((r) => `${r.interval_seconds}:${r.bucket_start}`));
     for (const point of grid) {
@@ -75,8 +83,13 @@ export async function backfillPoolTvl(pool: Pool, client: BackfillClient, option
       try {
         const amounts = await readPoolAmounts(client, { chainId, protocol: row.protocol, poolId: row.pool_id, currency0: row.currency0, currency1: row.currency1,
           fee: row.fee, tick_spacing: row.tick_spacing, hooks: row.hooks }, block);
-        const price = amounts ? await priceAt(quote, block, point.sampleAt) : null;
-        const tvlUsd = amounts && price ? tvlFromAmounts(row, amounts, quote, decimals0, decimals1, price) : null;
+        const [price, otherPrice] = amounts
+          ? await Promise.all([
+            priceAt(quote, block, point.sampleAt),
+            otherHasFeed ? priceAt(other, block, point.sampleAt) : Promise.resolve(null),
+          ])
+          : [null, null];
+        const tvlUsd = amounts && price ? tvlFromAmounts(row, amounts, quote, decimals0, decimals1, price, otherPrice, officialLaunch) : null;
         if (tvlUsd === null) { result.unreadable += 1; continue; }
         await pool.query(`INSERT INTO pool_tvl_buckets (chain_id, protocol, pool_id, interval_seconds, bucket_start, tvl_usd, last_captured_at)
           VALUES ($1,$2,$3,$4,$5,$6,to_timestamp($7)) ON CONFLICT DO NOTHING`,

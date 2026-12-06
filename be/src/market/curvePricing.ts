@@ -74,7 +74,7 @@ interface DueLaunch {
 }
 
 interface DueTrade {
-  txHash: string; logIndex: number; blockNumber: bigint; sourceEvent: string;
+  txHash: string; logIndex: number; blockHash?: string; blockNumber: bigint; sourceEvent: string;
   side: string; tokenAmountRaw: bigint; quoteAmountRaw: bigint;
 }
 
@@ -159,14 +159,16 @@ Promise<{ reserves: CurveReserves; lastBlockNumber: bigint; lastLogIndex: number
 async function readDueTrades(pool: Pool, chainId: number, tokenAddress: string,
   afterBlock: bigint, afterLogIndex: number): Promise<DueTrade[]> {
   const result = await pool.query(`
-    SELECT t.tx_hash, t.log_index, t.block_number, t.source_event, t.side, t.token_amount_raw, t.quote_amount_raw
+    SELECT t.tx_hash, t.log_index, t.block_hash, t.block_number, t.source_event, t.side, t.token_amount_raw, t.quote_amount_raw
     FROM trades t JOIN venues v ON v.id = t.venue_id
     WHERE t.chain_id = $1 AND t.token_address = $2 AND v.kind = 'curve' AND v.official = true
       AND t.source_event IN ('CurveBuy', 'CurveSell', 'BuybackLocked')
       AND (t.block_number, t.log_index) > ($3, $4)
     ORDER BY t.block_number ASC, t.log_index ASC`, [chainId, tokenAddress, afterBlock.toString(), afterLogIndex]);
   return result.rows.map((row: Record<string, unknown>) => ({
-    txHash: String(row.tx_hash), logIndex: Number(row.log_index), blockNumber: BigInt(String(row.block_number)),
+    txHash: String(row.tx_hash), logIndex: Number(row.log_index),
+    blockHash: row.block_hash ? String(row.block_hash) : undefined,
+    blockNumber: BigInt(String(row.block_number)),
     sourceEvent: String(row.source_event), side: String(row.side),
     tokenAmountRaw: BigInt(String(row.token_amount_raw)), quoteAmountRaw: BigInt(String(row.quote_amount_raw)),
   }));
@@ -179,7 +181,7 @@ async function readDueTrades(pool: Pool, chainId: number, tokenAddress: string,
  * Keys are `txHash:logIndex`, lowercase. A trade missing from both is simply absent from the map.
  */
 async function readFeeTaxBatch(pool: Pool, envioPool: EnvioReadSource, table: string, chainId: number,
-  trades: readonly { txHash: string; logIndex: number }[]): Promise<Map<string, { feeRaw: bigint; taxRaw: bigint }>> {
+  trades: readonly { txHash: string; logIndex: number; blockHash?: string }[]): Promise<Map<string, { feeRaw: bigint; taxRaw: bigint }>> {
   const found = new Map<string, { feeRaw: bigint; taxRaw: bigint }>();
   if (trades.length === 0) return found;
   if (isEnvioGraphqlClient(envioPool)) {
@@ -459,24 +461,34 @@ function priceFromReserves(reserves: CurveReserves, tokenDecimals: number, quote
 export async function applyCurvePricingOnce(pool: Pool, envioPool: EnvioReadSource, client: UsdPriceClient, limit: number,
   now: Date, tables: CurvePricingTables = DEFAULT_TABLES, concurrency = 1): Promise<{ processed: number; pricedTrades: number; failed: number }> {
   const due = await findDueLaunches(pool, limit, backedOffKeys(now.getTime()));
-  // Detect whether `v2-curve` history backfill still lags behind `tail` so temporary gap failures get a 5s retry instead of 60m backoff.
-  const backfillGapChains = new Set<number>();
+  // Detect whether `v2-curve` history backfill still lags behind `tail`:
+  // 1) Defer older launches whose trades are still incomplete until `v2-curve` history catches up
+  //    (avoids doomed rewind attempts burning Envio Cloud GraphQL quota in a 5s retry loop),
+  //    while still pricing brand-new live `tail` launches immediately.
+  // 2) Any transient failure on a live tail launch during backfill gets a 5s retry instead of 60m backoff.
+  const backfillGapByChain = new Map<number, bigint>();
   if (due.length > 0) {
     try {
       const gapRows = await pool.query(`
-        SELECT h.chain_id
+        SELECT h.chain_id, coalesce(t.processed_watermark, 0) AS tail_wm
         FROM envio_sync_cursors h
         JOIN envio_sync_cursors t ON t.chain_id = h.chain_id AND t.stream = h.stream AND t.lane = 'tail'
         WHERE h.stream = 'v2-curve' AND h.lane = 'history'
           AND coalesce(h.processed_watermark, -1) < coalesce(t.processed_watermark, 0) - 500
       `);
-      for (const r of gapRows.rows) backfillGapChains.add(Number(r.chain_id));
+      for (const r of gapRows.rows) backfillGapByChain.set(Number(r.chain_id), BigInt(String(r.tail_wm)));
     } catch { /* table may not exist in isolated unit tests; fall back to normal backoff */ }
   }
+  const activeDue = due.filter((launch) => {
+    const tailWm = backfillGapByChain.get(launch.chainId);
+    if (tailWm === undefined) return true;
+    const liveFloor = tailWm > 500n ? tailWm - 500n : 0n;
+    return launch.launchBlock >= liveFloor;
+  });
   let pricedTrades = 0;
   let failed = 0;
   // Launches are independent (own trades, own checkpoint) and each one waits on several archive RPC reads, so they run side by side.
-  await mapWithConcurrency(due, Math.max(1, concurrency), async (launch) => {
+  await mapWithConcurrency(activeDue, Math.max(1, concurrency), async (launch) => {
     try {
       const checkpoint = await readCheckpoint(pool, launch.chainId, launch.tokenAddress);
       let reserves: CurveReserves;
@@ -661,9 +673,9 @@ export async function applyCurvePricingOnce(pool: Pool, envioPool: EnvioReadSour
       // One launch's bad data (or a transient RPC failure for its first totalSupply read) must not
       // block the rest of the batch: back it off and retry later.
       failed += 1;
-      recordFailure(launchKeyOf(launch.chainId, launch.tokenAddress), now.getTime(), backfillGapChains.has(launch.chainId));
+      recordFailure(launchKeyOf(launch.chainId, launch.tokenAddress), now.getTime(), backfillGapByChain.has(launch.chainId));
       console.error(`Curve pricing failed for ${launch.chainId}:${launch.tokenAddress}:`, error instanceof Error ? error.message : error);
     }
   });
-  return { processed: due.length, pricedTrades, failed };
+  return { processed: activeDue.length, pricedTrades, failed };
 }

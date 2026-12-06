@@ -38,7 +38,8 @@ export async function readPoolLiquidityAnswer(pool: Pool, client: LiquidityClien
       ranges: [], depth: null, complete: false, unavailableReason: 'read_failed',
     };
   }
-  const [decimals0, decimals1] = await Promise.all([assetDecimals(client, row.currency0), assetDecimals(client, row.currency1)]);
+  const dbLookup = { pool, chainId: key.chainId };
+  const [decimals0, decimals1] = await Promise.all([assetDecimals(client, row.currency0, dbLookup), assetDecimals(client, row.currency1, dbLookup)]);
   const base = {
     protocol: key.protocol, blockNumber: null, tickSpacing: row.tick_spacing, feePips: row.fee, currentTick: null, price: null, priceInverse: null, activeLiquidity: null,
     token0: { address: row.currency0, decimals: decimals0 }, token1: { address: row.currency1, decimals: decimals1 }, ranges: [], depth: null, complete: false,

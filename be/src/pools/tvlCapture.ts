@@ -3,7 +3,27 @@ import { DEFAULT_CHAIN_ID } from '../chains/registry.js';
 import { mapWithConcurrency } from '../indexer/concurrency.js';
 import { isDirectOracleFeed } from '../market/quotePricing/derivedReference.js';
 import { resolveVerifiedFeed } from '../market/quotePricing/feedRegistry.js';
+import { getLaunchpadV4Hooks } from '../launchpads/registry.js';
 import { calculateTvlUsd } from '../market/tvlValue.js';
+
+/** True when a pool uses an official Pons V2 or V3 hook on `chainId` (whose single-sided launch liquidity is factory-initialized). */
+export function isPonsPoolHook(hooks: string | null | undefined, chainId: number = DEFAULT_CHAIN_ID): boolean {
+  if (typeof hooks !== 'string') return false;
+  const lower = hooks.toLowerCase();
+  return getLaunchpadV4Hooks('pons', chainId).some((h) => h.toLowerCase() === lower);
+}
+
+/** True when a pool is an official launch venue (e.g. Pons V1 Uniswap V3 pool, Pons V2 graduated V4 pool, or Pons V3 V4 pool). */
+export async function isOfficialLaunchPool(pool: Pool, chainId: number, poolId: string): Promise<boolean> {
+  const res = await pool.query(
+    `SELECT 1 FROM venues WHERE chain_id = $1 AND ref = $2 AND official = true AND kind IN ('v4_pool', 'v3_pool') LIMIT 1`,
+    [chainId, poolId.toLowerCase()],
+  ).catch(() => ({ rowCount: 0 }));
+  return (res.rowCount ?? 0) > 0;
+}
+
+/** Max implied unverified-token-to-quote ratio for arbitrary non-Pons pools without a dual USD feed. */
+export const UNVERIFIED_TOKEN_TVL_CAP_MULTIPLE = 10n;
 import { readUsdPrice, type UsdPriceClient } from '../market/usdPricing.js';
 import { readPoolAmounts, type PoolAmounts } from './poolAmounts.js';
 import { assetDecimals } from './stats.js';
@@ -44,16 +64,20 @@ export async function pickQuoteSide(pool: Pool, chainId: number, currency0: stri
   return null;
 }
 
-/** USD TVL of a pool from both sides' amounts and spot price, valued through the quote side; null when it cannot be valued. */
-export function tvlFromAmounts(row: Pick<CatalogRow, 'protocol' | 'currency0'>, amounts: PoolAmounts, quoteAddress: string,
-  decimals0: number, decimals1: number, quoteUsdPrice: number): string | null {
+/** USD TVL of a pool from both sides' amounts and spot price, valued through the quote side (and independent token feed when present); null when it cannot be valued. */
+export function tvlFromAmounts(row: Pick<CatalogRow, 'protocol' | 'currency0' | 'hooks'> & { chain_id?: number }, amounts: PoolAmounts, quoteAddress: string,
+  decimals0: number, decimals1: number, quoteUsdPrice: number, otherUsdPrice?: number | null, officialLaunch = false): string | null {
   const quoteIsCurrency0 = quoteAddress === row.currency0;
+  const exempt = officialLaunch || isPonsPoolHook(row.hooks, row.chain_id ?? DEFAULT_CHAIN_ID);
   return calculateTvlUsd({
     tokenRaw: quoteIsCurrency0 ? amounts.amount1 : amounts.amount0,
     quoteRaw: quoteIsCurrency0 ? amounts.amount0 : amounts.amount1,
     blockNumber: amounts.blockNumber, basis: row.protocol === 'uniswap_v4' ? 'pool_principal' : 'pool_custody', sqrtPriceX96: amounts.sqrtPriceX96,
     tokenIsCurrency0: !quoteIsCurrency0,
-  }, quoteIsCurrency0 ? decimals0 : decimals1, quoteIsCurrency0 ? decimals1 : decimals0, quoteUsdPrice);
+  }, quoteIsCurrency0 ? decimals0 : decimals1, quoteIsCurrency0 ? decimals1 : decimals0, quoteUsdPrice, {
+    tokenUsdPrice: otherUsdPrice ?? null,
+    maxUnverifiedTokenMultiple: exempt ? null : UNVERIFIED_TOKEN_TVL_CAP_MULTIPLE,
+  });
 }
 
 /** Current verified pool TVL from one pinned chain read; does not need the snapshot worker. */
@@ -63,14 +87,20 @@ export async function readCurrentPoolTvl(pool: Pool, client: UsdPriceClient, row
 } | null> {
   const quoteAddress = await pickQuoteSide(pool, row.chain_id, row.currency0, row.currency1);
   if (quoteAddress === null) return null;
-  const [decimals0, decimals1] = await Promise.all([assetDecimals(client, row.currency0), assetDecimals(client, row.currency1)]);
-  if (decimals0 === null || decimals1 === null) return null;
-  const quoteUsd = await readUsdPrice(pool, client, row.chain_id, quoteAddress, () => nowSeconds * 1000);
-  if (!quoteUsd) return null;
+  const otherAddress = quoteAddress === row.currency0 ? row.currency1 : row.currency0;
+  const dbLookup = { pool, chainId: row.chain_id };
+  const [decimals0, decimals1, quoteUsd, otherUsd, officialLaunch] = await Promise.all([
+    assetDecimals(client, row.currency0, dbLookup),
+    assetDecimals(client, row.currency1, dbLookup),
+    readUsdPrice(pool, client, row.chain_id, quoteAddress, () => nowSeconds * 1000),
+    readUsdPrice(pool, client, row.chain_id, otherAddress, () => nowSeconds * 1000).catch(() => null),
+    isOfficialLaunchPool(pool, row.chain_id, row.pool_id),
+  ]);
+  if (decimals0 === null || decimals1 === null || !quoteUsd) return null;
   const amounts = await readPoolAmounts(client, { chainId: row.chain_id, protocol: row.protocol, poolId: row.pool_id, currency0: row.currency0, currency1: row.currency1,
     fee: row.fee, tick_spacing: row.tick_spacing, hooks: row.hooks });
   if (!amounts) return null;
-  const tvlUsd = tvlFromAmounts(row, amounts, quoteAddress, decimals0, decimals1, quoteUsd.priceUsd);
+  const tvlUsd = tvlFromAmounts(row, amounts, quoteAddress, decimals0, decimals1, quoteUsd.priceUsd, otherUsd?.priceUsd ?? null, officialLaunch);
   if (tvlUsd === null) return null;
   return {
     chainId: row.chain_id, protocol: row.protocol, poolId: row.pool_id, blockNumber: amounts.blockNumber,

@@ -272,6 +272,18 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
       poolListCache?.clear();
       return;
     }
+    if (event.type === 'launch.changed') {
+      if (poolListCache) {
+        const token = event.tokenAddress?.toLowerCase();
+        for (const [key, entry] of poolListCache) {
+          if (entry.chainId !== undefined && entry.chainId !== event.chainId) continue;
+          if (entry.tokenAddress === undefined || token === undefined || entry.tokenAddress === token) {
+            poolListCache.delete(key);
+          }
+        }
+      }
+      return;
+    }
     if (event.type !== 'pool.changed') return;
     if (poolListCache) {
       const tokens = event.poolTokens?.length ? new Set(event.poolTokens.map((t) => t.toLowerCase())) : null;
@@ -306,8 +318,8 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
         { key, createdBlock: String(row.block_number), createdTimestamp: created })),
       currencyMetadata(key.chainId, row.currency0),
       currencyMetadata(key.chainId, row.currency1),
-      assetDecimals(chainClient, row.currency0),
-      assetDecimals(chainClient, row.currency1),
+      assetDecimals(chainClient, row.currency0, { pool, chainId: key.chainId }),
+      assetDecimals(chainClient, row.currency1, { pool, chainId: key.chainId }),
     ]);
     return { chainId: key.chainId, protocol: key.protocol, poolId: key.poolId,
       currency0: row.currency0, currency1: row.currency1, displayedToken, fee: Number(row.fee),
@@ -319,13 +331,15 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
       createdTimestamp: createdAt,
       ponsDesignated: row.pons_designated, launchTokenAddress: row.launch_token_address, volume30dUsd, ...stats };
   }
-  const select = `SELECT p.chain_id,p.protocol,p.pool_id,p.currency0,p.currency1,p.fee,p.tick_spacing,p.hooks,
+  const selectBase = `SELECT p.chain_id,p.protocol,p.pool_id,p.currency0,p.currency1,p.fee,p.tick_spacing,p.hooks,
     p.block_number,p.log_index,
     (SELECT l.token_address FROM launches l WHERE l.chain_id=p.chain_id
       AND l.token_address IN (p.currency0,p.currency1)
       ORDER BY CASE WHEN l.token_address=p.currency0 THEN 0 ELSE 1 END LIMIT 1) AS launch_token_address,
     EXISTS (SELECT 1 FROM venues v WHERE v.chain_id=p.chain_id AND v.kind IN ('v4_pool','v3_pool')
-      AND v.ref=p.pool_id AND v.official=true) AS pons_designated,
+      AND v.ref=p.pool_id AND v.official=true) AS pons_designated`;
+  const selectNoTvl = `${selectBase}, '-1'::text AS sort_tvl_usd FROM pool_catalog p`;
+  const selectWithTvlLateral = `${selectBase},
     COALESCE(latest_tvl.tvl_usd::numeric, -1)::text AS sort_tvl_usd
     FROM pool_catalog p
     LEFT JOIN LATERAL (
@@ -333,12 +347,22 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
       WHERE s.chain_id=p.chain_id AND s.protocol=p.protocol AND s.pool_id=p.pool_id AND s.tvl_usd IS NOT NULL
       ORDER BY s.block_number DESC LIMIT 1
     ) latest_tvl ON true`;
+  const selectWithTvlHash = `${selectBase},
+    COALESCE(latest_tvl.tvl_usd::numeric, -1)::text AS sort_tvl_usd
+    FROM pool_catalog p
+    LEFT JOIN (
+      SELECT DISTINCT ON (chain_id, protocol, pool_id) chain_id, protocol, pool_id, tvl_usd
+      FROM pool_tvl_snapshots
+      WHERE tvl_usd IS NOT NULL
+      ORDER BY chain_id, protocol, pool_id, block_number DESC
+    ) latest_tvl ON latest_tvl.chain_id=p.chain_id AND latest_tvl.protocol=p.protocol AND latest_tvl.pool_id=p.pool_id`;
   async function computeListPools(query: PoolListQuery): Promise<PoolPage> {
       if (!Number.isSafeInteger(query.limit) || query.limit < 1 || query.limit > 100) throw new Error('Invalid pool limit');
       const supported = await supportedProtocols(query.chainId);
       if (query.protocol && !supported.includes(query.protocol)) throw new Error('Unsupported pool protocol');
       const sort: PoolListSort = query.sort ?? 'tvlUsd';
-      const args: unknown[] = [query.chainId ?? null, query.tokenAddress ?? null, query.protocol ?? null];
+      const normalizedToken = query.tokenAddress?.toLowerCase();
+      const args: unknown[] = [query.chainId ?? null, normalizedToken ?? null, query.protocol ?? null];
       let cursorWhere = '';
       if (query.cursor) {
         if (sort === 'recent') {
@@ -358,7 +382,10 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
       const orderBy = sort === 'recent'
         ? 'ORDER BY p.block_number DESC,p.log_index DESC,p.chain_id DESC,p.protocol DESC,p.pool_id DESC'
         : 'ORDER BY COALESCE(latest_tvl.tvl_usd::numeric, -1) DESC,p.block_number DESC,p.log_index DESC,p.chain_id DESC,p.protocol DESC,p.pool_id DESC';
-      const result = await pool.query(`${select}
+      const selectSql = sort === 'recent'
+        ? selectNoTvl
+        : (query.tokenAddress ? selectWithTvlLateral : selectWithTvlHash);
+      const result = await pool.query(`${selectSql}
         ${inWindowJoinSql}
         WHERE p.verified=true AND ${supportedSourceSql} AND ($1::integer IS NULL OR p.chain_id=$1)
         ${inWindowWhereSql}
@@ -375,7 +402,7 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
       const visible = rows.slice(0, query.limit);
       // Each summary makes RPC reads for the current pool state, asset decimals and its creation block.
       // Bound fan-out so one 100-row page does not overwhelm the RPC and turn transient failures into blank fields.
-      const items = await mapWithConcurrency(visible, POOL_SUMMARY_CONCURRENCY, (row) => toSummary(row, query.tokenAddress));
+      const items = await mapWithConcurrency(visible, POOL_SUMMARY_CONCURRENCY, (row) => toSummary(row, normalizedToken));
       const nextCursor = rows.length > query.limit && visible.length > 0
         ? (sort === 'recent' ? encodeRecentCursor(visible.at(-1)!) : encodeCursor(visible.at(-1)!))
         : null;
@@ -397,16 +424,22 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
       const hit = poolListCache.get(cacheKey);
       if (hit && Date.now() - hit.at < POOL_LIST_CACHE_TTL_MS) return hit.value;
       const value = computeListPools(query);
-      if (poolListCache.size >= MAX_POOL_LIST_CACHE_ENTRIES) {
-        const oldest = poolListCache.keys().next().value;
-        if (oldest !== undefined) poolListCache.delete(oldest);
+      if (!poolListCache.has(cacheKey) && poolListCache.size >= MAX_POOL_LIST_CACHE_ENTRIES) {
+        const now = Date.now();
+        for (const [k, entry] of poolListCache) {
+          if (now - entry.at >= POOL_LIST_CACHE_TTL_MS) poolListCache.delete(k);
+        }
+        if (poolListCache.size >= MAX_POOL_LIST_CACHE_ENTRIES) {
+          const oldest = poolListCache.keys().next().value;
+          if (oldest !== undefined) poolListCache.delete(oldest);
+        }
       }
       poolListCache.set(cacheKey, { at: Date.now(), chainId: query.chainId, tokenAddress: normalizedToken, value });
       value.catch(() => { if (poolListCache.get(cacheKey)?.value === value) poolListCache.delete(cacheKey); });
       return value;
     },
     async getPool(key, displayedToken) {
-      const result = await pool.query(`${select} WHERE p.chain_id=$1 AND p.protocol=$2 AND p.pool_id=$3 AND p.verified=true
+      const result = await pool.query(`${selectNoTvl} WHERE p.chain_id=$1 AND p.protocol=$2 AND p.pool_id=$3 AND p.verified=true
         AND ${supportedSourceSql}`,
         [key.chainId, key.protocol, key.poolId.toLowerCase()]);
       const row = result.rows[0] as Row | undefined;

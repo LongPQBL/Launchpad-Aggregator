@@ -32,10 +32,12 @@ export async function readMetricRankingPage(pool: Pool, input: MetricRankingInpu
   // order, instead of joining, evaluating and sorting every launch.
   const statSort = input.sort === 'fdvUsd' || input.sort === 'tvlUsd' || input.sort === 'change1h' || input.sort === 'change1d';
   const volumeJoinSql = statSort ? '' : 'LEFT JOIN launch_volume24h_usd vr ON vr.chain_id = l.chain_id AND vr.token_address = l.token_address';
-  const params: unknown[] = [input.chainId === undefined ? null : [input.chainId].flat(), input.platform === undefined ? null : [input.platform].flat(),
-    input.status ?? null, input.search ? escapeLike(input.search) : null, input.since, input.limit + 1, offset,
-    ...(statSort ? [input.limit + 1 + offset] : [])];
+  const baseParams: unknown[] = [input.chainId === undefined ? null : [input.chainId].flat(), input.platform === undefined ? null : [input.platform].flat(),
+    input.status ?? null, input.search ? escapeLike(input.search) : null, input.since, input.limit + 1, offset];
+  const params: unknown[] = [...baseParams, ...(statSort ? [input.limit + 1 + offset] : [])];
+  const fastParams: unknown[] = [...baseParams];
   const coverageExpr = input.perChainHead ? launchCoverageSql('per_chain') : launchCoverageSql(params.push(input.headBlock?.toString() ?? null));
+  const fastCoverageExpr = input.perChainHead ? launchCoverageSql('per_chain') : launchCoverageSql(fastParams.push(input.headBlock?.toString() ?? null));
   const inWindowSql = process.env.API_ONLY_IN_WINDOW_ENTITIES === 'true'
     ? 'AND l.launch_block >= COALESCE((SELECT ecp.indexed_from_block FROM envio_chain_progress ecp WHERE ecp.chain_id = l.chain_id), 0)'
     : '';
@@ -57,29 +59,65 @@ export async function readMetricRankingPage(pool: Pool, input: MetricRankingInpu
     // (about 2 ms each) and the day's trade sum: the order needs only the stored value, so the page is picked first and only its rows get the expensive columns
     // (a fdv sort took 92 s that way). A launch whose coverage lapses after its stats were stored keeps its rank and shows no value (the page still applies the
     // coverage rule to what it displays).
-    const rankValue = (alias: string) => `(${alias}.cached_stats->>'${input.sort}')::numeric`;
-    result = await pool.query(`
-      WITH base AS (
-        (SELECT l.chain_id, l.token_address, l.launch_block AS block_number, l.launch_tx_hash AS tx_hash, l.launch_log_index AS log_index,
-            st.stats AS cached_stats
-          FROM launches l ${filters} AND st.stats IS NOT NULL)
-        UNION ALL
-        (SELECT l.chain_id, l.token_address, l.launch_block, l.launch_tx_hash, l.launch_log_index,
-            st.stats
-          FROM launches l ${filters} AND st.stats IS NULL
-          ORDER BY l.launch_block DESC, l.launch_tx_hash DESC, l.launch_log_index DESC LIMIT $8)
-      ), page AS (
-        SELECT base.* FROM base
-        ORDER BY ${rankValue('base')} ${sqlDirection} NULLS LAST, base.block_number DESC, base.tx_hash DESC, base.log_index DESC
+    // Fast path: because NULLS LAST always ranks every non-null stat strictly before any NULL stat (both ASC and DESC), probe the partial expression index
+    // on (st.stats->>'<sort>') IS NOT NULL first. Only fall back to the full union when the page reaches into the NULL tail.
+    const numericRegex = `^-?[0-9]+(\\.[0-9]+)?$`;
+    const rankValue = (alias: string) => `CASE WHEN (${alias}.cached_stats->>'${input.sort}') ~ '${numericRegex}' THEN (${alias}.cached_stats->>'${input.sort}')::numeric END`;
+    const nonNullExpr = `(st.stats->>'${input.sort}')`;
+    // Match the partial index predicate exactly; inside fastPage all values are non-null so
+    // ASC NULLS FIRST allows PostgreSQL to backward-scan the DESC NULLS LAST index.
+    const fastNullsOrder = sqlDirection === 'ASC' ? 'NULLS FIRST' : 'NULLS LAST';
+    const fastFilters = `JOIN sources src ON src.id = l.source_id
+      WHERE ($1::integer[] IS NULL OR l.chain_id = ANY($1))
+        AND ($2::text[] IS NULL OR l.platform = ANY($2))
+        ${inWindowSql}
+        AND l.name IS NOT NULL AND l.symbol IS NOT NULL
+        AND ($3::text IS NULL OR l.lifecycle_status = $3)
+        AND ($4::text IS NULL OR l.name ILIKE '%' || $4 || '%' ESCAPE '\\' OR l.symbol ILIKE '%' || $4 || '%' ESCAPE '\\')
+        AND ${nonNullExpr} ~ '${numericRegex}'`;
+    const fastPage = await pool.query(`
+      WITH page AS (
+        SELECT l.chain_id, l.token_address, l.launch_block AS block_number, l.launch_tx_hash AS tx_hash, l.launch_log_index AS log_index,
+          st.stats AS cached_stats
+        FROM launch_stats st
+        JOIN launches l ON l.chain_id = st.chain_id AND l.token_address = st.token_address
+        ${fastFilters}
+        ORDER BY (${nonNullExpr})::numeric ${sqlDirection} ${fastNullsOrder}, l.launch_block DESC, l.launch_tx_hash DESC, l.launch_log_index DESC
         LIMIT $6 OFFSET $7
       )
       SELECT l.*, l.launch_block AS block_number, l.launch_tx_hash AS tx_hash, l.launch_log_index AS log_index,
         page.cached_stats, vr.volume_usd, vr.rank_category, vr.window_end,
         ${officialVolumeRaw},
-        ${coverageExpr} AS launch_coverage_complete
+        ${fastCoverageExpr} AS launch_coverage_complete
       FROM page JOIN launches l ON l.chain_id = page.chain_id AND l.token_address = page.token_address
       LEFT JOIN launch_volume24h_usd vr ON vr.chain_id = l.chain_id AND vr.token_address = l.token_address
-      ORDER BY ${rankValue('page')} ${sqlDirection} NULLS LAST, page.block_number DESC, page.tx_hash DESC, page.log_index DESC`, params);
+      ORDER BY ${rankValue('page')} ${sqlDirection} NULLS LAST, page.block_number DESC, page.tx_hash DESC, page.log_index DESC`, fastParams);
+    if (fastPage.rows.length > input.limit) {
+      result = fastPage;
+    } else {
+      result = await pool.query(`
+        WITH base AS (
+          (SELECT l.chain_id, l.token_address, l.launch_block AS block_number, l.launch_tx_hash AS tx_hash, l.launch_log_index AS log_index,
+              st.stats AS cached_stats
+            FROM launches l ${filters} AND st.stats IS NOT NULL)
+          UNION ALL
+          (SELECT l.chain_id, l.token_address, l.launch_block, l.launch_tx_hash, l.launch_log_index,
+              st.stats
+            FROM launches l ${filters} AND st.stats IS NULL
+            ORDER BY l.launch_block DESC, l.launch_tx_hash DESC, l.launch_log_index DESC LIMIT $8)
+        ), page AS (
+          SELECT base.* FROM base
+          ORDER BY ${rankValue('base')} ${sqlDirection} NULLS LAST, base.block_number DESC, base.tx_hash DESC, base.log_index DESC
+          LIMIT $6 OFFSET $7
+        )
+        SELECT l.*, l.launch_block AS block_number, l.launch_tx_hash AS tx_hash, l.launch_log_index AS log_index,
+          page.cached_stats, vr.volume_usd, vr.rank_category, vr.window_end,
+          ${officialVolumeRaw},
+          ${coverageExpr} AS launch_coverage_complete
+        FROM page JOIN launches l ON l.chain_id = page.chain_id AND l.token_address = page.token_address
+        LEFT JOIN launch_volume24h_usd vr ON vr.chain_id = l.chain_id AND vr.token_address = l.token_address
+        ORDER BY ${rankValue('page')} ${sqlDirection} NULLS LAST, page.block_number DESC, page.tx_hash DESC, page.log_index DESC`, params);
+    }
   } else {
     const pageOrderExpr = input.sort === 'volume24hUsd' ? 'vr.volume_usd' : 'l.launch_block::numeric';
     const outerOrderExpr = input.sort === 'volume24hUsd' ? 'page.volume_usd' : 'page.block_number::numeric';

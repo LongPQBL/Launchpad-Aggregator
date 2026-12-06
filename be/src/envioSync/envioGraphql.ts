@@ -7,11 +7,20 @@ export const ENVIO_GRAPHQL_MAX_PAGE_SIZE = 1_000;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_RETRIES = 5;
 const DEFAULT_MIN_REQUEST_INTERVAL_MS = 150;
-const MAX_ADAPTIVE_INTERVAL_MS = 500;
+const MAX_ADAPTIVE_INTERVAL_MS = 5_000;
+const MAX_RATE_LIMIT_WAIT_MS = 65_000;
+const RATE_LIMIT_RESERVE = 3;
+const DEFAULT_MAX_CONCURRENT_REQUESTS = 3;
 const PAGE_CACHE_TTL_MS = 5_000;
 const MAX_PAGE_CACHE_ENTRIES = 128;
-const MICRO_BATCH_WINDOW_MS = 8;
-const MAX_MICRO_BATCH_ALIASES = 20;
+const DEFAULT_MICRO_BATCH_WINDOW_MS = 8;
+const MAX_MICRO_BATCH_ALIASES = 24;
+const MULTI_SLICE_MIN_GAP_BLOCKS = 10_000n;
+const MULTI_SLICE_MAX_PER_STREAM = 10;
+const MULTI_SLICE_INITIAL_SPAN_BLOCKS = 12_000n;
+const MULTI_SLICE_MIN_SPAN_BLOCKS = 1_000n;
+const MULTI_SLICE_MAX_SPAN_BLOCKS = 2_000_000n;
+const MAX_INT32_LOG_INDEX = 2_147_483_647;
 const IDS_CHUNK = 500;
 const TX_HASH_CHUNK = 250;
 
@@ -72,6 +81,9 @@ export interface EnvioGraphqlClientOptions {
   timeoutMs?: number;
   maxPageSize?: number;
   minRequestIntervalMs?: number;
+  microBatchWindowMs?: number;
+  /** When true, splits deep history backfill streams into contiguous block slices packed into one GraphQL request. */
+  historyMultiSlice?: boolean;
   enablePageCache?: boolean;
   /** Optional shared pageCache so isolated micro-batch queues (e.g. tail & history) still reuse freshly fetched pages with 0 extra WAN calls. */
   pageCache?: EnvioGraphqlPageCache;
@@ -97,18 +109,75 @@ interface EnvioMetaRow {
 
 export interface EnvioGraphqlRateLimiter {
   pace(): Promise<void>;
-  onRateLimited(retryAfterSeconds: number | null, attempt: number): number;
+  acquire?(): Promise<() => void>;
+  onHeaders?(remaining: number | null, resetSeconds: number | null): void;
+  onRateLimited(retryAfterSeconds: number | null, attempt: number, resetSeconds?: number | null): number;
   onSuccess(): void;
 }
 
-export function createEnvioGraphqlRateLimiter(baseMinRequestIntervalMs: number): EnvioGraphqlRateLimiter {
+function parseNonNegativeHeader(headers: Headers | undefined, name: string): number | null {
+  const raw = headers?.get(name);
+  if (raw === null || raw === undefined || raw.trim() === '') return null;
+  const parsed = Number(raw.trim());
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function parseRetryAfterHeader(headers: Headers | undefined): number | null {
+  const raw = headers?.get('retry-after');
+  if (raw === null || raw === undefined || raw.trim() === '') return null;
+  const numeric = Number(raw.trim());
+  if (Number.isFinite(numeric) && numeric > 0) return numeric;
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs)) {
+    const diffSec = (dateMs - Date.now()) / 1_000;
+    return diffSec > 0 ? diffSec : null;
+  }
+  return null;
+}
+
+function parseRateLimitHeaders(headers: Headers | undefined): {
+  remaining: number | null;
+  resetSeconds: number | null;
+  retryAfterSeconds: number | null;
+} {
+  return {
+    remaining: parseNonNegativeHeader(headers, 'x-ratelimit-remaining'),
+    resetSeconds: parseNonNegativeHeader(headers, 'x-ratelimit-reset'),
+    retryAfterSeconds: parseRetryAfterHeader(headers),
+  };
+}
+
+export function createEnvioGraphqlRateLimiter(
+  baseMinRequestIntervalMs: number,
+  maxConcurrent = DEFAULT_MAX_CONCURRENT_REQUESTS,
+): EnvioGraphqlRateLimiter {
   let currentIntervalMs = baseMinRequestIntervalMs;
   let cleanStreak = 0;
   let nextSlotAt = 0;
+  let sawServerHeaders = false;
   let pacingGate: Promise<void> = Promise.resolve();
+  let activeRequests = 0;
+  const concurrencyWaiters: (() => void)[] = [];
+  const effectiveMaxConcurrent = baseMinRequestIntervalMs > 0 ? Math.max(1, maxConcurrent) : 0;
+
   return {
+    async acquire(): Promise<() => void> {
+      if (effectiveMaxConcurrent <= 0) return () => {};
+      while (activeRequests >= effectiveMaxConcurrent) {
+        await new Promise<void>((resolve) => { concurrencyWaiters.push(resolve); });
+      }
+      activeRequests += 1;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        activeRequests = Math.max(0, activeRequests - 1);
+        const next = concurrencyWaiters.shift();
+        next?.();
+      };
+    },
     async pace(): Promise<void> {
-      if (currentIntervalMs <= 0) return;
+      if (baseMinRequestIntervalMs <= 0 && nextSlotAt <= Date.now()) return;
       const prev = pacingGate;
       let release!: () => void;
       pacingGate = new Promise<void>((resolve) => { release = resolve; });
@@ -116,25 +185,54 @@ export function createEnvioGraphqlRateLimiter(baseMinRequestIntervalMs: number):
       try {
         const wait = nextSlotAt - Date.now();
         if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-        nextSlotAt = Date.now() + currentIntervalMs;
+        if (currentIntervalMs > 0) {
+          nextSlotAt = Math.max(nextSlotAt, Date.now() + currentIntervalMs);
+        }
       } finally {
         release();
       }
     },
-    onRateLimited(retryAfterSeconds: number | null, attempt: number): number {
+    onHeaders(remaining: number | null, resetSeconds: number | null): void {
+      if (baseMinRequestIntervalMs <= 0) return;
+      if (remaining === null || resetSeconds === null) return;
+      sawServerHeaders = true;
+      cleanStreak = 0;
+      const now = Date.now();
+      if (remaining <= RATE_LIMIT_RESERVE) {
+        // Reserve the final few slots for in-flight requests and pause cleanly until the window resets.
+        const pauseMs = Math.min(MAX_RATE_LIMIT_WAIT_MS, Math.max(1_000, Math.ceil(resetSeconds * 1_000) + 300));
+        nextSlotAt = Math.max(nextSlotAt, now + pauseMs);
+        currentIntervalMs = Math.max(currentIntervalMs, Math.min(MAX_ADAPTIVE_INTERVAL_MS, 700));
+        return;
+      }
+      if (resetSeconds > 0) {
+        const usable = Math.max(1, remaining - RATE_LIMIT_RESERVE);
+        const targetMs = Math.ceil((resetSeconds * 1_000) / usable);
+        currentIntervalMs = Math.max(baseMinRequestIntervalMs, Math.min(MAX_ADAPTIVE_INTERVAL_MS, targetMs));
+      } else {
+        currentIntervalMs = baseMinRequestIntervalMs;
+      }
+    },
+    onRateLimited(retryAfterSeconds: number | null, attempt: number, resetSeconds: number | null = null): number {
       if (baseMinRequestIntervalMs > 0) {
         cleanStreak = 0;
-        currentIntervalMs = Math.min(MAX_ADAPTIVE_INTERVAL_MS, currentIntervalMs + 50);
+        currentIntervalMs = Math.min(MAX_ADAPTIVE_INTERVAL_MS, Math.max(currentIntervalMs + 150, 700));
       }
-      const baseDelayMs = retryAfterSeconds !== null && Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
-        ? Math.min(retryAfterSeconds * 1_000, 15_000)
-        : Math.min(15_000, 1_000 * 2 ** attempt);
-      const delayMs = baseDelayMs + Math.floor(Math.random() * Math.min(500, baseDelayMs * 0.25));
+      const serverWaitSec = retryAfterSeconds !== null && Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+        ? retryAfterSeconds
+        : (resetSeconds !== null && Number.isFinite(resetSeconds) && resetSeconds > 0 ? resetSeconds : null);
+      const baseDelayMs = serverWaitSec !== null
+        ? Math.min(MAX_RATE_LIMIT_WAIT_MS, Math.ceil(serverWaitSec * 1_000))
+        : Math.min(30_000, 1_000 * 2 ** attempt);
+      const jitterMs = serverWaitSec !== null
+        ? 250 + Math.floor(Math.random() * 500)
+        : Math.floor(Math.random() * Math.min(500, baseDelayMs * 0.25));
+      const delayMs = baseDelayMs + jitterMs;
       nextSlotAt = Math.max(nextSlotAt, Date.now() + delayMs);
       return delayMs;
     },
     onSuccess(): void {
-      if (currentIntervalMs > baseMinRequestIntervalMs) {
+      if (!sawServerHeaders && currentIntervalMs > baseMinRequestIntervalMs) {
         cleanStreak += 1;
         if (cleanStreak >= 12) {
           cleanStreak = 0;
@@ -177,6 +275,9 @@ export class EnvioGraphqlClient {
   private get pageCacheGeneration(): number { return this.sharedPageCache.generation; }
   private set pageCacheGeneration(value: number) { this.sharedPageCache.generation = value; }
   private readonly enablePageCache: boolean;
+  private readonly microBatchWindowMs: number;
+  private readonly historyMultiSlice: boolean;
+  private readonly sliceSpanBlocks = new Map<string, bigint>();
   private pendingMicroBatch: {
     req: EnvioBatchPageRequest; entity: string; cacheKey: string;
     enqueuedGeneration: number; promise: Promise<RawPage>;
@@ -197,6 +298,8 @@ export class EnvioGraphqlClient {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.sharedPageCache = options.pageCache ?? createEnvioGraphqlPageCache();
     this.enablePageCache = options.enablePageCache ?? (options.pageCache !== undefined || !options.fetchImpl);
+    this.microBatchWindowMs = Math.max(0, options.microBatchWindowMs ?? DEFAULT_MICRO_BATCH_WINDOW_MS);
+    this.historyMultiSlice = options.historyMultiSlice === true;
   }
 
   clearPageCache(): void {
@@ -210,44 +313,66 @@ export class EnvioGraphqlClient {
     const body = JSON.stringify(variables ? { query, variables } : { query });
     let lastError: unknown;
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
+      let retryDelayMs: number | undefined;
       try {
-        await this.rateLimiter.pace();
-        const response = await this.fetchImpl(this.endpoint, {
-          method: 'POST',
-          headers,
-          body,
-          redirect: 'error',
-          signal: AbortSignal.timeout(this.timeoutMs),
-        });
-        if ((response.status === 429 || response.status >= 500) && attempt < MAX_RETRIES) {
-          void response.body?.cancel().catch(() => undefined);
-          const retryAfterRaw = response.headers.get('retry-after');
-          const retryAfter = retryAfterRaw !== null ? Number(retryAfterRaw) : null;
-          const delayMs = response.status === 429
-            ? this.rateLimiter.onRateLimited(retryAfter, attempt)
-            : Math.min(15_000, 1_000 * 2 ** attempt) + Math.floor(Math.random() * 250);
-          if (response.status === 429) {
-            console.warn(`[envio-graphql] HTTP 429 rate-limited (attempt ${attempt + 1}/${MAX_RETRIES}, retryAfter=${retryAfter ?? 'none'}s), backing off ${delayMs}ms`);
+        const tStart = Date.now();
+        const release = await (this.rateLimiter.acquire?.() ?? Promise.resolve(() => {}));
+        try {
+          await this.rateLimiter.pace();
+          const tFetch = Date.now();
+          const response = await this.fetchImpl(this.endpoint, {
+            method: 'POST',
+            headers,
+            body,
+            redirect: 'error',
+            signal: AbortSignal.timeout(this.timeoutMs),
+          });
+          const fetchMs = Date.now() - tFetch;
+          const queueMs = tFetch - tStart;
+          if (fetchMs > 5_000 || queueMs > 5_000) {
+            console.warn(`[envio-graphql] slow call (${fetchMs}ms fetch, ${queueMs}ms queued, status=${response.status}, op=${query.slice(0, 48)})`);
           }
-          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          const { remaining, resetSeconds, retryAfterSeconds } = parseRateLimitHeaders(response.headers);
+          if ((response.status === 429 || response.status >= 500) && attempt < MAX_RETRIES) {
+            void response.body?.cancel().catch(() => undefined);
+            retryDelayMs = response.status === 429
+              ? this.rateLimiter.onRateLimited(retryAfterSeconds, attempt, resetSeconds)
+              : Math.min(15_000, 1_000 * 2 ** attempt) + Math.floor(Math.random() * 250);
+            if (response.status === 429) {
+              console.warn(
+                `[envio-graphql] HTTP 429 rate-limited (attempt ${attempt + 1}/${MAX_RETRIES}, `
+                + `retryAfter=${retryAfterSeconds ?? 'none'}s, reset=${resetSeconds ?? 'none'}s, remaining=${remaining ?? 'none'}), `
+                + `backing off ${retryDelayMs}ms`,
+              );
+            }
+          } else {
+            if (!response.ok) {
+              throw new Error(`Envio GraphQL HTTP ${response.status}: ${(await response.text()).slice(0, 300)}`);
+            }
+            this.rateLimiter.onHeaders?.(remaining, resetSeconds);
+            const payload = await response.json() as { data?: T; errors?: { message?: string }[] };
+            if (payload.errors?.length) {
+              throw new Error(`Envio GraphQL error: ${payload.errors.map((e) => e.message ?? 'unknown').join('; ')}`);
+            }
+            if (!payload.data) throw new Error('Envio GraphQL returned empty data');
+            this.rateLimiter.onSuccess();
+            return payload.data;
+          }
+        } finally {
+          release();
+        }
+        if (retryDelayMs !== undefined) {
+          const delay = retryDelayMs;
+          await new Promise((resolve) => setTimeout(resolve, delay));
           continue;
         }
-        if (!response.ok) {
-          throw new Error(`Envio GraphQL HTTP ${response.status}: ${(await response.text()).slice(0, 300)}`);
-        }
-        const payload = await response.json() as { data?: T; errors?: { message?: string }[] };
-        if (payload.errors?.length) {
-          throw new Error(`Envio GraphQL error: ${payload.errors.map((e) => e.message ?? 'unknown').join('; ')}`);
-        }
-        if (!payload.data) throw new Error('Envio GraphQL returned empty data');
-        this.rateLimiter.onSuccess();
-        return payload.data;
       } catch (error) {
         lastError = error;
         if (attempt >= MAX_RETRIES) break;
         const message = error instanceof Error ? error.message : String(error);
         if (message.startsWith('Envio GraphQL error:') || /HTTP 4\d\d/.test(message)) break;
         const base = Math.min(5_000, 300 * 2 ** attempt);
+        console.warn(`[envio-graphql] request failed (attempt ${attempt + 1}/${MAX_RETRIES}, op=${query.slice(0, 48)}): ${message}`);
         await new Promise((resolve) => setTimeout(resolve, base + Math.floor(Math.random() * base * 0.25)));
       }
     }
@@ -415,44 +540,127 @@ export class EnvioGraphqlClient {
     const varDecls: string[] = [];
     const selections: string[] = [];
     const variables: Record<string, unknown> = {};
+
+    const deepEligible = this.historyMultiSlice
+      ? items.map(({ req }) => req.fence > req.after.blockNumber + MULTI_SLICE_MIN_GAP_BLOCKS && req.limit >= 100)
+      : items.map(() => false);
+    const deepCount = deepEligible.filter(Boolean).length;
+    const spareAliases = Math.max(0, MAX_MICRO_BATCH_ALIASES - items.length);
+    const extraPerDeep = deepCount > 0 ? Math.min(MULTI_SLICE_MAX_PER_STREAM - 1, Math.floor(spareAliases / deepCount)) : 0;
+
+    interface PlannedSlice { alias: string; upper: bigint }
+    const itemPlans: { multi: boolean; spanKey: string; span: bigint; slices: PlannedSlice[] }[] = [];
+    let aliasCounter = 0;
+
     items.forEach(({ req, entity }, index) => {
       const fields = ENTITY_FIELDS[entity]!;
-      const alias = `s${index}`;
-      varDecls.push(
-        `$${alias}_c: Int!`,
-        `$${alias}_f: numeric!`,
-        `$${alias}_b: numeric!`,
-        `$${alias}_l: Int!`,
-        `$${alias}_i: String!`,
-        `$${alias}_n: Int!`,
-      );
-      variables[`${alias}_c`] = req.chainId;
-      variables[`${alias}_f`] = req.fence.toString();
-      variables[`${alias}_b`] = req.after.blockNumber.toString();
-      variables[`${alias}_l`] = req.after.logIndex;
-      variables[`${alias}_i`] = req.after.rawId;
-      variables[`${alias}_n`] = req.limit;
-      selections.push(
-        `${alias}: ${entity}(`
-        + `where: { chainId: { _eq: $${alias}_c }, blockNumber: { _gte: $${alias}_b, _lte: $${alias}_f }, _or: [`
-        + `{ blockNumber: { _gt: $${alias}_b } }, `
-        + `{ blockNumber: { _eq: $${alias}_b }, logIndex: { _gt: $${alias}_l } }, `
-        + `{ blockNumber: { _eq: $${alias}_b }, logIndex: { _eq: $${alias}_l }, id: { _gt: $${alias}_i } }`
-        + `] }, order_by: [{ blockNumber: asc }, { logIndex: asc }, { id: asc }], limit: $${alias}_n) { ${fields} }`,
-      );
+      const spanKey = `${entity}:${req.chainId}`;
+      const span = this.sliceSpanBlocks.get(spanKey) ?? MULTI_SLICE_INITIAL_SPAN_BLOCKS;
+      const sliceCount = deepEligible[index] && extraPerDeep > 0 ? 1 + extraPerDeep : 1;
+      const slices: PlannedSlice[] = [];
+
+      const pushAlias = (after: CursorPosition, upper: bigint) => {
+        const alias = sliceCount === 1 ? `s${index}` : `s${index}_${slices.length}`;
+        aliasCounter += 1;
+        varDecls.push(
+          `$${alias}_c: Int!`,
+          `$${alias}_f: numeric!`,
+          `$${alias}_b: numeric!`,
+          `$${alias}_l: Int!`,
+          `$${alias}_i: String!`,
+          `$${alias}_n: Int!`,
+        );
+        variables[`${alias}_c`] = req.chainId;
+        variables[`${alias}_f`] = upper.toString();
+        variables[`${alias}_b`] = after.blockNumber.toString();
+        variables[`${alias}_l`] = after.logIndex;
+        variables[`${alias}_i`] = after.rawId;
+        variables[`${alias}_n`] = req.limit;
+        selections.push(
+          `${alias}: ${entity}(`
+          + `where: { chainId: { _eq: $${alias}_c }, blockNumber: { _gte: $${alias}_b, _lte: $${alias}_f }, _or: [`
+          + `{ blockNumber: { _gt: $${alias}_b } }, `
+          + `{ blockNumber: { _eq: $${alias}_b }, logIndex: { _gt: $${alias}_l } }, `
+          + `{ blockNumber: { _eq: $${alias}_b }, logIndex: { _eq: $${alias}_l }, id: { _gt: $${alias}_i } }`
+          + `] }, order_by: [{ blockNumber: asc }, { logIndex: asc }, { id: asc }], limit: $${alias}_n) { ${fields} }`,
+        );
+        slices.push({ alias, upper });
+      };
+
+      if (sliceCount === 1) {
+        pushAlias(req.after, req.fence);
+        itemPlans.push({ multi: false, spanKey, span, slices });
+      } else {
+        let curAfter = req.after;
+        let prevUpper = req.after.blockNumber;
+        for (let k = 0; k < sliceCount && prevUpper < req.fence; k += 1) {
+          const upper = prevUpper + span < req.fence ? prevUpper + span : req.fence;
+          pushAlias(curAfter, upper);
+          prevUpper = upper;
+          curAfter = { blockNumber: upper, logIndex: MAX_INT32_LOG_INDEX, rawId: '' };
+        }
+        itemPlans.push({ multi: true, spanKey, span, slices });
+      }
     });
+    void aliasCounter;
 
     const query = `query EnvioPageBatch(${varDecls.join(', ')}) { ${selections.join(' ')} }`;
     try {
       const data = await this.execute<Record<string, unknown>>(query, variables);
       // Fail closed if ANY requested alias is missing or non-array so partial responses never advance watermarks.
-      const parsedPages: RawPage[] = items.map((_item, index) => {
-        const rows = requireArrayField<Record<string, unknown>>(data, `s${index}`);
-        const last = rows[rows.length - 1];
-        const lastPosition: CursorPosition | null = last
-          ? { blockNumber: BigInt(String(last.blockNumber)), logIndex: Number(last.logIndex), rawId: String(last.id) }
-          : null;
-        return { rows, lastPosition };
+      const parsedPages: RawPage[] = items.map((item, index) => {
+        const plan = itemPlans[index]!;
+        if (!plan.multi) {
+          const rows = requireArrayField<Record<string, unknown>>(data, plan.slices[0]!.alias);
+          const last = rows[rows.length - 1];
+          const lastPosition: CursorPosition | null = last
+            ? { blockNumber: BigInt(String(last.blockNumber)), logIndex: Number(last.logIndex), rawId: String(last.id) }
+            : null;
+          return { rows, lastPosition };
+        }
+        // Validate every slice alias up front before stitching.
+        const sliceRows = plan.slices.map((s) => requireArrayField<Record<string, unknown>>(data, s.alias));
+        const allRows: Record<string, unknown>[] = [];
+        let lastPosition: CursorPosition | null = null;
+        let confirmedBlock: bigint | null = null;
+        let truncated = false;
+        let maxSliceRows = 0;
+        for (let k = 0; k < plan.slices.length; k += 1) {
+          const rows = sliceRows[k]!;
+          const upper = plan.slices[k]!.upper;
+          if (rows.length > maxSliceRows) maxSliceRows = rows.length;
+          allRows.push(...rows);
+          if (rows.length >= item.req.limit) {
+            const last = rows[rows.length - 1]!;
+            lastPosition = { blockNumber: BigInt(String(last.blockNumber)), logIndex: Number(last.logIndex), rawId: String(last.id) };
+            confirmedBlock = lastPosition.blockNumber > 0n ? lastPosition.blockNumber - 1n : 0n;
+            truncated = true;
+            break;
+          }
+          lastPosition = { blockNumber: upper, logIndex: MAX_INT32_LOG_INDEX, rawId: '' };
+          confirmedBlock = upper;
+        }
+        // Adapt per-stream slice width so slices target ~65-85% of `limit` without overflowing.
+        if (truncated) {
+          const shrunk = (plan.span * 75n) / 100n;
+          this.sliceSpanBlocks.set(plan.spanKey, shrunk < MULTI_SLICE_MIN_SPAN_BLOCKS ? MULTI_SLICE_MIN_SPAN_BLOCKS : shrunk);
+        } else if (maxSliceRows < Math.floor(item.req.limit * 0.5)) {
+          const grown = (plan.span * 15n) / 10n;
+          this.sliceSpanBlocks.set(plan.spanKey, grown > MULTI_SLICE_MAX_SPAN_BLOCKS ? MULTI_SLICE_MAX_SPAN_BLOCKS : grown);
+        } else if (maxSliceRows < Math.floor(item.req.limit * 0.7)) {
+          const grown = (plan.span * 125n) / 100n;
+          this.sliceSpanBlocks.set(plan.spanKey, grown > MULTI_SLICE_MAX_SPAN_BLOCKS ? MULTI_SLICE_MAX_SPAN_BLOCKS : grown);
+        } else if (maxSliceRows > Math.floor(item.req.limit * 0.9)) {
+          const trimmed = (plan.span * 9n) / 10n;
+          this.sliceSpanBlocks.set(plan.spanKey, trimmed < MULTI_SLICE_MIN_SPAN_BLOCKS ? MULTI_SLICE_MIN_SPAN_BLOCKS : trimmed);
+        }
+        const finalConfirmed = confirmedBlock ?? item.req.fence;
+        return {
+          rows: allRows,
+          lastPosition,
+          confirmedBlock: finalConfirmed,
+          hasMore: truncated || finalConfirmed < item.req.fence,
+        };
       });
       items.forEach((item, index) => {
         const page = parsedPages[index]!;
@@ -548,7 +756,7 @@ export class EnvioGraphqlClient {
       if (this.pendingMicroBatch.length >= MAX_MICRO_BATCH_ALIASES) {
         this.flushMicroBatch();
       } else if (this.microBatchTimer === null) {
-        this.microBatchTimer = setTimeout(() => this.flushMicroBatch(), MICRO_BATCH_WINDOW_MS);
+        this.microBatchTimer = setTimeout(() => this.flushMicroBatch(), this.microBatchWindowMs);
       }
     }
 
@@ -588,14 +796,30 @@ export class EnvioGraphqlClient {
   async readRawRowsByTxLogBatch(
     table: string,
     chainId: number,
-    keys: readonly { txHash: string; logIndex: number }[],
+    keys: readonly { txHash: string; logIndex: number; blockHash?: string }[],
   ): Promise<Map<string, Record<string, unknown>>> {
     const entity = resolveEnvioEntityName(table);
     const fields = ENTITY_FIELDS[entity]!;
     const found = new Map<string, Record<string, unknown>>();
     if (keys.length === 0) return found;
-    const wanted = new Set(keys.map((k) => `${k.txHash.toLowerCase()}:${k.logIndex}`));
-    const uniqueHashes = [...new Set(keys.map((k) => k.txHash.toLowerCase()))];
+    // Fast path: when blockHash is known, query Envio's primary key (`chainId-blockHash-txHash-logIndex`)
+    // directly via indexed `id: { _in: [...] }` instead of scanning unindexed `txHash`.
+    const pkIds: string[] = [];
+    for (const k of keys) {
+      if (k.blockHash) {
+        pkIds.push(`${chainId}-${k.blockHash.toLowerCase()}-${k.txHash.toLowerCase()}-${k.logIndex}`);
+      }
+    }
+    if (pkIds.length > 0) {
+      const byId = await this.readRawRowsByIds(table, pkIds);
+      for (const row of byId.values()) {
+        found.set(`${String(row.txHash).toLowerCase()}:${Number(row.logIndex)}`, row);
+      }
+    }
+    const remainingKeys = keys.filter((k) => !found.has(`${k.txHash.toLowerCase()}:${k.logIndex}`));
+    if (remainingKeys.length === 0) return found;
+    const wanted = new Set(remainingKeys.map((k) => `${k.txHash.toLowerCase()}:${k.logIndex}`));
+    const uniqueHashes = [...new Set(remainingKeys.map((k) => k.txHash.toLowerCase()))];
     for (let i = 0; i < uniqueHashes.length; i += TX_HASH_CHUNK) {
       const chunk = uniqueHashes.slice(i, i + TX_HASH_CHUNK);
       let afterId = '';

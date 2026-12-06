@@ -3,6 +3,8 @@ export interface BlockClient {
   getBlock(parameters: { blockNumber: bigint }): Promise<{ timestamp: bigint }>;
 }
 
+const MAX_KNOWN_BLOCKS = 4_096;
+
 /** Finds the latest block whose timestamp is <= a target time, narrowing with interpolation between known blocks and sharing what it learns. */
 export function createBlockLocator(client: BlockClient) {
   const known = new Map<bigint, number>();
@@ -10,6 +12,12 @@ export function createBlockLocator(client: BlockClient) {
     const cached = known.get(blockNumber);
     if (cached !== undefined) return cached;
     const timestamp = Number((await client.getBlock({ blockNumber })).timestamp);
+    if (known.size >= MAX_KNOWN_BLOCKS && !known.has(blockNumber)) {
+      // Keep block 1n as the lower anchor and evict the oldest non-genesis entry.
+      for (const oldest of known.keys()) {
+        if (oldest !== 1n) { known.delete(oldest); break; }
+      }
+    }
     known.set(blockNumber, timestamp);
     return timestamp;
   };

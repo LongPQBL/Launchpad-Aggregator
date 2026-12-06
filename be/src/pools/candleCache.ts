@@ -121,8 +121,9 @@ export async function readPoolCandles(pool: Pool, key: PoolKey, displayedToken: 
   const displayed = displayedToken.toLowerCase();
   if (displayed !== catalog.currency0 && displayed !== catalog.currency1) throw new Error('Token is not in pool');
   const displayedIsCurrency0 = displayed === catalog.currency0;
+  const dbLookup = { pool, chainId: key.chainId };
   const [decimals0, decimals1] = await Promise.all([
-    assetDecimals(options.rpcClient, catalog.currency0), assetDecimals(options.rpcClient, catalog.currency1),
+    assetDecimals(options.rpcClient, catalog.currency0, dbLookup), assetDecimals(options.rpcClient, catalog.currency1, dbLookup),
   ]);
   const tokenDecimals = displayedIsCurrency0 ? decimals0 : decimals1;
   const quoteDecimals = displayedIsCurrency0 ? decimals1 : decimals0;
@@ -185,8 +186,9 @@ export async function readPoolHighLow(pool: Pool, key: PoolKey, displayedToken: 
   const displayed = displayedToken.toLowerCase();
   if (displayed !== catalog.currency0 && displayed !== catalog.currency1) throw new Error('Token is not in pool');
   const isCurrency0 = displayed === catalog.currency0;
+  const dbLookup = { pool, chainId: key.chainId };
   const [d0, d1] = await Promise.all([
-    assetDecimals(options.rpcClient, catalog.currency0), assetDecimals(options.rpcClient, catalog.currency1),
+    assetDecimals(options.rpcClient, catalog.currency0, dbLookup), assetDecimals(options.rpcClient, catalog.currency1, dbLookup),
   ]);
   const tokenDecimals = isCurrency0 ? d0 : d1;
   const quoteDecimals = isCurrency0 ? d1 : d0;
