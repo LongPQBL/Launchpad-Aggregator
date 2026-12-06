@@ -339,6 +339,96 @@ indexer.onEvent(
   },
 );
 
+const DEFAULT_PONS_V3_HOOK = "0xb496109611aafb4f4b3792fff19f7bc80e5d65cc";
+
+indexer.onEvent(
+  { contract: "PonsV3Factory", event: "LaunchHook" },
+  async ({ event, context }) => {
+    const tokenAddress = event.params.token.toLowerCase();
+    const hookAddress = event.params.hook.toLowerCase();
+    context.KnownLaunchToken.set({
+      id: knownLaunchTokenId(event.chainId, tokenAddress),
+      chainId: event.chainId,
+      tokenAddress,
+    });
+    context.KnownV3LaunchHook.set({
+      id: knownLaunchTokenId(event.chainId, tokenAddress),
+      chainId: event.chainId,
+      tokenAddress,
+      hookAddress,
+    });
+  },
+);
+
+indexer.contractRegister(
+  { contract: "PonsV3Factory", event: "LaunchHook" },
+  async ({ event, context }) => {
+    context.chain.PonsV3MemeHook.add(event.params.hook);
+  },
+);
+
+indexer.onEvent(
+  { contract: "PonsV3MemeHook", event: "PoolRegistered" },
+  async ({ event, context }) => {
+    const tokenAddress = event.params.memecoin.toLowerCase();
+    const poolId = event.params.poolId.toLowerCase();
+    context.KnownLaunchToken.set({
+      id: knownLaunchTokenId(event.chainId, tokenAddress),
+      chainId: event.chainId,
+      tokenAddress,
+    });
+    context.RelevantV4Pool.set({
+      id: relevantV4PoolId(event.chainId, poolId),
+      chainId: event.chainId,
+      poolId,
+    });
+    if (!shouldWriteBlock(event.block.number)) return;
+    context.RawV3PoolRegistered.set({
+      id: `${event.chainId}-${event.block.hash}-${event.transaction.hash}-${event.logIndex}`,
+      chainId: event.chainId,
+      poolId,
+      tokenAddress,
+      quoteTokenAddress: event.params.quoteToken.toLowerCase(),
+      creatorAddress: event.params.creator.toLowerCase(),
+      hookAddress: event.srcAddress.toLowerCase(),
+      blockNumber: BigInt(event.block.number),
+      blockHash: event.block.hash,
+      txHash: event.transaction.hash,
+      logIndex: event.logIndex,
+    });
+  },
+);
+
+indexer.onEvent(
+  { contract: "PonsV3Factory", event: "TokenLaunchedInstant" },
+  async ({ event, context }) => {
+    const tokenAddress = event.params.token.toLowerCase();
+    context.KnownLaunchToken.set({
+      id: knownLaunchTokenId(event.chainId, tokenAddress),
+      chainId: event.chainId,
+      tokenAddress,
+    });
+    if (!shouldWriteBlock(event.block.number)) return;
+    const knownHook = await context.KnownV3LaunchHook.get(knownLaunchTokenId(event.chainId, tokenAddress));
+    context.RawLaunchV3.set({
+      id: `${event.chainId}-${event.block.hash}-${event.transaction.hash}-${event.logIndex}`,
+      chainId: event.chainId,
+      tokenAddress,
+      deployerAddress: event.params.deployer.toLowerCase(),
+      pairTokenAddress: event.params.pairToken.toLowerCase(),
+      factoryAddress: event.srcAddress.toLowerCase(),
+      hookAddress: knownHook?.hookAddress ?? DEFAULT_PONS_V3_HOOK,
+      launchConfigId: event.params.launchConfigId,
+      positionId: event.params.positionId,
+      startTick: Number(event.params.startTick),
+      blockNumber: BigInt(event.block.number),
+      blockHash: event.block.hash,
+      txHash: event.transaction.hash,
+      logIndex: event.logIndex,
+    });
+  },
+);
+
 const v4InitializeFilterChunks: (readonly string[] | null)[] = seedMode === "cloud"
   ? chunks(cloudSeedV4Ids, 1000)
   : seedMode === "window" ? [seededV4PoolIds] : [null];

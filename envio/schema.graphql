@@ -14,6 +14,16 @@ type KnownLaunchToken {
   tokenAddress: String!
 }
 
+# Maps a Pons V3 launch token to the hook contract announced by PonsV3Factory.LaunchHook
+# (logIndex < Initialize < TokenLaunchedInstant) so RawLaunchV3 carries the exact per-coin hook
+# even across future factory hook upgrades.
+type KnownV3LaunchHook {
+  id: ID! # `${chainId}-${tokenAddress}`, lowercase
+  chainId: Int!
+  tokenAddress: String!
+  hookAddress: String!
+}
+
 # Compact pool catalog populated by the seed indexer. The app imports it incrementally
 # from this deployment's GraphQL endpoint while the seed is still indexing.
 type SeededPool {
@@ -105,6 +115,37 @@ type RawLaunchV2 @index(fields: ["chainId", ["blockNumber", "ASC"], ["logIndex",
   curveAddress: String!
   deployerAddress: String!
   pairTokenAddress: String!
+  blockNumber: BigInt!
+  blockHash: String!
+  txHash: String!
+  logIndex: Int!
+}
+
+type RawLaunchV3 @index(fields: ["chainId", ["blockNumber", "ASC"], ["logIndex", "ASC"]]) {
+  id: ID!
+  chainId: Int!
+  tokenAddress: String!
+  deployerAddress: String!
+  pairTokenAddress: String!
+  factoryAddress: String!
+  hookAddress: String!
+  launchConfigId: BigInt!
+  positionId: BigInt!
+  startTick: Int!
+  blockNumber: BigInt!
+  blockHash: String!
+  txHash: String!
+  logIndex: Int!
+}
+
+type RawV3PoolRegistered @index(fields: ["chainId", ["blockNumber", "ASC"], ["logIndex", "ASC"]]) {
+  id: ID!
+  chainId: Int!
+  poolId: String!
+  tokenAddress: String!
+  quoteTokenAddress: String!
+  creatorAddress: String!
+  hookAddress: String!
   blockNumber: BigInt!
   blockHash: String!
   txHash: String!

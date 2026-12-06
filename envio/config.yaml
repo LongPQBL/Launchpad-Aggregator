@@ -32,6 +32,15 @@ contracts:
       - event: "CurveBuy(address indexed buyer, address indexed recipient, uint256 quoteIn, uint256 tokensOut, uint256 fee, uint256 tax)"
       - event: "CurveSell(address indexed seller, address indexed recipient, uint256 tokensIn, uint256 quoteOut, uint256 fee, uint256 tax)"
       - event: "BuybackLocked(uint256 quoteSpent, uint256 tokensLocked)"
+  - name: PonsV3Factory
+    handler: src/EventHandlersRealtime.ts
+    events:
+      - event: "TokenLaunchedInstant(address indexed token, address indexed deployer, address indexed pairToken, uint256 launchConfigId, uint256 positionId, int24 startTick)"
+      - event: "LaunchHook(address indexed token, address indexed hook)"
+  - name: PonsV3MemeHook
+    handler: src/EventHandlersRealtime.ts
+    events:
+      - event: "PoolRegistered(bytes32 indexed poolId, address memecoin, address quoteToken, address creator)"
   - name: UniswapV4PoolManager
     handler: src/EventHandlersRealtime.ts
     events:
@@ -85,6 +94,14 @@ chains:
           - "0x7eD598BcEf8bd9Edd8C97A195C6d13f40801EC7e"
       - name: PonsV2Curve
         start_block: 120700000
+      - name: PonsV3Factory
+        start_block: 120700000
+        address:
+          - "0x134216dE473810945cD63d6c874e7a5c42E64ced"
+      - name: PonsV3MemeHook
+        start_block: 120700000
+        address:
+          - "0xB496109611aAFb4F4B3792fff19F7bc80e5D65Cc"
       - name: UniswapV4PoolManager
         address:
           - "0x8366a39cC670b4001a1121b8f6A443A643E40951"
