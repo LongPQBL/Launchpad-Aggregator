@@ -232,8 +232,13 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
     if (!arg) return null;
     const { key } = arg;
     try {
-      return await readPoolRollingVolume(pool, key, { seconds: 30 * 86_400, end: Math.floor(Date.now() / 1000), rpcClient: clientFor(key.chainId),
-        createdTimestamp: arg.createdTimestamp });
+      return await readPoolRollingVolume(pool, key, {
+        seconds: 30 * 86_400,
+        end: Math.floor(Date.now() / 1000),
+        rpcClient: clientFor(key.chainId),
+        createdTimestamp: arg.createdTimestamp,
+        allowPartialWindow: true,
+      });
     } catch { return null; }
   }, 30_000, 300_000);
   // First-page pool list cache (both global /v1/pools and per-token /v1/launches/:chain/:token/pools) when backed by an event bus:

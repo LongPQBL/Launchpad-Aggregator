@@ -327,6 +327,33 @@ describe('readPoolStats', () => {
         seconds: 2499, end: 4000, rpcClient: clientWithBlock, createdTimestamp: 900,
       });
       expect(strictlyAfter).toBe('4');
+      // With allowPartialWindow: true (used by 30D pool volume), indexed swaps inside the 30d window are still summed ($2 at ts=1000 + $4 at ts=2000 = $6).
+      const partial30d = await readPoolRollingVolume(pool, key, {
+        seconds: 30 * 86_400, end: 4000, rpcClient: clientWithBlock, createdTimestamp: 900, allowPartialWindow: true,
+      });
+      expect(partial30d).toBe('6');
+
+      // When priced by a derived-pool feed whose first round starts after indexedFromBlock (e.g. first reference swap
+      // minutes into the 10M-block window), allowPartialWindow clamps past that bootstrap gap while still valuing all
+      // swaps after the first round.
+      await pool.query(`UPDATE quote_usd_feeds SET discovery_source = 'derived-pool' WHERE chain_id = $1 AND quote_asset_address = $2`, [chainId, b]);
+      await pool.query('DELETE FROM quote_usd_price_rounds WHERE chain_id = $1 AND feed_address = $2 AND round_id = 1', [chainId, feed]);
+      await pool.query(`INSERT INTO pool_trades (chain_id,tx_hash,log_index,protocol,pool_id,block_number,block_hash,timestamp,
+        amount0_raw,amount1_raw,sqrt_price_x96,trader_address,sender_address,fee)
+        VALUES ($1,$2,0,'uniswap_v4',$3,250,$2,2500,'1000000000000000000','1000000000000000000',$4,$5,$5,3000)`,
+      [chainId, tx('6'), poolId, (2n ** 96n).toString(), a]);
+      try {
+        const derivedPartial = await readPoolRollingVolume(pool, key, {
+          seconds: 30 * 86_400, end: 4000, rpcClient: clientWithBlock, createdTimestamp: 900, allowPartialWindow: true,
+        });
+        // Round 2 updated_at = 2000 ($4/token); clamping strictly after ts=2000 skips the pre-round swap at ts=1000 and sums ts=2500 ($4).
+        expect(derivedPartial).toBe('4');
+      } finally {
+        await pool.query('DELETE FROM pool_trades WHERE chain_id = $1 AND tx_hash = $2', [chainId, tx('6')]);
+        await pool.query(`INSERT INTO quote_usd_price_rounds (chain_id,feed_address,round_id,answer_raw,decimals,started_at,updated_at,block_number,log_index)
+          VALUES ($1,$2,1,200000000,8,1000,1000,100,0) ON CONFLICT DO NOTHING`, [chainId, feed]);
+        await pool.query(`UPDATE quote_usd_feeds SET discovery_source = 'test' WHERE chain_id = $1 AND quote_asset_address = $2`, [chainId, b]);
+      }
     } finally {
       await pool.query('DELETE FROM envio_chain_progress WHERE chain_id=$1', [chainId]);
     }

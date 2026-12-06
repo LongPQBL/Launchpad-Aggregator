@@ -34,7 +34,7 @@ const POOL_SORT_COLUMNS: { label: string; sort: PoolSort; defaultDirection: 'asc
     sort: 'volume30dUsd',
     defaultDirection: 'desc',
     column: 'volume30d',
-    title: 'Rolling 30-day USD volume. Shows — for pools created before the indexed swap window until 30 full days of swap history are indexed.',
+    title: 'Rolling 30-day USD volume across indexed swaps in the last 30 days.',
   },
   { label: '1D Vol/TVL', sort: 'volumeToTvl', defaultDirection: 'desc', column: 'volumeToTvl' },
   { label: 'Age', sort: 'age', defaultDirection: 'asc', column: 'age' },

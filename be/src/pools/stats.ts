@@ -80,7 +80,14 @@ export async function readIndexedFromTimestamp(
 
 /** Exact rolling USD volume from complete hourly rollups plus directly valued trades at the window edges. */
 export async function readPoolRollingVolume(pool: Pool, key: PoolKey,
-  window: { seconds: number; end: number; rpcClient?: UsdPriceClient; createdTimestamp?: number | null }): Promise<string | null> {
+  window: {
+    seconds: number;
+    end: number;
+    rpcClient?: UsdPriceClient;
+    createdTimestamp?: number | null;
+    /** When true, pre-window pools sum indexed swaps inside `[start, end)` instead of withholding when `start <= indexedFromTs`. */
+    allowPartialWindow?: boolean;
+  }): Promise<string | null> {
   if (!Number.isSafeInteger(window.seconds) || window.seconds < 1 || !Number.isSafeInteger(window.end)) {
     throw new Error('Invalid pool volume window');
   }
@@ -92,15 +99,18 @@ export async function readPoolRollingVolume(pool: Pool, key: PoolKey,
   if (!catalog || catalog.coverage_status !== 'caught_up') return null;
   const indexedFrom = (await pool.query('SELECT indexed_from_block FROM envio_chain_progress WHERE chain_id=$1', [key.chainId])).rows[0]?.indexed_from_block;
   // For a pre-window pool (`catalog.block_number < indexedFrom`), swaps in `[createdTimestamp, indexedFromTs]`
-  // were never indexed. The requested window `[start, window.end)` is disjoint from that missing interval only
-  // when the pool did not exist yet during the window (`createdTimestamp >= window.end`) or when `start` sits
-  // strictly after `indexedFromBlock`'s 1-second timestamp (multiple blocks can share `indexedFromTs`).
+  // were never indexed. Strict callers withhold partial ranges; partial-window callers (e.g. 30D pool volume)
+  // still sum all indexed swaps inside `[start, window.end)`.
   const createdAfterWindow = window.createdTimestamp !== null && window.createdTimestamp !== undefined
     && window.createdTimestamp >= window.end;
+  let isPreWindowPartial = false;
   if (indexedFrom !== null && indexedFrom !== undefined && BigInt(String(catalog.block_number)) < BigInt(String(indexedFrom))
     && !createdAfterWindow) {
     const indexedFromTs = await readIndexedFromTimestamp(key.chainId, BigInt(String(indexedFrom)), window.rpcClient);
-    if (indexedFromTs === null || start <= indexedFromTs) return null;
+    if (indexedFromTs === null || start <= indexedFromTs) {
+      if (!window.allowPartialWindow) return null;
+      isPreWindowPartial = true;
+    }
   }
   if (!await isRollupBackfilled(pool, 'pool_volume')) return null;
 
@@ -123,10 +133,27 @@ export async function readPoolRollingVolume(pool: Pool, key: PoolKey,
   if (!selected || !selected.feed || selected.decimals === null) return null;
   const selectedFeed = selected.feed;
 
-  const firstFullHour = Math.ceil(start / VOLUME_BUCKET_SECONDS) * VOLUME_BUCKET_SECONDS;
+  let effectiveStart = start;
+  if (isPreWindowPartial && !isDirectOracleFeed(selectedFeed)) {
+    // A derived-pool feed only produces its first round after its reference pool's first swap inside the indexed window.
+    // Swaps on secondary pools between `indexed_from_block` and that first derived round have no prior price tick only
+    // because pre-window swaps were not indexed; clamp the partial range to start strictly after that first round
+    // while keeping strict zero-unpriced enforcement from that point forward.
+    const firstRound = (await pool.query(
+      `SELECT updated_at::bigint AS first_ts FROM quote_usd_price_rounds
+        WHERE chain_id=$1 AND feed_address=$2 ORDER BY block_number ASC, log_index ASC LIMIT 1`,
+      [key.chainId, selectedFeed.feedAddress.toLowerCase()],
+    )).rows[0]?.first_ts;
+    if (firstRound === null || firstRound === undefined) return null;
+    const afterFirstRound = Number(firstRound) + 1;
+    if (afterFirstRound >= window.end) return null;
+    if (afterFirstRound > effectiveStart) effectiveStart = afterFirstRound;
+  }
+
+  const firstFullHour = Math.ceil(effectiveStart / VOLUME_BUCKET_SECONDS) * VOLUME_BUCKET_SECONDS;
   const afterLastFullHour = Math.floor(window.end / VOLUME_BUCKET_SECONDS) * VOLUME_BUCKET_SECONDS;
   const ranges: Array<[number, number]> = [];
-  if (start < Math.min(firstFullHour, window.end)) ranges.push([start, Math.min(firstFullHour, window.end)]);
+  if (effectiveStart < Math.min(firstFullHour, window.end)) ranges.push([effectiveStart, Math.min(firstFullHour, window.end)]);
   if (Math.max(firstFullHour, afterLastFullHour) < window.end) ranges.push([Math.max(firstFullHour, afterLastFullHour), window.end]);
   const directValues: string[] = [];
   const preloadedFeed = new Map([[`${key.chainId}:${selected.address.toLowerCase()}`, selectedFeed]]);
