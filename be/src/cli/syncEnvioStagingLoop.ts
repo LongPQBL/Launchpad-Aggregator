@@ -458,8 +458,12 @@ if (syncTarget === 'staging') {
         const progress = latestProgress ?? await readEnvioProgress(historyEnvioPool, tables.v1.progressTable, chainId);
         latestProgress = progress;
         // Once caught up, let tail ingest the brand-new block first (sub-second SSE!) before history confirms its watermark.
+        // Anchor headBlock to `lastTailBlock` plus any genuine Envio-side lag (`sourceBlock - progressBlock`), not a newer
+        // `progress.headBlock` from a concurrent tail poll, so caught-up sources never flap to 'backfilling' while still
+        // honestly reporting 'backfilling' if Envio itself trails the chain head.
+        const envioLag = progress.headBlock > progress.processedBlock ? progress.headBlock - progress.processedBlock : 0n;
         const historyTarget: { processedBlock: bigint; headBlock: bigint } = lastHistoryBlock !== null && lastTailBlock !== null
-          ? { processedBlock: lastTailBlock, headBlock: progress.headBlock }
+          ? { processedBlock: lastTailBlock, headBlock: lastTailBlock + envioLag }
           : progress;
         if (lastHistoryBlock !== null && historyTarget.processedBlock <= lastHistoryBlock) {
           if (Date.now() - lastIdleProgressAt >= 5 * 60_000) {

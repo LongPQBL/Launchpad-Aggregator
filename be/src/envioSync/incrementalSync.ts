@@ -163,7 +163,7 @@ async function applyV1Launch(
     sourceId: `${factory.id}-trades`, sourceLogId: null, effectiveFromBlock: venue.effectiveFromBlock, official: venue.official,
   }).onConflictDoNothing();
   newQuoteAssets.push({ chainId: launch.chainId, quoteAssetAddress: launch.quoteAsset.address.toLowerCase() });
-  changes.push({ kind: 'launch.changed', chainId, tokenAddress });
+  changes.push({ kind: 'launch.changed', chainId, tokenAddress, refreshStats: true });
   return 'applied';
 }
 
@@ -239,7 +239,7 @@ async function applyV2Launch(
     sourceId: 'pons-v2-curve', sourceLogId: null, effectiveFromBlock: venue.effectiveFromBlock, official: venue.official,
   }).onConflictDoNothing();
   newQuoteAssets.push({ chainId: launch.chainId, quoteAssetAddress: launch.quoteAsset.address.toLowerCase() });
-  changes.push({ kind: 'launch.changed', chainId, tokenAddress });
+  changes.push({ kind: 'launch.changed', chainId, tokenAddress, refreshStats: true });
   return 'applied';
 }
 

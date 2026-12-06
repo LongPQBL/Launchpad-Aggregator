@@ -99,8 +99,20 @@ describe('runIncrementalCycle unresolved-event retry (final review, Critical 1)'
 describe('runIncrementalCycle source coverage advancement (final review, Critical 3)', () => {
   it('advances per-source coverage watermarks every cycle using the reported Envio head block', async () => {
     vi.mocked(syncSourceCoverage).mockClear();
+    vi.mocked(recordEnvioChainProgress).mockClear();
     await runIncrementalCycle({} as never, {} as never, 4663);
     expect(syncSourceCoverage).toHaveBeenCalledWith({}, 4663, 200n);
+    expect(recordEnvioChainProgress).toHaveBeenCalledWith({}, 4663, 200n);
+    expect(vi.mocked(syncSourceCoverage).mock.invocationCallOrder[0]!)
+      .toBeLessThan(vi.mocked(recordEnvioChainProgress).mock.invocationCallOrder[0]!);
+  });
+
+  it('does not advance envio_chain_progress on tail-only cycles before history confirms source coverage', async () => {
+    vi.mocked(syncSourceCoverage).mockClear();
+    vi.mocked(recordEnvioChainProgress).mockClear();
+    await runIncrementalCycle({} as never, {} as never, 4663, { lanes: ['tail'] });
+    expect(syncSourceCoverage).not.toHaveBeenCalled();
+    expect(recordEnvioChainProgress).not.toHaveBeenCalled();
   });
 });
 

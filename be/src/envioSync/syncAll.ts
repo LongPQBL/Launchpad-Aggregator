@@ -135,12 +135,10 @@ export async function runIncrementalCycle(
     for (const stream of dueStreams) {
       await retryUnresolvedEvents(envioPool, appDb, { chainId, stream, limit, tables: deps.tables });
     }
-    // Without this, the API's per-launch coverage/backfilling status and officialVolume24h stay
-    // frozen at whatever a source's row was last set to (or its insert-time default) forever once the
-    // incremental path is the only writer — nothing else ever advances it (final review, Critical 3).
+    // Advance source coverage first, then mirror chain progress so `envio_chain_progress.head_block`
+    // never races ahead of `sources.confirmed_to_block` by a single tail tick and flaps caught-up
+    // launches to 'backfilling' (which skips live stats and re-enqueues thousands of volume jobs).
     await syncSourceCoverage(appDb, chainId, headBlock);
-  }
-  if (lanes.includes('tail')) {
     await recordEnvioChainProgress(appDb, chainId, headBlock);
   }
   return { tail, history };
