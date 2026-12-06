@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef } from 'react';
 
-export const MIN_REFRESH_INTERVAL_MS = 3_000;
+export const MIN_REFRESH_INTERVAL_MS = 1_000;
 
 // router.refresh() re-runs every server fetch on the page (transactions, candles, pools, venue),
 // so a busy token's stream of realtime events must not translate one-to-one into full page

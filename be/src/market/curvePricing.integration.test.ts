@@ -180,7 +180,7 @@ describe('applyCurvePricingOnce', () => {
       const report = await applyCurvePricingOnce(pool, envioPool, rpcClient as never, 10, new Date(), tables);
       expect(report).toMatchObject({ pricedTrades: 2, failed: 0 });
       await new Promise((resolve) => setTimeout(resolve, 50));
-      expect(notification).toBe(JSON.stringify({ type: 'launch.changed', chainId, tokenAddress: token }));
+      expect(notification).toBe(JSON.stringify({ type: 'launch.changed', chainId, tokenAddress: token, refreshStats: true }));
     } finally {
       await listener.query('UNLISTEN launchpad_events');
       listener.release();

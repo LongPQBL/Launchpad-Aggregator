@@ -13,11 +13,15 @@ export async function writeLaunchStats(pool: Pool, chainId: number, tokenAddress
     SELECT chain_id, token_address, $3, $4 FROM launches WHERE chain_id = $1 AND token_address = $2
     ON CONFLICT (chain_id, token_address) DO UPDATE SET stats = CASE
         WHEN EXCLUDED.stats->>'tvlUnavailableReason' IN ('chain_read_failed', 'quote_price_read_failed', 'onchain_read_failed')
-          AND launch_stats.stats->>'tvlUsd' IS NOT NULL
-        THEN EXCLUDED.stats || jsonb_build_object(
-          'tvlUsd', launch_stats.stats->'tvlUsd', 'tvlBasis', launch_stats.stats->'tvlBasis',
-          'tvlBlockNumber', launch_stats.stats->'tvlBlockNumber', 'tvlPriceSource', launch_stats.stats->'tvlPriceSource',
-          'tvlPriceUpdatedAt', launch_stats.stats->'tvlPriceUpdatedAt')
+        THEN EXCLUDED.stats || jsonb_strip_nulls(jsonb_build_object(
+          'tvlUsd', CASE WHEN EXCLUDED.stats->>'tvlUsd' IS NULL THEN launch_stats.stats->'tvlUsd' ELSE NULL END,
+          'tvlBasis', CASE WHEN EXCLUDED.stats->>'tvlUsd' IS NULL THEN launch_stats.stats->'tvlBasis' ELSE NULL END,
+          'tvlBlockNumber', CASE WHEN EXCLUDED.stats->>'tvlUsd' IS NULL THEN launch_stats.stats->'tvlBlockNumber' ELSE NULL END,
+          'tvlPriceSource', CASE WHEN EXCLUDED.stats->>'tvlUsd' IS NULL THEN launch_stats.stats->'tvlPriceSource' ELSE NULL END,
+          'tvlPriceUpdatedAt', CASE WHEN EXCLUDED.stats->>'tvlUsd' IS NULL THEN launch_stats.stats->'tvlPriceUpdatedAt' ELSE NULL END,
+          'fdvUsd', CASE WHEN EXCLUDED.stats->>'fdvUsd' IS NULL THEN launch_stats.stats->'fdvUsd' ELSE NULL END,
+          'marketCapUsd', CASE WHEN EXCLUDED.stats->>'marketCapUsd' IS NULL THEN launch_stats.stats->'marketCapUsd' ELSE NULL END,
+          'priceUsd', CASE WHEN EXCLUDED.stats->>'priceUsd' IS NULL THEN launch_stats.stats->'priceUsd' ELSE NULL END))
         ELSE EXCLUDED.stats END, computed_at = EXCLUDED.computed_at,
       refresh_requested_at = CASE WHEN launch_stats.refresh_requested_at > $5 THEN launch_stats.refresh_requested_at ELSE NULL END`,
   [chainId, tokenAddress.toLowerCase(), JSON.stringify(stats), computedAt, startedAt]);

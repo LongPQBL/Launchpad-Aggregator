@@ -112,7 +112,18 @@ export async function readUsdPrice(pool: Pool, client: UsdPriceClient, chainId: 
   if (existing) return existing;
   const promise = fetchUsdPrice(client, chainId, feed.feedAddress, address, now)
     .then((price) => { failures.delete(key); return price; })
-    .catch((error: unknown) => {
+    .catch(async (error: unknown) => {
+      // When a Chainlink 24/5 equity feed pauses over US weekends (>24h stale), stockReference
+      // stores live Robinhood 24/7 bars in quote_usd_price_rounds under the same feedAddress.
+      // Fall back to a fresh (<24h) stored round if available rather than dropping USD pricing all weekend.
+      if (error instanceof Error && error.message.startsWith('Stale Chainlink price')) {
+        const fallback = priceFromRound(await findLatestRound(pool, chainId, feed.feedAddress), now());
+        if (fallback) {
+          cache.set(key, { priceUsd: fallback.priceUsd, updatedAt: fallback.updatedAt, fetchedAt: now() });
+          failures.delete(key);
+          return fallback;
+        }
+      }
       const wrapped = error instanceof Error ? error : new Error(String(error));
       failures.set(key, { error: wrapped, failedAt: now() });
       throw wrapped;
@@ -142,6 +153,9 @@ export async function readUsdPriceAtBlock(pool: Pool, client: UsdPriceClient, ch
   const priceUsd = Number(formatUnits(roundData[1], decimals));
   const updatedAt = Number(roundData[3]);
   if (!Number.isFinite(priceUsd) || priceUsd <= 0 || !Number.isSafeInteger(updatedAt) || updatedAt <= 0) return null;
-  if ((atSeconds - updatedAt) * 1000 > MAX_PRICE_AGE_MS) return null;
+  if ((atSeconds - updatedAt) * 1000 > MAX_PRICE_AGE_MS) {
+    const fallback = await findRoundAtOrBefore(pool, chainId, feed.feedAddress, blockNumber, MAX_LOG_INDEX);
+    return priceFromRound(fallback, atSeconds * 1000)?.priceUsd ?? null;
+  }
   return priceUsd;
 }

@@ -41,7 +41,7 @@ export interface LaunchWithVenue {
   venue: Venue;
 }
 
-const weth = '0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73' as Address;
+const weth = '0x0bd7d308f8e1639fab988df18a8011f41eacad73' as Address;
 
 export function decodeV1Launch(log: RpcLog, factory: FactorySource): V1LaunchEvent {
   if (factory.version !== 'v1' || log.address.toLowerCase() !== factory.factory.toLowerCase()) {

@@ -602,7 +602,7 @@ export async function applyCurvePricingOnce(pool: Pool, envioPool: EnvioReadSour
             last.blockNumber.toString(), last.logIndex, now]);
         if (updates.length > 0) {
           await dbClient.query('SELECT pg_notify($1, $2)', ['launchpad_events', JSON.stringify({
-            type: 'launch.changed', chainId: launch.chainId, tokenAddress: launch.tokenAddress,
+            type: 'launch.changed', chainId: launch.chainId, tokenAddress: launch.tokenAddress, refreshStats: true,
           })]);
         }
         await dbClient.query('COMMIT');

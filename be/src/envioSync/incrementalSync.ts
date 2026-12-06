@@ -155,14 +155,14 @@ async function applyV1Launch(
     launchLogIndex: row.logIndex, name: launch.name, symbol: launch.symbol, tokenDecimals: launch.tokenDecimals,
     platform: launch.platform, protocolVersion: launch.protocolVersion, factoryAddress: launch.factoryAddress,
     deployerAddress: launch.deployerAddress, launchBlock: launch.launchBlock, launchBlockHash: row.blockHash,
-    launchTxHash: launch.launchTxHash, quoteAssetAddress: launch.quoteAsset.address, quoteAssetSymbol: launch.quoteAsset.symbol,
+    launchTxHash: launch.launchTxHash, quoteAssetAddress: launch.quoteAsset.address.toLowerCase(), quoteAssetSymbol: launch.quoteAsset.symbol,
     quoteAssetDecimals: launch.quoteAsset.decimals, lifecycleStatus: launch.lifecycleStatus,
   }).onConflictDoNothing();
   await tx.insert(venues).values({
     id: venue.id, chainId: venue.chainId, tokenAddress: venue.tokenAddress, kind: venue.kind, ref: venue.ref,
     sourceId: `${factory.id}-trades`, sourceLogId: null, effectiveFromBlock: venue.effectiveFromBlock, official: venue.official,
   }).onConflictDoNothing();
-  newQuoteAssets.push({ chainId: launch.chainId, quoteAssetAddress: launch.quoteAsset.address });
+  newQuoteAssets.push({ chainId: launch.chainId, quoteAssetAddress: launch.quoteAsset.address.toLowerCase() });
   changes.push({ kind: 'launch.changed', chainId, tokenAddress });
   return 'applied';
 }
@@ -194,7 +194,7 @@ async function applyV1Swap(tx: DbOrTx, chainId: number, raw: Record<string, unkn
     chainId: trade.chainId, tokenAddress: trade.tokenAddress, venueId: trade.venueId, blockNumber: trade.blockNumber,
     blockHash: trade.blockHash, txHash: trade.txHash, logIndex: trade.logIndex, timestamp: trade.timestamp, side: trade.side,
     tokenAmountRaw: trade.tokenAmountRaw.toString(), quoteAmountRaw: trade.quoteAmountRaw.toString(),
-    activityKind: trade.activityKind, quoteAssetAddress: trade.quoteAssetAddress, sourceEvent: trade.sourceEvent,
+    activityKind: trade.activityKind, quoteAssetAddress: trade.quoteAssetAddress.toLowerCase(), sourceEvent: trade.sourceEvent,
     sourceLogId: null, priceNumeratorRaw: trade.priceNumeratorRaw?.toString() ?? null,
     priceDenominatorRaw: trade.priceDenominatorRaw?.toString() ?? null, traderAddress: trade.traderAddress,
   }, false, changes);
@@ -231,14 +231,14 @@ async function applyV2Launch(
     launchLogIndex: row.logIndex, name: launch.name, symbol: launch.symbol, tokenDecimals: launch.tokenDecimals,
     platform: launch.platform, protocolVersion: launch.protocolVersion, factoryAddress: launch.factoryAddress,
     deployerAddress: launch.deployerAddress, launchBlock: launch.launchBlock, launchBlockHash: row.blockHash,
-    launchTxHash: launch.launchTxHash, quoteAssetAddress: launch.quoteAsset.address, quoteAssetSymbol: launch.quoteAsset.symbol,
+    launchTxHash: launch.launchTxHash, quoteAssetAddress: launch.quoteAsset.address.toLowerCase(), quoteAssetSymbol: launch.quoteAsset.symbol,
     quoteAssetDecimals: launch.quoteAsset.decimals, lifecycleStatus: launch.lifecycleStatus,
   }).onConflictDoNothing();
   await tx.insert(venues).values({
     id: venue.id, chainId: venue.chainId, tokenAddress: venue.tokenAddress, kind: venue.kind, ref: venue.ref,
     sourceId: 'pons-v2-curve', sourceLogId: null, effectiveFromBlock: venue.effectiveFromBlock, official: venue.official,
   }).onConflictDoNothing();
-  newQuoteAssets.push({ chainId: launch.chainId, quoteAssetAddress: launch.quoteAsset.address });
+  newQuoteAssets.push({ chainId: launch.chainId, quoteAssetAddress: launch.quoteAsset.address.toLowerCase() });
   changes.push({ kind: 'launch.changed', chainId, tokenAddress });
   return 'applied';
 }
@@ -311,7 +311,7 @@ async function applyV2Curve(tx: DbOrTx, chainId: number, raw: Record<string, unk
     chainId: trade.chainId, tokenAddress: trade.tokenAddress, venueId: trade.venueId, blockNumber: trade.blockNumber,
     blockHash: trade.blockHash, txHash: trade.txHash, logIndex: trade.logIndex, timestamp: trade.timestamp, side: trade.side,
     tokenAmountRaw: trade.tokenAmountRaw.toString(), quoteAmountRaw: trade.quoteAmountRaw.toString(), activityKind: trade.activityKind,
-    quoteAssetAddress: trade.quoteAssetAddress, sourceEvent: trade.sourceEvent, sourceLogId: null,
+    quoteAssetAddress: trade.quoteAssetAddress.toLowerCase(), sourceEvent: trade.sourceEvent, sourceLogId: null,
     priceNumeratorRaw: null, priceDenominatorRaw: null, traderAddress: trade.traderAddress,
   }, true, changes);
   return 'applied';
@@ -332,7 +332,7 @@ async function applyV2Buyback(tx: DbOrTx, chainId: number, raw: Record<string, u
     chainId: trade.chainId, tokenAddress: trade.tokenAddress, venueId: trade.venueId, blockNumber: trade.blockNumber,
     blockHash: trade.blockHash, txHash: trade.txHash, logIndex: trade.logIndex, timestamp: trade.timestamp, side: trade.side,
     tokenAmountRaw: trade.tokenAmountRaw.toString(), quoteAmountRaw: trade.quoteAmountRaw.toString(), activityKind: trade.activityKind,
-    quoteAssetAddress: trade.quoteAssetAddress, sourceEvent: trade.sourceEvent, sourceLogId: null,
+    quoteAssetAddress: trade.quoteAssetAddress.toLowerCase(), sourceEvent: trade.sourceEvent, sourceLogId: null,
     priceNumeratorRaw: null, priceDenominatorRaw: null, traderAddress: trade.traderAddress,
   }, true, changes);
   return 'applied';
@@ -470,7 +470,7 @@ async function applyV4Swap(tx: DbOrTx, chainId: number, raw: Record<string, unkn
     chainId: trade.chainId, tokenAddress: trade.tokenAddress, venueId: trade.venueId, blockNumber: trade.blockNumber,
     blockHash: trade.blockHash, txHash: trade.txHash, logIndex: trade.logIndex, timestamp: trade.timestamp, side: trade.side,
     tokenAmountRaw: trade.tokenAmountRaw.toString(), quoteAmountRaw: trade.quoteAmountRaw.toString(), activityKind: trade.activityKind,
-    quoteAssetAddress: trade.quoteAssetAddress, sourceEvent: trade.sourceEvent, sourceLogId: null,
+    quoteAssetAddress: trade.quoteAssetAddress.toLowerCase(), sourceEvent: trade.sourceEvent, sourceLogId: null,
     priceNumeratorRaw: trade.priceNumeratorRaw?.toString() ?? null, priceDenominatorRaw: trade.priceDenominatorRaw?.toString() ?? null,
     traderAddress: trade.traderAddress,
   }, false, changes);

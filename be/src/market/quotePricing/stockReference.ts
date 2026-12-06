@@ -21,6 +21,7 @@ export type BlockLocate = (seconds: number) => Promise<{ block: bigint; timestam
 // `lookbackSeconds` is how far back a window's bars are stored (the API may return more).
 interface Window { interval: '5minute' | 'hour'; span: 'day' | 'week' | '3month'; barSeconds: number; lookbackSeconds: number }
 const HOURLY_HISTORY: Window = { interval: 'hour', span: '3month', barSeconds: 3600, lookbackSeconds: HISTORY_SECONDS };
+const HOURLY_WEEK: Window = { interval: 'hour', span: 'week', barSeconds: 3600, lookbackSeconds: 7 * 86_400 };
 const RECENT_WEEK: Window = { interval: '5minute', span: 'week', barSeconds: 300, lookbackSeconds: 7 * 86_400 };
 const RECENT_DAY: Window = { interval: '5minute', span: 'day', barSeconds: 300, lookbackSeconds: 86_400 };
 
@@ -42,7 +43,7 @@ export function parseStockBars(response: unknown): StockBar[] {
  * One round per finished bar newer than `afterSeconds`: priced at the bar's close, dated at its end, located at the last block at or before that
  * moment. A bar that has not closed yet is left for a later pass (its close would still move), and one whose block cannot be found is skipped.
  */
-const BAR_LOCATE_CONCURRENCY = 8;
+const BAR_LOCATE_CONCURRENCY = 2;
 
 export async function barsToRounds(bars: readonly StockBar[], barSeconds: number, nowSeconds: number, afterSeconds: number, locate: BlockLocate): Promise<PriceRound[]> {
   const eligible = bars
@@ -93,6 +94,17 @@ async function fetchBars(deps: StockReferenceDeps, symbol: string, window: Windo
 export async function syncStockReferenceFeeds(pool: Pool, chainId: number, deps: StockReferenceDeps, now: Date): Promise<StockReferenceReport> {
   const nowSeconds = Math.floor(now.getTime() / 1000);
   const report: StockReferenceReport = { registered: 0, feeds: 0, inserted: 0 };
+  // All Robinhood equities share identical 5-minute / hourly bar timestamps; memoize `locate(ts)`
+  // across every feed in this pass to eliminate duplicate binary-search RPC bursts (20-60x fewer calls).
+  const locateCache = new Map<number, Promise<{ block: bigint; timestamp: number } | null>>();
+  const cachedLocate: BlockLocate = (seconds) => {
+    let pending = locateCache.get(seconds);
+    if (!pending) {
+      pending = deps.locate(seconds).catch(() => null);
+      locateCache.set(seconds, pending);
+    }
+    return pending;
+  };
 
   for (const address of await uncoveredQuoteAssets(pool, chainId)) {
     const symbol = await deps.symbolOf(address);
@@ -125,11 +137,44 @@ export async function syncStockReferenceFeeds(pool: Pool, chainId: number, deps:
         const end = Math.floor(Date.parse(bar.begins_at) / 1000) + window.barSeconds;
         return end <= to;
       });
-      report.inserted += await upsertPriceRounds(pool, chainId, row.feed_address, await barsToRounds(bars, window.barSeconds, nowSeconds, from, deps.locate));
+      report.inserted += await upsertPriceRounds(pool, chainId, row.feed_address, await barsToRounds(bars, window.barSeconds, nowSeconds, from, cachedLocate));
     };
     if (oldest === 0 || oldest > needFrom + 2 * 3600) await store(HOURLY_HISTORY, needFrom, oldest === 0 ? nowSeconds : oldest);
     const recent = newest > 0 && nowSeconds - newest > 6 * 3600 ? RECENT_WEEK : RECENT_DAY;
     await store(recent, Math.max(newest, needFrom, nowSeconds - recent.lookbackSeconds), nowSeconds);
+  }
+
+  // Weekend / holiday market-hours continuity for Chainlink 24/5 tokenized-equity feeds:
+  // Chainlink directory equity feeds pause over US market weekends (Fri 21:00 UTC -> Mon 14:30 UTC),
+  // going >24h stale while Robinhood's 24_7 stock historicals API continues publishing live bars.
+  // Only activate when the feed's newest stored round is >12h old so live weekday Chainlink rounds
+  // remain 100% authoritative and untouched during 24/5 market hours. Uses hourly bars + latest 5m
+  // close with shared timestamp memoization so all ~20 weekend stocks share one tiny RPC budget.
+  const WEEKEND_FALLBACK_STALE_SECONDS = 12 * 3600;
+  const staleDirectoryFeeds = await pool.query(
+    `SELECT f.quote_asset_address, f.feed_address,
+            COALESCE((SELECT max(r.updated_at) FROM quote_usd_price_rounds r WHERE r.chain_id = f.chain_id AND r.feed_address = f.feed_address), 0) AS newest
+     FROM quote_usd_feeds f
+     WHERE f.chain_id = $1 AND f.discovery_source = 'directory' AND f.verification_status = 'verified'`,
+    [chainId],
+  );
+  for (const row of staleDirectoryFeeds.rows as { quote_asset_address: string; feed_address: string; newest: string | number }[]) {
+    const newest = Number(row.newest);
+    if (newest > 0 && nowSeconds - newest <= WEEKEND_FALLBACK_STALE_SECONDS) continue;
+    const symbol = await deps.symbolOf(row.quote_asset_address);
+    if (!symbol) continue;
+    const from = Math.max(newest, nowSeconds - HOURLY_WEEK.lookbackSeconds);
+    const hourlyBars = await fetchBars(deps, symbol, HOURLY_WEEK);
+    const hourlyRounds = await barsToRounds(hourlyBars, HOURLY_WEEK.barSeconds, nowSeconds, from, cachedLocate);
+    const recentBars = await fetchBars(deps, symbol, RECENT_DAY);
+    const latestFinished5m = recentBars.filter((b) => Math.floor(Date.parse(b.begins_at) / 1000) + RECENT_DAY.barSeconds <= nowSeconds).slice(-1);
+    const latestFrom = hourlyRounds.length > 0 ? Math.max(from, hourlyRounds[hourlyRounds.length - 1]!.updatedAt) : from;
+    const latest5mRounds = await barsToRounds(latestFinished5m, RECENT_DAY.barSeconds, nowSeconds, latestFrom, cachedLocate);
+    const rounds = [...hourlyRounds, ...latest5mRounds];
+    if (rounds.length > 0) {
+      report.feeds += 1;
+      report.inserted += await upsertPriceRounds(pool, chainId, row.feed_address, rounds);
+    }
   }
   return report;
 }

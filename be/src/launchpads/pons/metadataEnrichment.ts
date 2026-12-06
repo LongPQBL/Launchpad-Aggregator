@@ -44,7 +44,7 @@ async function buildBatchMetadataClient(
   claims: readonly ClaimedMetadataLaunch[],
 ): Promise<ExtendedMetadataReadClient & BlockReadClient & V1ReadClient & V2QuoteClient> {
   const preloadedCalls = new Map<string, { status: 'success'; result: unknown } | { status: 'failure'; error: unknown }>();
-  if (client.multicall && claims.length > 1) {
+  if (client.multicall && claims.length >= 1) {
     const contracts: { address: Address; abi: readonly unknown[]; functionName: string; args?: readonly unknown[] }[] = [];
     const queued = new Set<string>();
     const enqueue = (address: Address, abi: readonly unknown[], functionName: string, args?: readonly unknown[]) => {
@@ -228,7 +228,7 @@ export async function enrichMetadataOnce(
           'UPDATE launch_stats SET refresh_requested_at = now() WHERE chain_id = $1 AND token_address = $2',
           [claim.chainId, claim.tokenAddress],
         ).catch(() => {});
-        await notifyChanged(db, [{ kind: 'launch.changed', chainId: claim.chainId, tokenAddress: claim.tokenAddress }]);
+        await notifyChanged(db, [{ kind: 'launch.changed', chainId: claim.chainId, tokenAddress: claim.tokenAddress, refreshStats: true }]);
         // Decimals may have just gone from unknown to known — any trade recorded for this launch
         // while they were unknown has a permanently-null price unless repriced now (trades are
         // insert-only; nothing else ever revisits them). A no-op when decimals are still pending or
@@ -253,6 +253,10 @@ export async function enrichMetadataOnce(
       if (outcome.state === 'pending' && outcome.errorKind === 'unknown') unknownFailures++;
     }
     const saved = await finishMetadataLaunch(db, claim, results, now);
+    if (saved && ((claim.logoReadState === 'pending' && results.logo.state === 'done' && results.logo.value !== null)
+      || (claim.timestampReadState === 'pending' && results.timestamp.state === 'done' && results.timestamp.value !== null))) {
+      await notifyChanged(db, [{ kind: 'launch.changed', chainId: claim.chainId, tokenAddress: claim.tokenAddress }]);
+    }
     const stillPending = corePending || !saved
       || (claim.logoReadState === 'pending' && results.logo.state === 'pending')
       || (claim.descriptionReadState === 'pending' && results.description.state === 'pending')

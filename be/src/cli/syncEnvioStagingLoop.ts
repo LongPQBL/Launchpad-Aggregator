@@ -159,11 +159,15 @@ if (syncTarget === 'staging') {
   // Hasura caps GraphQL responses at 1,000 rows; capping `limit` keeps page-full watermark detection exact.
   const limit = isEnvioGraphqlClient(envioPool) ? Math.min(requestedLimit, ENVIO_GRAPHQL_MAX_PAGE_SIZE) : requestedLimit;
   // Reorg repair compares a whole ~500-block window per stream — materially heavier than one bounded
-  // tail page, so it runs far less often than every tick, not on every pass.
-  const repairEveryTicks = positiveIntEnv('ENVIO_REPAIR_EVERY_TICKS', 30, 1);
+  // tail page, and pauses the tail lane while it reconciles cursors. Run periodic sweeps on a
+  // wall-clock interval (default 10m) rather than every N fast ticks so realtime tail stays smooth;
+  // actual rollbacks still trigger an immediate exclusive repair via `onRollbackDetected`.
+  const explicitRepairTicks = process.env.ENVIO_REPAIR_EVERY_TICKS ? positiveIntEnv('ENVIO_REPAIR_EVERY_TICKS', 30, 1) : null;
+  const repairIntervalMs = positiveIntEnv('ENVIO_REPAIR_INTERVAL_MS', 10 * 60_000, 10_000);
   const indexCheckIntervalMs = 5 * 60_000;
   console.log(`Starting Envio incremental sync loop (chain: ${chainId}, source: ${isEnvioGraphqlClient(envioPool) ? 'graphql' : 'postgres'}, `
-    + `target: real, tail interval ${tailIntervalMs}ms, page limit ${limit}, repair every ${repairEveryTicks} ticks). Ctrl+C or SIGTERM stops it after the current cycle.`);
+    + `target: real, tail interval ${tailIntervalMs}ms, page limit ${limit}, `
+    + `${explicitRepairTicks !== null ? `repair every ${explicitRepairTicks} ticks` : `repair every ${Math.round(repairIntervalMs / 1000)}s`}). Ctrl+C or SIGTERM stops it after the current cycle.`);
   let additionalPoolSourcesReady = additionalPoolSourcesAllowed
     ? await additionalPoolRawTablesReady(envioPool).catch(() => false)
     : false;
@@ -351,6 +355,7 @@ if (syncTarget === 'staging') {
   const runHistoryLoop = async () => {
     let failureStreak = 0;
     let tick = 0;
+    let lastPeriodicRepairAt = Date.now();
     while (!stopping) {
       await ensureIndexes();
       if (hasPendingRollback()) {
@@ -417,7 +422,10 @@ if (syncTarget === 'staging') {
           lastIdleProgressAt = Date.now();
         }
         tick += 1;
-        shouldRunPeriodicRepair = tick % repairEveryTicks === 0 && !hasBacklogPage && !hasPendingRollback();
+        const repairDue = explicitRepairTicks !== null
+          ? tick % explicitRepairTicks === 0
+          : Date.now() - lastPeriodicRepairAt >= repairIntervalMs;
+        shouldRunPeriodicRepair = repairDue && !hasBacklogPage && !hasPendingRollback();
       } catch (error) {
         failureStreak += 1;
         console.error(`[${startedAt}] Envio history sync cycle failed (streak ${failureStreak}), backing off:`, error);
@@ -429,8 +437,10 @@ if (syncTarget === 'staging') {
         leaveLane();
       }
       if (shouldRunPeriodicRepair && !stopping) {
-        try { await runExclusiveRepair(startedAt, 'periodic'); }
-        catch (error) { console.error(`[${startedAt}] Envio periodic reorg repair failed:`, error); }
+        try {
+          await runExclusiveRepair(startedAt, 'periodic');
+          lastPeriodicRepairAt = Date.now();
+        } catch (error) { console.error(`[${startedAt}] Envio periodic reorg repair failed:`, error); }
       }
       if (stopping) break;
       if (!hasBacklogPage && !hasPendingRollback()) await interruptibleSleep(tailIntervalMs);

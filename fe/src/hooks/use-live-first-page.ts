@@ -4,7 +4,7 @@ import { useEffect } from 'react';
 import { TRADE_CREATED_EVENT } from './live-events';
 import type { SseEventPayload } from './resource-keys';
 
-export const LIVE_FETCH_MIN_INTERVAL_MS = 1_000;
+export const LIVE_FETCH_MIN_INTERVAL_MS = 400;
 
 // Runs `fetchFirstPage` as soon as a matching event (a trade by default, or `eventName`) is announced, instead of waiting for the page-wide
 // router.refresh() (throttled, and it re-runs every other fetch on the page). Leading + trailing throttle:

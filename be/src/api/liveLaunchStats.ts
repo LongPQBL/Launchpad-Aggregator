@@ -21,7 +21,7 @@ export interface LiveLaunchStatsOptions {
  * recomputation so a browser refetch reads the new figures.
  */
 export function startLiveLaunchStats(pool: Pool, rpcClient: RpcClientProvider, events: ApiEventBus, options: LiveLaunchStatsOptions = {}): () => void {
-  const minIntervalMs = options.minIntervalMs ?? 1_000;
+  const minIntervalMs = options.minIntervalMs ?? 350;
   const concurrency = options.concurrency ?? 4;
   const maxQueue = options.maxQueue ?? 200;
   const recompute = options.recompute ?? recomputeLaunchStats;

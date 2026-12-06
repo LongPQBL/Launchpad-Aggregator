@@ -30,7 +30,10 @@ const RANK_ORDER: Record<RankCategory, number> = { positive: 0, zero: 1, null: 2
 const INVALIDATE_CHUNK_SIZE = 200;
 
 export async function invalidateLaunchVolume(tx: SqlExecutor, keys: readonly LaunchKey[], dueAt: Date): Promise<void> {
-  const distinct = [...new Map(keys.map((key) => [`${key.chainId}:${key.tokenAddress}`, key])).values()];
+  // Deterministic PK sort prevents Postgres B-tree lock-order inversion deadlocks (40P01) between
+  // concurrent sync writes and sweepLaunchVolumes / claimVolumeJobs.
+  const distinct = [...new Map(keys.map((key) => [`${key.chainId}:${key.tokenAddress}`, key])).values()]
+    .sort((a, b) => a.chainId - b.chainId || (a.tokenAddress < b.tokenAddress ? -1 : a.tokenAddress > b.tokenAddress ? 1 : 0));
   for (let offset = 0; offset < distinct.length; offset += INVALIDATE_CHUNK_SIZE) {
     const chunk = distinct.slice(offset, offset + INVALIDATE_CHUNK_SIZE);
     const values = sql.join(chunk.map((key) => sql`(${key.chainId}::integer, ${key.tokenAddress}::text)`), sql`, `);
@@ -40,6 +43,7 @@ export async function invalidateLaunchVolume(tx: SqlExecutor, keys: readonly Lau
       SELECT k.chain_id, k.token_address, 1, ${dueAt}::timestamptz
       FROM (VALUES ${values}) AS k(chain_id, token_address)
       JOIN launches l ON l.chain_id = k.chain_id AND l.token_address = k.token_address
+      ORDER BY k.chain_id, k.token_address
       ON CONFLICT (chain_id, token_address) DO UPDATE SET
         revision = launch_volume24h_jobs.revision + 1,
         due_at = LEAST(launch_volume24h_jobs.due_at, EXCLUDED.due_at),

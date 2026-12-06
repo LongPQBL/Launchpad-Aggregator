@@ -86,6 +86,21 @@ async function captureOne(pool: Pool, client: UsdPriceClient, row: CatalogRow, n
   return true;
 }
 
+/** Captures a fresh TVL snapshot for a single pool right after a live swap, returning its token pair if saved. */
+export async function capturePoolTvlById(
+  pool: Pool, client: UsdPriceClient, chainId: number, poolId: string, nowSeconds: number,
+): Promise<{ poolId: string; poolTokens: [string, string] } | null> {
+  const res = await pool.query<CatalogRow>(
+    `SELECT chain_id, protocol, pool_id, currency0, currency1, fee, tick_spacing, hooks
+     FROM pool_catalog WHERE verified = true AND chain_id = $1 AND pool_id = $2 LIMIT 1`,
+    [chainId, poolId.toLowerCase()],
+  );
+  const row = res.rows[0];
+  if (!row) return null;
+  const saved = await captureOne(pool, client, row, nowSeconds);
+  return saved ? { poolId: row.pool_id, poolTokens: [row.currency0, row.currency1] } : null;
+}
+
 /** One pass over every verified pool (V4, V3 and V2) on the chain this worker's RPC client serves. A pool that cannot be read or priced is skipped, never stored as a guess. */
 export async function captureTvlSnapshots(pool: Pool, client: UsdPriceClient, nowSeconds: number,
   log: (message: string, error: unknown) => void = (message, error) => console.error(message, error),

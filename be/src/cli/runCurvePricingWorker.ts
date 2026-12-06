@@ -1,4 +1,6 @@
 import { Pool } from 'pg';
+import { ApiEventBus } from '../api/events.js';
+import { listenForDatabaseEvents } from '../api/pgEvents.js';
 import { createRobinhoodPublicClient } from '../chains/robinhood.js';
 import { EnvioGraphqlClient, type EnvioReadSource } from '../envioSync/envioGraphql.js';
 import { applyCurvePricingOnce } from '../market/curvePricing.js';
@@ -11,26 +13,48 @@ if (!envioGraphqlUrl && !envioDatabaseUrl) throw new Error('ENVIO_GRAPHQL_URL or
 const batchLimit = Number(process.env.CURVE_PRICING_BATCH_LIMIT ?? 100);
 const concurrency = Number(process.env.CURVE_PRICING_CONCURRENCY ?? 8);
 const tickMs = Number(process.env.CURVE_PRICING_TICK_MS ?? 3_000);
-const pool = new Pool({ connectionString: databaseUrl });
+const pool = new Pool({ connectionString: databaseUrl, keepAlive: true });
+pool.on('error', (error) => { console.error('Curve pricing worker pool error:', error); });
 const envioPool: EnvioReadSource = envioGraphqlUrl
   ? new EnvioGraphqlClient({ endpoint: envioGraphqlUrl, token: process.env.ENVIO_GRAPHQL_TOKEN || undefined })
   : new Pool({ connectionString: envioDatabaseUrl });
 const client = createRobinhoodPublicClient(process.env.RH_HTTP_RPC_URL ?? 'https://rpc.mainnet.chain.robinhood.com');
 let stopping = false;
-process.on('SIGINT', () => { stopping = true; });
-process.on('SIGTERM', () => { stopping = true; });
+let wakePending = false;
+let wakeSleep: (() => void) | null = null;
+const wake = () => {
+  if (wakeSleep) { const fn = wakeSleep; wakeSleep = null; fn(); }
+  else wakePending = true;
+};
+const sleepUntilWake = (ms: number) => new Promise<void>((resolve) => {
+  if (stopping || wakePending) { wakePending = false; resolve(); return; }
+  const timer = setTimeout(() => { wakeSleep = null; resolve(); }, ms);
+  wakeSleep = () => { clearTimeout(timer); resolve(); };
+});
+const bus = new ApiEventBus();
+bus.subscribe((event) => { if (event.type === 'trade.created') wake(); });
+const stopListening = await listenForDatabaseEvents(pool, bus).catch((error) => {
+  console.error('Curve pricing LISTEN setup failed; using timer polling:', error);
+  return async () => {};
+});
+process.on('SIGINT', () => { stopping = true; wake(); });
+process.on('SIGTERM', () => { stopping = true; wake(); });
 
 try {
   while (!stopping) {
     try {
       const report = await applyCurvePricingOnce(pool, envioPool, client, batchLimit, new Date(), undefined, concurrency);
-      console.log(new Date().toISOString(), 'priced curve trades', report);
+      if (report.processed > 0 || report.failed > 0) {
+        console.log(new Date().toISOString(), 'priced curve trades', report);
+      }
+      if (report.processed >= batchLimit) continue;
     } catch (error) {
       console.error('Curve pricing pass failed; retrying:', error);
     }
-    await new Promise((resolve) => setTimeout(resolve, tickMs));
+    await sleepUntilWake(tickMs);
   }
 } finally {
+  await stopListening();
   await pool.end();
   await envioPool.end();
 }

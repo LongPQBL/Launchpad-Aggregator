@@ -54,10 +54,13 @@ async function announceVolumeChanges(pool: Pool, keys: readonly { chainId: numbe
 // Catches work the event path can miss: an expiry whose scheduled job was lost, and an
 // 'updating' row whose invalidation job was lost in a crash. Existing pending jobs keep their claim.
 export async function sweepLaunchVolumes(pool: Pool, now: Date): Promise<number> {
+  // ORDER BY (chain_id, token_address) ensures consistent B-tree lock acquisition order with
+  // invalidateLaunchVolume and prevents Postgres 40P01 deadlocks under live traffic.
   const result = await pool.query(`
     INSERT INTO launch_volume24h_jobs (chain_id, token_address, revision, due_at)
     SELECT s.chain_id, s.token_address, 1, $1::timestamptz FROM launch_volume24h_usd s
     WHERE (s.next_expiry_at IS NOT NULL AND s.next_expiry_at <= $1::timestamptz) OR s.completeness_reason = 'updating'
+    ORDER BY s.chain_id, s.token_address
     ON CONFLICT (chain_id, token_address) DO UPDATE SET
       due_at = LEAST(launch_volume24h_jobs.due_at, EXCLUDED.due_at),
       updated_at = now()`, [now]);
