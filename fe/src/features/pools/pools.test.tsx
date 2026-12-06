@@ -2,6 +2,8 @@ import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { getLaunchPools, getPools, type PoolSummary } from '@/api/client';
 import { emitPoolChanged } from '@/hooks/live-events';
+import { formatHoverTimestamp } from '@/features/chart/time-axis';
+import { DEFAULT_CHART_RANGE, rangeIntervalSeconds } from '@/features/chart/ranges';
 import { PoolList } from './pool-list';
 import { PoolDetail } from './pool-detail';
 
@@ -248,8 +250,8 @@ describe('Pools UI', () => {
     act(() => {
       handler({ time: 1_700_000_300, seriesData: new Map([[chartStub, { time: 1_700_000_300, close: 0.05 }]]) });
     });
-    // Local-time formatting, so derive the expected stamp instead of hardcoding one timezone.
-    const stamp = new Date(1_700_000_300 * 1000).toLocaleString('en-US');
+    // Local-time unified 24-hour formatting matching the chart X-axis & crosshair pill.
+    const stamp = formatHoverTimestamp(1_700_000_300, rangeIntervalSeconds(DEFAULT_CHART_RANGE));
     // Digits mid-roll also hold the outgoing glyphs in textContent, so read each rolling value's settled aria-label.
     expect(screen.getByLabelText('0.0500 ETH')).toBeInTheDocument();
     expect(screen.getByLabelText(stamp)).toBeInTheDocument();

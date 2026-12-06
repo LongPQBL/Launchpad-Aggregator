@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import { OfficialChart } from './official-chart';
+import { buildContinuousLineSeries, chainCandles, OfficialChart } from './official-chart';
 import type { MouseEventParams, Time } from 'lightweight-charts';
 import { emitLaunchChanged, emitPoolChanged, emitTradeCreated } from '@/hooks/live-events';
 
@@ -162,7 +162,7 @@ describe('OfficialChart candle-size tabs', () => {
         seriesData: new Map([[chartStub, { time: 1_699_990_000 as Time, open: 0.0005, high: 0.0006, low: 0.0004, close: 0.00055 }]]),
       } as unknown as MouseEventParams<Time>);
     });
-    expect(onHoverPoint).toHaveBeenLastCalledWith({ time: 1_699_990_000, close: 0.00055, currency: 'quote' });
+    expect(onHoverPoint).toHaveBeenLastCalledWith({ time: 1_699_990_000, close: 0.00055, currency: 'quote', range: '1h' });
 
     act(() => { handler({ seriesData: new Map() } as unknown as MouseEventParams<Time>); });
     expect(onHoverPoint).toHaveBeenLastCalledWith(null);
@@ -199,7 +199,34 @@ describe('OfficialChart candle-size tabs', () => {
         seriesData: new Map([[chartStub, { time: 1_699_990_000 as Time, open: 0.5, high: 0.6, low: 0.4, close: 0.55 }]]),
       } as unknown as MouseEventParams<Time>);
     });
-    expect(onHoverPoint).toHaveBeenLastCalledWith({ time: 1_699_990_000, close: 0.55, currency: 'usd' });
+    expect(onHoverPoint).toHaveBeenLastCalledWith({ time: 1_699_990_000, close: 0.55, currency: 'usd', range: '1h' });
+  });
+
+  it('suppresses stale-currency hover callbacks while a USD-to-ETH candle fetch is in flight', async () => {
+    getLaunchCandlesMock.mockReset();
+    let resolveEth!: (page: { items: []; complete: boolean }) => void;
+    getLaunchCandlesMock.mockReturnValueOnce(new Promise((resolve) => { resolveEth = resolve as never; }));
+    const onHoverPoint = vi.fn();
+    render(
+      <OfficialChart
+        {...props}
+        candles={[{ bucketStart: 1_700_000_000, open: '0.0777', high: '0.0777', low: '0.0777', close: '0.0777' }]}
+        currency="usd"
+        range="1h"
+        source={{ launch: { chainId: 4663, tokenAddress: '0xabc' } }}
+        onHoverPoint={onHoverPoint}
+      />,
+    );
+    const handler = subscribeCrosshairMoveMock.mock.calls.at(-1)![0] as (param: MouseEventParams<Time>) => void;
+    // Switch from USD to ETH; ETH fetch is still pending so chart data is stale USD.
+    fireEvent.click(screen.getByRole('link', { name: 'ETH' }));
+    onHoverPoint.mockClear();
+    act(() => {
+      handler({ time: 1_700_000_000 as Time, seriesData: new Map([[chartStub, { time: 1_700_000_000, close: 0.0777 }]]) } as unknown as MouseEventParams<Time>);
+    });
+    expect(onHoverPoint).toHaveBeenLastCalledWith(null);
+    resolveEth({ items: [], complete: true });
+    await act(async () => { await Promise.resolve(); });
   });
 });
 
@@ -248,6 +275,35 @@ describe('OfficialChart live candles', () => {
     rerender(<OfficialChart {...props} candles={freshCandles} currency="usd" range="1h" source={{ launch: { chainId: 4663, tokenAddress: '0xabc' } }} />);
     await act(async () => { await Promise.resolve(); });
     expect(screen.getByTestId('official-chart-container')).toHaveAttribute('data-latest-candle-close', '5');
+  });
+});
+
+describe('chainCandles & buildContinuousLineSeries', () => {
+  it('chains sparse candles from prior close so wicks and red bodies match Pons/DEXScreener', () => {
+    const chained = chainCandles([
+      { bucketStart: 1_796_566_800, open: '0.00000257', high: '0.00000257', low: '0.00000257', close: '0.00000257' },
+      { bucketStart: 1_796_566_980, open: '0.00000265', high: '0.00000265', low: '0.00000244', close: '0.00000244' },
+      { bucketStart: 1_796_567_460, open: '0.00000237', high: '0.00000237', low: '0.00000237', close: '0.00000237' },
+    ]);
+    // Candle 2 opens at prior close (257), wicks up to 265, closes at 244 (red body + top wick).
+    expect(chained[1]).toMatchObject({ open: 0.00000257, high: 0.00000265, low: 0.00000244, close: 0.00000244 });
+    // Candle 3 opens at prior close (244) and closes at 237 (solid red body, not a floating flat dash).
+    expect(chained[2]).toMatchObject({ open: 0.00000244, high: 0.00000244, low: 0.00000237, close: 0.00000237 });
+  });
+
+  it('builds a continuous carried-forward line series even from newest-first unsorted input with zero internal gaps', () => {
+    const now = 1_796_567_700;
+    const points = buildContinuousLineSeries([
+      { bucketStart: 1_796_567_100, open: '2', high: '2', low: '2', close: '2' },
+      { bucketStart: 1_796_566_800, open: '1', high: '1', low: '1', close: '1' },
+    ], '1m', now);
+    const firstValIdx = points.findIndex((p) => p.value !== undefined);
+    expect(firstValIdx).toBeGreaterThan(0); // leading pre-launch whitespace preserved
+    // Strictly increasing timestamps (no duplicate overlap from unsorted input) and zero internal gaps.
+    expect(points.every((p, i) => i === 0 || Number(p.time) > Number(points[i - 1]!.time))).toBe(true);
+    expect(points.slice(firstValIdx).every((p) => typeof p.value === 'number')).toBe(true);
+    expect(points.at(-1)?.value).toBe(2);
+    expect(Number(points.at(-1)?.time)).toBeGreaterThanOrEqual(1_796_567_700);
   });
 });
 

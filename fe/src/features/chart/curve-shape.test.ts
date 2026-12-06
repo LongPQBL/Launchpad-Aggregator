@@ -29,8 +29,18 @@ describe('buildCurveShape', () => {
     expect(shape.points[0]!.tokensSold).toBeNull();
     expect(shape.points[0]!.price).toBe(0);
   });
-  it('refuses reserves that cannot describe a curve', () => {
+  it('refuses reserves that cannot describe a curve and survives huge reserves without k = quote*token float overflow', () => {
     expect(buildCurveShape({ ...reserves, tokenReserve: '0' })).toBeNull();
     expect(buildCurveShape({ ...reserves, realQuoteReserve: String(9 * e18) })).toBeNull(); // more paid in than the reserve holds
+    expect(buildCurveShape(reserves, 0)).toBeNull();
+    expect(buildCurveShape({ ...reserves, quoteDecimals: 40 })).toBeNull();
+    // 1e160 * 1e160 overflows IEEE-754 double to Infinity if multiplied directly; algebraic form stays finite.
+    const huge = buildCurveShape({
+      quoteReserve: '4e160', tokenReserve: '1e166', realQuoteReserve: '2e160', graduationThreshold: '1e161',
+      quoteDecimals: 18, tokenDecimals: 18,
+    });
+    expect(huge).not.toBeNull();
+    expect(huge!.current.price).toBeCloseTo(4e-6, 12);
+    expect(huge!.graduation.price).toBeCloseTo(3.6e-5, 11);
   });
 });

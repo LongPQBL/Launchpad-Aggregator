@@ -69,9 +69,15 @@ export function buildDepth(input: {
   decimals0: number; decimals1: number; feePips: number; maxRows?: number;
 }): DepthResult {
   const maxRows = input.maxRows ?? 40;
+  if (!Number.isFinite(input.tickSpacing) || input.tickSpacing <= 0) {
+    return { asks: [], bids: [], spreadPercent: null };
+  }
   // Rows are one tick spacing wide, but never wider than ~1% of price: liquidity is constant inside a range, so a coarse spacing does not need coarse rows.
-  const spacing = Math.max(1, Math.min(input.tickSpacing, MAX_ROW_TICKS));
+  const spacing = Math.max(1, Math.min(Math.floor(input.tickSpacing), MAX_ROW_TICKS));
   const currentSqrt = Number(input.sqrtPriceX96) / Q96;
+  if (input.sqrtPriceX96 <= 0n || !Number.isFinite(currentSqrt) || currentSqrt <= 0) {
+    return { asks: [], bids: [], spreadPercent: null };
+  }
   const scale0 = 10 ** input.decimals0;
   const scale1 = 10 ** input.decimals1;
   const side = (direction: 1 | -1): DepthRow[] => {
@@ -79,13 +85,14 @@ export function buildDepth(input: {
     let edge = currentSqrt;
     let cumulative1 = 0;
     const firstBoundary = direction === 1 ? (Math.floor(input.currentTick / spacing) + 1) * spacing : Math.floor(input.currentTick / spacing) * spacing;
-    // A boundary equal to the current price gives a zero-width first step: skipped, and not counted as a row.
+    // Enforce strictly monotonic movement in `direction` so Q64.96 truncation vs float64 `tickToSqrt`
+    // can never emit a bid priced above spot or an ask priced below spot.
     for (let step = 0; step <= maxRows && rows.length < maxRows; step += 1) {
       const next = tickToSqrt(firstBoundary + direction * step * spacing);
-      const sqrtLow = Math.min(edge, next);
-      const sqrtHigh = Math.max(edge, next);
+      if (direction === 1 ? next <= edge : next >= edge) continue;
+      const sqrtLow = direction === 1 ? edge : next;
+      const sqrtHigh = direction === 1 ? next : edge;
       edge = next;
-      if (sqrtHigh - sqrtLow <= 0) continue;
       const { amount0, amount1 } = windowAmounts(input.ranges, sqrtLow, sqrtHigh);
       cumulative1 += amount1 / scale1;
       rows.push({ price: sqrtToPrice(next, input.decimals0, input.decimals1), amount0: amount0 / scale0, total1: amount1 / scale1, cumulative1 });
@@ -95,5 +102,8 @@ export function buildDepth(input: {
     return rows;
   };
   const isDynamicFee = (input.feePips & DYNAMIC_FEE_FLAG) !== 0;
-  return { asks: side(1), bids: side(-1), spreadPercent: isDynamicFee ? null : (2 * input.feePips) / 10_000 };
+  const spreadPercent = isDynamicFee || !Number.isFinite(input.feePips) || input.feePips < 0 || input.feePips > 1_000_000
+    ? null
+    : (2 * input.feePips) / 10_000;
+  return { asks: side(1), bids: side(-1), spreadPercent };
 }

@@ -186,6 +186,8 @@ export function LaunchDetail({ detail: initialDetail, transactions, candles, poo
                 chainId={detail.chainId}
                 tokenAddress={detail.tokenAddress}
                 history={history}
+                showCurve={activeCurveVenue !== undefined}
+                quoteUsd={detail.quotePriceUsd !== null ? Number(detail.quotePriceUsd) : null}
                 priceText={priceText}
                 priceValue={detail.priceUsd ?? detail.priceQuote}
                 priceStale={detail.priceStale}

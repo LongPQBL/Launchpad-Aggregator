@@ -20,8 +20,18 @@ const UNAVAILABLE: Record<string, string> = {
 };
 const unavailableText = (reason: string | null) => (reason !== null ? UNAVAILABLE[reason] ?? 'Not available.' : null);
 
+function LoadingChart({ label, trailing }: { label: string; trailing?: ReactNode }) {
+  return (
+    <div>
+      <div className="mb-2 min-h-20" />
+      <div role="status" aria-label={label} className="h-80 w-full animate-pulse rounded-lg bg-muted" />
+      <div className="mt-2 flex flex-wrap items-center justify-end gap-2">{trailing}</div>
+    </div>
+  );
+}
+
 function Message({ children, role = 'status', trailing }: { children: ReactNode; role?: 'status' | 'alert'; trailing?: ReactNode }) {
-  return <div><p role={role} className="flex h-80 items-center justify-center text-center text-sm text-muted-foreground">{children}</p><div className="mt-2 flex justify-end">{trailing}</div></div>;
+  return <div><div className="mb-2 min-h-20" /><p role={role} className="flex h-80 items-center justify-center text-center text-sm text-muted-foreground">{children}</p><div className="mt-2 flex flex-wrap items-center justify-end gap-2">{trailing}</div></div>;
 }
 
 /** Raw liquidity units are huge (1e18 and up): below a trillion in plain compact form, above it in scientific notation. */
@@ -54,7 +64,7 @@ export function LiquidityBars({ data, symbols }: { data: PoolLiquidity; symbols:
   const marker = ((current - start) / step) * barWidth;
   const shown = hovered === null ? null : bins[hovered]!;
   return (
-    <div className="relative rounded-lg" style={DOTTED_BACKGROUND_STYLE}>
+    <div className="relative overflow-hidden rounded-lg border border-border/60" style={DOTTED_BACKGROUND_STYLE}>
       <svg role="img" aria-label={`Liquidity of ${symbols.token0} / ${symbols.token1}`} viewBox={`0 0 ${WIDTH} ${HEIGHT}`} className="h-80 w-full" onMouseLeave={() => setHovered(null)}>
         {bins.map((bin, index) => bin.liquidity > 0 && (
           <rect key={bin.tick} data-testid="liquidity-bar" data-active={bin.range?.active ? 'true' : 'false'} x={index * barWidth + 0.5} width={barWidth - 1}
@@ -68,7 +78,7 @@ export function LiquidityBars({ data, symbols }: { data: PoolLiquidity; symbols:
           return <text key={tickIndex} x={Math.min(WIDTH - 2, Math.max(2, at * barWidth))} y={HEIGHT - 6} textAnchor={tickIndex === 0 ? 'start' : tickIndex === 4 ? 'end' : 'middle'} fill="var(--chart-axis-text, #64748b)" fontSize="11">{formatLevel(tickPrice(bins[at]!.tick))}</text>;
         })}
       </svg>
-      {shown && shown.range && <div role="status" data-testid="liquidity-hover" className="pointer-events-none absolute right-3 top-3 rounded-md border border-border bg-background/95 px-2 py-1 text-xs">
+      {shown && shown.range && <div role="status" data-testid="liquidity-hover" className="pointer-events-none absolute right-3 top-3 rounded-md border border-border bg-background/95 px-2 py-1 text-xs tabular-nums">
         <div>{formatLevel(shown.range.priceLower)} – {formatLevel(shown.range.priceUpper)} {symbols.token1}</div>
         <div className="text-muted-foreground">Liquidity {formatLiquidity(shown.liquidity)}</div>
       </div>}
@@ -91,7 +101,7 @@ const poolSymbols = (pool: PoolRef) => ({ token0: displaySymbol(pool.currency0Sy
 export function PoolLiquidityChart({ pool, trailing }: { pool: PoolRef; trailing?: ReactNode }) {
   const loaded = useLoaded(() => getPoolLiquidity(pool), [pool.chainId, pool.protocol, pool.poolId], poolLive(pool));
   const symbols = poolSymbols(pool);
-  if (loaded.status === 'loading') return <div role="status" aria-label="Loading liquidity" className="h-80 w-full animate-pulse rounded-lg bg-muted" />;
+  if (loaded.status === 'loading') return <LoadingChart label="Loading liquidity" trailing={trailing} />;
   if (loaded.status === 'error') return <Message role="alert" trailing={trailing}>Could not load this pool&apos;s liquidity.</Message>;
   const data = loaded.data;
   if (!data.complete) return <Message trailing={trailing}>{unavailableText(data.unavailableReason)}</Message>;
@@ -99,8 +109,8 @@ export function PoolLiquidityChart({ pool, trailing }: { pool: PoolRef; trailing
   return (
     <section aria-label="Liquidity">
       <div className="mb-2 min-h-20" data-testid="liquidity-readout">
-        <p className="text-2xl">1 {symbols.token0} = {formatLevel(data.price)} {symbols.token1}</p>
-        <p className="text-sm text-muted-foreground">1 {symbols.token1} = {formatLevel(data.priceInverse ?? 0)} {symbols.token0} · Active price range</p>
+        <p className="text-2xl tabular-nums">1 {symbols.token0} = {formatLevel(data.price)} {symbols.token1}</p>
+        <p className="text-sm text-muted-foreground tabular-nums">1 {symbols.token1} = {formatLevel(data.priceInverse ?? 0)} {symbols.token0} · Active price range</p>
       </div>
       <LiquidityBars data={data} symbols={symbols} />
       <div className="mt-2 flex justify-end">{trailing}</div>
@@ -112,7 +122,7 @@ export function PoolLiquidityChart({ pool, trailing }: { pool: PoolRef; trailing
 export function PoolDepthChart({ pool, trailing }: { pool: PoolRef & { fee?: number }; trailing?: ReactNode }) {
   const loaded = useLoaded(() => getPoolLiquidity(pool), [pool.chainId, pool.protocol, pool.poolId], poolLive(pool));
   const symbols = poolSymbols(pool);
-  if (loaded.status === 'loading') return <div role="status" aria-label="Loading depth" className="h-80 w-full animate-pulse rounded-lg bg-muted" />;
+  if (loaded.status === 'loading') return <LoadingChart label="Loading depth" trailing={trailing} />;
   if (loaded.status === 'error') return <Message role="alert" trailing={trailing}>Could not load this pool&apos;s depth.</Message>;
   const data = loaded.data;
   if (!data.complete || !data.depth || data.price === null) return <Message trailing={trailing}>{unavailableText(data.unavailableReason)}</Message>;
@@ -137,7 +147,7 @@ export function CurveDepthChart({ chainId, tokenAddress, baseSymbol, quoteSymbol
     minIntervalMs: RPC_BACKED_MIN_INTERVAL_MS,
     matches: (payload) => payload.chainId === chainId && payload.tokenAddress?.toLowerCase() === tokenAddress.toLowerCase(),
   });
-  if (loaded.status === 'loading') return <div role="status" aria-label="Loading depth" className="h-80 w-full animate-pulse rounded-lg bg-muted" />;
+  if (loaded.status === 'loading') return <LoadingChart label="Loading depth" trailing={trailing} />;
   if (loaded.status === 'error') return <Message role="alert" trailing={trailing}>Could not load the curve&apos;s depth.</Message>;
   const data = loaded.data;
   if (data === null) return <Message trailing={trailing}>This launch has no bonding curve.</Message>;
@@ -145,7 +155,7 @@ export function CurveDepthChart({ chainId, tokenAddress, baseSymbol, quoteSymbol
   const fee = data.feeBps === null ? '—' : formatLevel(data.feeBps / 100);
   return (
     <div>
-      <div className="mb-2 min-h-20"><p className="text-2xl">1 {baseSymbol} = {formatLevel(data.price)} {quoteSymbol}</p></div>
+      <div className="mb-2 min-h-20"><p className="text-2xl tabular-nums">1 {baseSymbol} = {formatLevel(data.price)} {quoteSymbol}</p></div>
       <DepthView depth={data.depth} price={data.price} baseSymbol={baseSymbol} quoteSymbol={quoteSymbol} trailing={trailing}
         spreadLabel={`Spread ${data.depth.spreadPercent === null ? '—' : formatLevel(data.depth.spreadPercent)}% (Fee ${fee}%)`} />
     </div>
@@ -161,7 +171,7 @@ export function CurveShapeChart({ chainId, tokenAddress, baseSymbol, quoteSymbol
     minIntervalMs: RPC_BACKED_MIN_INTERVAL_MS,
     matches: (payload) => payload.chainId === chainId && payload.tokenAddress?.toLowerCase() === tokenAddress.toLowerCase(),
   });
-  if (loaded.status === 'loading') return <div role="status" aria-label="Loading curve" className="h-80 w-full animate-pulse rounded-lg bg-muted" />;
+  if (loaded.status === 'loading') return <LoadingChart label="Loading curve" trailing={trailing} />;
   if (loaded.status === 'error') return <Message role="alert" trailing={trailing}>Could not load the bonding curve.</Message>;
   const data = loaded.data;
   if (data === null) return <Message trailing={trailing}>This launch has no bonding curve.</Message>;

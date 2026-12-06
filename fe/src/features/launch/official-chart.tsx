@@ -20,8 +20,8 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { getLaunchCandles, getPoolCandles, type PoolSummary } from '@/api/client';
 import { computeChartPrecision, displaySymbol, isPlottableValue, toChartValue } from '@/api/format';
-import { formatCrosshairTime, formatTimeAxisTick } from '@/features/chart/time-axis';
-import { DEFAULT_CHART_RANGE, parseChartRange, rangesForStyle, rangeShowsTime, withWhitespace, type ChartRangeId } from '@/features/chart/ranges';
+import { createTimeAxisFormatter, formatCrosshairTime } from '@/features/chart/time-axis';
+import { DEFAULT_CHART_RANGE, parseChartRange, rangeIntervalSeconds, rangesForStyle, rangeShowsTime, rangeSlots, withWhitespace, type ChartRangeId } from '@/features/chart/ranges';
 import { ChartDimAfter, ChartLeftFade, ChartLiveDot, ChartOhlcTooltip, DOTTED_BACKGROUND_STYLE, readChartThemeColors, type OhlcHover } from '@/components/chart-decor';
 import { LAUNCH_CHANGED_EVENT, POOL_CHANGED_EVENT, TRADE_CREATED_EVENT } from '@/hooks/live-events';
 import { useLiveFirstPage } from '@/hooks/use-live-first-page';
@@ -31,6 +31,82 @@ import { CoverageBadge } from './coverage-badge';
 export type PriceChartStyle = 'candles' | 'line';
 
 export interface OfficialChartCandle { bucketStart: number; open: string; high: string; low: string; close: string }
+
+export interface ChainedCandlePoint {
+  time: UTCTimestamp;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+}
+
+/**
+ * Chains consecutive sparse DeFi candles so each candle opens at the previous candle's close
+ * (standard TradingView / DEXScreener / Pons candlestick continuity), preserving true trade
+ * highs/lows as wicks instead of drawing floating flat single-trade dashes.
+ */
+export function chainCandles(candles: readonly OfficialChartCandle[]): ChainedCandlePoint[] {
+  const result: ChainedCandlePoint[] = [];
+  for (let i = 0; i < candles.length; i++) {
+    const candle = candles[i]!;
+    const rawOpen = toChartValue(candle.open);
+    const rawHigh = toChartValue(candle.high);
+    const rawLow = toChartValue(candle.low);
+    const close = toChartValue(candle.close);
+    const open = i > 0 ? result[i - 1]!.close : rawOpen;
+    const high = Math.max(open, rawHigh, rawLow, close);
+    const low = Math.min(open, rawHigh, rawLow, close);
+    result.push({ time: candle.bucketStart as UTCTimestamp, open, high, low, close });
+  }
+  return result;
+}
+
+export type LineSeriesPoint = { time: UTCTimestamp; value?: number };
+
+/**
+ * Builds a continuous Uniswap-style line/area series for sparse or busy markets:
+ * - Defensively sorts & deduplicates input candles ascending by `bucketStart`.
+ * - Pre-launch slots (a short leading margin before the first candle) stay empty whitespace so no pre-launch price is fabricated.
+ * - From the first candle through `now`, quiet buckets carry forward the latest verified candle close so Lightweight Charts
+ *   `AreaSeries` draws one unbroken line all the way to the pulsing live dot instead of breaking into invisible gaps.
+ */
+export function buildContinuousLineSeries(
+  candles: readonly OfficialChartCandle[],
+  range: ChartRangeId,
+  nowSeconds: number,
+): LineSeriesPoint[] {
+  if (candles.length === 0) {
+    return withWhitespace([], range, nowSeconds) as LineSeriesPoint[];
+  }
+  const ordered = [...new Map([...candles].sort((a, b) => a.bucketStart - b.bucketStart).map((c) => [c.bucketStart, c])).values()];
+  const slots = rangeSlots(range, nowSeconds);
+  const firstTime = ordered[0]!.bucketStart;
+  const spacing = slots.length > 1 ? slots[1]! - slots[0]! : rangeIntervalSeconds(range);
+  const leadingPadding = Math.max(4, Math.ceil(slots.length * 0.05)) * spacing;
+
+  const leading: LineSeriesPoint[] = slots
+    .filter((time) => time >= firstTime - leadingPadding && time < firstTime)
+    .map((time) => ({ time: time as UTCTimestamp }));
+
+  const activeTimes = new Set<number>();
+  for (const time of slots) {
+    if (time >= firstTime) activeTimes.add(time);
+  }
+  for (const candle of ordered) activeTimes.add(candle.bucketStart);
+  const sortedTimes = [...activeTimes].sort((a, b) => a - b);
+
+  const carried: LineSeriesPoint[] = [];
+  let candleIdx = 0;
+  let lastClose = toChartValue(ordered[0]!.close);
+  for (const time of sortedTimes) {
+    while (candleIdx < ordered.length && ordered[candleIdx]!.bucketStart <= time) {
+      lastClose = toChartValue(ordered[candleIdx]!.close);
+      candleIdx += 1;
+    }
+    carried.push({ time: time as UTCTimestamp, value: lastClose });
+  }
+  return [...leading, ...carried];
+}
 
 // The resource this chart's range tabs refetch from — a Client Component can't take a server-
 // passed closure (Server Components may only pass serializable props), so this identifies the
@@ -46,11 +122,11 @@ export interface OfficialChartSource {
 // showing — a caller rendering its own headline price (launch-detail.tsx, pool-chart.tsx) uses
 // this to swap its static "current price" for the hovered point's close, matching how Uniswap's
 // own chart header tracks the cursor. `null` means "not hovering," i.e. show the default price.
-export interface OfficialChartHoverPoint { time: number; close: number; currency: 'quote' | 'usd' }
+export interface OfficialChartHoverPoint { time: number; close: number; currency: 'quote' | 'usd'; range?: ChartRangeId }
 
-// First and latest close of the candles currently on the chart (after a range/currency
-// switch), so a caller can show the change across the visible range. `null` = no candles.
-export interface OfficialChartRange { startClose: number; latestClose: number }
+// First and latest close (plus visible time bounds) of the candles currently on the chart,
+// so a caller can show the accurate % change and truthful elapsed span across the visible range.
+export interface OfficialChartRange { startClose: number; latestClose: number; firstTime: number; lastTime: number; range?: ChartRangeId }
 
 export interface OfficialChartProps {
   candles: readonly OfficialChartCandle[];
@@ -94,6 +170,7 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
   const [seriesApi, setSeriesApi] = useState<ISeriesApi<SeriesType> | null>(null);
   const [hoverX, setHoverX] = useState<number | null>(null);
   const [ohlcHover, setOhlcHover] = useState<OhlcHover | null>(null);
+  const [chartNow, setChartNow] = useState(() => Math.floor(Date.now() / 1000));
   const seriesRef = useRef<ISeriesApi<'Candlestick'> | ISeriesApi<'Area'> | null>(null);
   const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const priceLineRef = useRef<IPriceLine | null>(null);
@@ -106,6 +183,7 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
   const [activeCurrency, setActiveCurrency] = useState(currency);
   const [activeRange, setActiveRange] = useState(range);
   const [chartCandles, setChartCandles] = useState(candles);
+  const [candlesOwnerKey, setCandlesOwnerKey] = useState(`${sourceKey}:${currency}:${effectiveCandlesRange}`);
 
   // The crosshair-move subscription below is set up once on mount (recreating the chart on every
   // render would reset the user's zoom/pan) — a ref keeps it calling the latest onHoverPoint/
@@ -122,6 +200,12 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
   useEffect(() => { onSelectRangeRef.current = onSelectRange; }, [onSelectRange]);
   const activeCurrencyRef = useRef(activeCurrency);
   useEffect(() => { activeCurrencyRef.current = activeCurrency; }, [activeCurrency]);
+  const activeRangeRef = useRef(activeRange);
+  useEffect(() => { activeRangeRef.current = activeRange; }, [activeRange]);
+  const wantedDataKey = `${sourceKey}:${activeCurrency}:${activeRange}`;
+  const isDataCurrent = candlesOwnerKey === wantedDataKey || sourceKey === 'none';
+  const isDataCurrentRef = useRef(isDataCurrent);
+  useEffect(() => { isDataCurrentRef.current = isDataCurrent; }, [isDataCurrent]);
 
   // be/src/api/store.ts's listCandles returns candles newest-first (it reverses an ascending
   // query); Lightweight Charts requires strictly ascending time and throws otherwise.
@@ -134,6 +218,7 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
     () => [...new Map([...plottableCandles].sort((a, b) => a.bucketStart - b.bucketStart).map((candle) => [candle.bucketStart, candle])).values()],
     [plottableCandles],
   );
+  const chainedCandles = useMemo(() => chainCandles(ascendingCandles), [ascendingCandles]);
   const priceFormat = useMemo(() => computeChartPrecision(plottableCandles.map((candle) => candle.close)), [plottableCandles]);
   const formatAxisValue = useCallback(
     (value: number) => {
@@ -145,20 +230,43 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
     [activeCurrency, priceFormat],
   );
   const latestCandle = ascendingCandles.at(-1);
+  const firstCandle = ascendingCandles[0];
+  const latestChained = chainedCandles.at(-1);
+  // Shared baseline across % change and line tone: Candles compare from the first candle's opening price
+  // (matching Pons/DEXScreener); Line charts compare from the first plotted line point (`firstCandle.close`)
+  // so the curve's visual slope and headline % change always agree.
+  const startBaseline = firstCandle
+    ? (chartStyle === 'line'
+        ? toChartValue(firstCandle.close)
+        : (Number(firstCandle.open) > 0 ? toChartValue(firstCandle.open) : toChartValue(firstCandle.close)))
+    : null;
+  const isBearish = chartStyle === 'candles'
+    ? (latestChained !== undefined && latestChained.close < latestChained.open)
+    : (startBaseline !== null && latestCandle !== undefined && toChartValue(latestCandle.close) < startBaseline);
+  const lineToneColor = isBearish ? '#ef5350' : '#22c55e';
+  const linePoints = useMemo(
+    () => (chartStyle === 'line' && isDataCurrent ? buildContinuousLineSeries(ascendingCandles, activeRange, chartNow) : []),
+    [chartStyle, isDataCurrent, ascendingCandles, activeRange, chartNow],
+  );
+  const liveDotPoint = useMemo(() => {
+    if (chartStyle !== 'line' || !isDataCurrent) return null;
+    const lastPoint = linePoints.at(-1);
+    return lastPoint && lastPoint.value !== undefined ? { time: Number(lastPoint.time), value: lastPoint.value } : null;
+  }, [chartStyle, isDataCurrent, linePoints]);
 
   useEffect(() => {
-    const first = ascendingCandles[0];
-    // For a single-candle range (e.g. a brand-new launch on 1H), measure change from that candle's open
-    // instead of close-to-close (which would otherwise always display a misleading 0.00%).
-    const startBaseline = first && latestCandle
-      ? (ascendingCandles.length === 1 ? Number(first.open) : Number(first.close))
-      : null;
-    onRangeChangeRef.current?.(startBaseline !== null && latestCandle ? { startClose: startBaseline, latestClose: Number(latestCandle.close) } : null);
-  }, [ascendingCandles, latestCandle]);
+    if (!isDataCurrent) return;
+    onRangeChangeRef.current?.(
+      startBaseline !== null && firstCandle && latestCandle
+        ? { startClose: startBaseline, latestClose: Number(latestCandle.close), firstTime: firstCandle.bucketStart, lastTime: latestCandle.bucketStart, range: activeRange }
+        : null,
+    );
+  }, [isDataCurrent, startBaseline, firstCandle, latestCandle, activeRange]);
 
   const selectChart = useCallback((nextCurrency: 'quote' | 'usd', nextRange: ChartRangeId, updateHistory = true) => {
     setActiveCurrency(nextCurrency);
     setActiveRange(nextRange);
+    setChartNow(Math.floor(Date.now() / 1000));
     onHoverPointRef.current?.(null);
     onSelectRangeRef.current?.(nextRange);
 
@@ -182,6 +290,7 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
       setActiveCurrency(currency);
       setActiveRange(serverRange);
       setChartCandles(candles);
+      setCandlesOwnerKey(`${sourceKey}:${currency}:${serverRange}`);
     }
   } else if (syncedProps.range !== range) {
     setSyncedProps({ candles, currency, range, sourceKey, candlesRange });
@@ -208,7 +317,10 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
     if (cached) {
       const requestId = ++requestIdRef.current;
       void Promise.resolve(cached).then((items) => {
-        if (requestId === requestIdRef.current) setChartCandles(items);
+        if (requestId === requestIdRef.current) {
+          setChartCandles(items);
+          setCandlesOwnerKey(key);
+        }
       });
       return;
     }
@@ -224,10 +336,16 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
     void fetchPage
       .then((page) => {
         if (epoch === cacheEpochRef.current) candleCacheRef.current.set(key, page.items);
-        if (requestId === requestIdRef.current) setChartCandles(page.items);
+        if (requestId === requestIdRef.current) {
+          setChartCandles(page.items);
+          setCandlesOwnerKey(key);
+        }
       })
       .catch(() => {
-        if (requestId === requestIdRef.current) setChartCandles([]);
+        if (requestId === requestIdRef.current) {
+          setChartCandles([]);
+          setCandlesOwnerKey(key);
+        }
       });
   }, [activeCurrency, activeRange, sourceKey]);
 
@@ -248,7 +366,9 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
     const key = `${wantedSourceKey}:${wantedCurrency}:${wantedRange}`;
     loadedKeyRef.current = key;
     candleCacheRef.current = new Map([[key, page.items]]);
+    setChartNow(Math.floor(Date.now() / 1000));
     setChartCandles(page.items);
+    setCandlesOwnerKey(key);
     let newest: OfficialChartCandle | null = null;
     for (const item of page.items) {
       if (isPlottableValue(item.close) && (newest === null || item.bucketStart > newest.bucketStart)) newest = item;
@@ -275,10 +395,20 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
     return () => window.removeEventListener('popstate', handlePopState);
   }, [selectChart, showCurrencyToggle, currency]);
 
-  // Bars shorter than a day show the time of day on the axis; daily bars show dates only.
+  // Apply unified range-aware time-axis rules in lockstep with current data (never mismatch an in-flight range's formatter with stale candles).
   useEffect(() => {
-    chartApi?.applyOptions({ timeScale: { timeVisible: rangeShowsTime(activeRange) } });
-  }, [chartApi, activeRange]);
+    if (!isDataCurrent) return;
+    const interval = rangeIntervalSeconds(activeRange);
+    chartApi?.applyOptions({
+      timeScale: {
+        timeVisible: rangeShowsTime(activeRange),
+        tickMarkFormatter: createTimeAxisFormatter(interval),
+      },
+      localization: {
+        timeFormatter: (time: Time) => formatCrosshairTime(time, interval),
+      },
+    });
+  }, [chartApi, activeRange, isDataCurrent]);
   useEffect(() => {
     onHoverPointRef.current?.(null);
   }, [candles, currency, range]);
@@ -298,15 +428,24 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
         textColor: theme.axisText,
       },
       grid: { vertLines: { visible: false }, horzLines: { visible: false } },
-      rightPriceScale: { borderColor: theme.axisBorder, scaleMargins: { top: 0.15, bottom: 0.12 } },
-      // Evenly spaced time labels in local timezone (matching Pons and the top hover timestamp).
-      timeScale: { borderColor: theme.axisBorder, uniformDistribution: true, tickMarkFormatter: formatTimeAxisTick },
-      localization: { timeFormatter: formatCrosshairTime },
+      rightPriceScale: { borderColor: theme.axisBorder, scaleMargins: { top: 0.15, bottom: 0.16 } },
+      // Unified local time-axis rules: crisp tick anchors, generous height, zero clipped midnight ticks.
+      // Keep default greedy tick placement (not `uniformDistribution: true`) so short 2-5 day daily charts still show date ticks instead of dropping all DayOfMonth marks.
+      timeScale: {
+        borderColor: theme.axisBorder,
+        borderVisible: true,
+        ticksVisible: true,
+        minimumHeight: 28,
+        maxBarSpacing: 72,
+        rightOffset: 6,
+        tickMarkFormatter: createTimeAxisFormatter(rangeIntervalSeconds(DEFAULT_CHART_RANGE)),
+      },
+      localization: { timeFormatter: (time: Time) => formatCrosshairTime(time, rangeIntervalSeconds(DEFAULT_CHART_RANGE)) },
     });
     chartRef.current = chart;
     setChartApi(chart);
 
-    // Sync canvas axis text and borders live whenever the user switches between Light and Dark themes.
+    // Sync canvas axis text, borders, and area crosshair dot border live on Light/Dark theme switch.
     const observer = typeof MutationObserver !== 'undefined'
       ? new MutationObserver(() => {
         const nextTheme = readChartThemeColors(container);
@@ -315,6 +454,9 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
           rightPriceScale: { borderColor: nextTheme.axisBorder },
           timeScale: { borderColor: nextTheme.axisBorder },
         });
+        if (seriesRef.current && 'applyOptions' in seriesRef.current) {
+          (seriesRef.current as ISeriesApi<'Area'>).applyOptions?.({ crosshairMarkerBorderColor: nextTheme.background } as never);
+        }
       })
       : null;
     observer?.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
@@ -322,12 +464,18 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
     // Reports the point the user is pointing at (param.time is undefined outside the chart's
     // data range, e.g. on mouse leave) so a caller's own headline price can track the cursor.
     const handleCrosshairMove = (param: MouseEventParams<Time>) => {
+      if (!isDataCurrentRef.current) {
+        setHoverX(null);
+        setOhlcHover(null);
+        onHoverPointRef.current?.(null);
+        return;
+      }
       setHoverX(param.point?.x ?? null);
       const series = seriesRef.current;
       const data = param.time !== undefined && series ? (param.seriesData.get(series) as (CandlestickData<Time> | LineData<Time>) | undefined) : undefined;
       const close = data === undefined ? undefined : 'close' in data ? data.close : data.value;
       setOhlcHover(data && 'close' in data && param.point ? { x: param.point.x, y: param.point.y, width: container.clientWidth, open: data.open, high: data.high, low: data.low, close: data.close } : null);
-      onHoverPointRef.current?.(data && close !== undefined ? { time: Number(data.time), close, currency: activeCurrencyRef.current } : null);
+      onHoverPointRef.current?.(data && close !== undefined ? { time: Number(data.time), close, currency: activeCurrencyRef.current, range: activeRangeRef.current } : null);
     };
     chart.subscribeCrosshairMove(handleCrosshairMove);
 
@@ -355,7 +503,7 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
     // is the sole price badge on the right axis (prevents double colliding green/red pills).
     const series = chartStyle === 'line'
       ? chart.addSeries(AreaSeries, {
-        lineColor: theme.success, topColor: '#22c55e38', bottomColor: '#22c55e00', lineWidth: 2, lineType: LineType.Curved,
+        lineColor: theme.success, topColor: '#22c55e38', bottomColor: '#22c55e00', lineWidth: 2, lineType: LineType.Simple,
         crosshairMarkerRadius: 5, crosshairMarkerBorderColor: theme.background, crosshairMarkerBackgroundColor: theme.success,
         lastValueVisible: false, priceLineVisible: false,
       })
@@ -381,7 +529,7 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
   useEffect(() => {
     const series = seriesRef.current;
     const markers = markersRef.current;
-    if (!series || !markers) return;
+    if (!series || !markers || !isDataCurrent) return;
 
     series.applyOptions({
       priceFormat: {
@@ -392,33 +540,52 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
     });
 
     if (chartStyle === 'line') {
-      (series as ISeriesApi<'Area'>).setData(withWhitespace(
-        ascendingCandles.map((candle) => ({ time: candle.bucketStart as UTCTimestamp, value: toChartValue(candle.close) })),
-        activeRange, Math.floor(Date.now() / 1000)) as Array<{ time: UTCTimestamp; value?: number }> as never);
+      const areaColor = isBearish ? '#ef5350' : '#22c55e';
+      (series as ISeriesApi<'Area'>).applyOptions({
+        lineColor: areaColor,
+        topColor: `${areaColor}38`,
+        bottomColor: `${areaColor}00`,
+        crosshairMarkerBackgroundColor: areaColor,
+      });
+      (series as ISeriesApi<'Area'>).setData(linePoints as never);
     } else {
-      (series as ISeriesApi<'Candlestick'>).setData(withWhitespace(
-        ascendingCandles.map((candle) => ({
-          time: candle.bucketStart as UTCTimestamp,
-          open: toChartValue(candle.open),
-          high: toChartValue(candle.high),
-          low: toChartValue(candle.low),
-          close: toChartValue(candle.close),
-        })),
-        activeRange, Math.floor(Date.now() / 1000)) as never);
+      // Plot chained active candlesticks compactly (matching Pons / DEXScreener) without blank
+      // dead-minute voids tearing sparse launch candles apart; `maxBarSpacing` keeps few bars crisp.
+      (series as ISeriesApi<'Candlestick'>).setData(chainedCandles as never);
     }
 
-    // Show the whole range when the range, currency or chart style changes; a live update keeps the user's own zoom and pan.
-    const fitKey = `${activeRange}:${activeCurrency}:${chartStyle}`;
+    // Show the whole range once the candles for this exact range/currency have loaded (never lock `fitKey` on stale previous-range bars).
+    const fitKey = `${wantedDataKey}:${chartStyle}`;
     if (fittedKeyRef.current !== fitKey && ascendingCandles.length > 0) {
-      chartRef.current?.timeScale().fitContent();
+      const ts = chartRef.current?.timeScale();
+      if (chartStyle === 'line' && linePoints.length > 0 && ts?.setVisibleLogicalRange) {
+        // Add left & right breathing room so the leftmost X-axis tick never clips (`0:05`, `:20`) and the live dot clears the price axis.
+        const leftPad = Math.max(2, Math.round(linePoints.length * 0.04));
+        const rightPad = Math.max(2, Math.round(linePoints.length * 0.05));
+        ts.setVisibleLogicalRange({ from: -leftPad, to: linePoints.length - 1 + rightPad });
+      } else if (chartStyle === 'candles' && chainedCandles.length > 0 && chainedCandles.length < 24) {
+        // Use generous spacing on few daily bars (`<= 6` daily -> 64px) so every daily bar renders its own `Dec 4 | Dec 5 | Dec 6` tick.
+        const intervalSec = rangeIntervalSeconds(activeRange);
+        const spacing = chainedCandles.length <= 6
+          ? (intervalSec >= 86_400 ? 64 : intervalSec >= 14_400 ? 36 : 18)
+          : 14;
+        ts?.applyOptions?.({ barSpacing: spacing, rightOffset: 6 });
+        ts?.scrollToRealTime?.();
+      } else {
+        ts?.fitContent();
+      }
       fittedKeyRef.current = fitKey;
     }
+
+    const priceLineColor = chartStyle === 'candles'
+      ? (isBearish ? '#ef5350' : '#26a69a')
+      : lineToneColor;
 
     if (priceLineRef.current) series.removePriceLine(priceLineRef.current);
     priceLineRef.current = latestCandle
       ? series.createPriceLine({
           price: toChartValue(latestCandle.close),
-          color: '#22c55e',
+          color: priceLineColor,
           lineWidth: 1,
           axisLabelVisible: true,
           title: '',
@@ -438,7 +605,7 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
           ]
         : [],
     );
-  }, [ascendingCandles, priceFormat, formatAxisValue, graduationTime, tokenSymbol, latestCandle, chartStyle, activeRange, activeCurrency]);
+  }, [isDataCurrent, wantedDataKey, ascendingCandles, chainedCandles, linePoints, isBearish, lineToneColor, priceFormat, formatAxisValue, graduationTime, tokenSymbol, latestCandle, chartStyle, activeRange]);
 
   const currencyTabClass = (active: boolean) => active
     ? 'rounded px-2.5 py-1.5 text-foreground bg-background shadow-sm'
@@ -465,8 +632,7 @@ export function OfficialChart({ candles, graduationTime, quoteSymbol, coverageSt
         <ChartLeftFade />
         {chartStyle === 'line' && <ChartDimAfter x={hoverX} />}
         {chartStyle === 'candles' && <ChartOhlcTooltip hover={ohlcHover} format={formatAxisValue} />}
-        <ChartLiveDot chart={chartApi} series={seriesApi} color="#22c55e"
-          point={chartStyle === 'line' && latestCandle ? { time: latestCandle.bucketStart, value: toChartValue(latestCandle.close) } : null} />
+        <ChartLiveDot chart={chartApi} series={seriesApi} color={lineToneColor} point={liveDotPoint} />
       </div>
       <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
       <nav aria-label={chartStyle === 'line' ? 'Time range' : 'Candle size'} className="chart-interval-tabs inline-flex flex-wrap gap-1 rounded-md p-1 text-xs">

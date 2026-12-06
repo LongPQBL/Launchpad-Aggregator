@@ -49,6 +49,20 @@ describe('buildCurveDepth', () => {
     const six = buildCurveDepth({ ...state, quoteReserve: 4_000_000n }, { quote: 6, token: 18 }, 1);
     expect(six.asks[0]!.price).toBeCloseTo(0.000004 * 1.01, 10);
   });
+
+  it('fails closed with empty depth when feeBps >= 10000 or reserves are non-positive', () => {
+    const invalidFee = buildCurveDepth({
+      quoteReserve: 4n * e18, tokenReserve: 1_000_000n * e18, feeBps: 10_000n,
+      realQuoteReserve: 2n * e18, graduationThreshold: 10n * e18,
+    }, { quote: 18, token: 18 });
+    expect(invalidFee).toMatchObject({ asks: [], bids: [], spreadPercent: null });
+    const corruptReal = buildCurveDepth({
+      quoteReserve: 4n * e18, tokenReserve: 1_000_000n * e18, feeBps: 100n,
+      realQuoteReserve: 4n * e18, graduationThreshold: 10n * e18,
+    }, { quote: 18, token: 18 });
+    expect(corruptReal.bids).toEqual([]);
+    expect(corruptReal.asks.every((row) => Number.isFinite(row.amount0) && Number.isFinite(row.price))).toBe(true);
+  });
 });
 
 describe('readCurveDepthAnswer: what the curve really holds', () => {

@@ -2,7 +2,7 @@ import { act, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MouseEventParams, Time } from 'lightweight-charts';
 import type { PoolDayHistory } from '@/api/client';
-import { PoolHistoryChart, formatBucketTime, latestTvl, windowLabel, windowTotal } from './pool-history-chart';
+import { PoolHistoryChart, aggregateVolumeBuckets, buildContinuousTvlSeries, formatBucketTime, latestTvl, windowLabel, windowTotal } from './pool-history-chart';
 
 const { setData, addSeries, subscribeCrosshairMove, fitContent, setVisibleLogicalRange } = vi.hoisted(() => {
   const setData = vi.fn();
@@ -32,11 +32,12 @@ describe('history helpers', () => {
     expect(windowTotal([{ day: 13 * DAY, tradeCount: 1, volumeUsd: null, tvlUsd: null }])).toBeNull();
     expect(windowTotal([])).toBeNull();
   });
-  it('finds the latest TVL and formats UTC bucket times and window labels', () => {
+  it('finds the latest TVL and formats local bucket times and window labels', () => {
     expect(latestTvl(items)?.day).toBe(12 * DAY);
     expect(latestTvl(items.map((item) => ({ ...item, tvlUsd: null })))).toBeNull();
-    expect(formatBucketTime(10 * DAY, DAY)).toBe('Jan 11, 1970');
-    expect(formatBucketTime(10 * DAY + 3600 * 14 + 1800, 60)).toBe('Jan 11, 14:30');
+    const localDay = Math.floor(new Date(2026, 11, 6, 14, 30, 0).getTime() / 1000);
+    expect(formatBucketTime(localDay, DAY)).toBe('Dec 6, 2026');
+    expect(formatBucketTime(localDay, 60)).toBe('Dec 6, 14:30');
     expect([windowLabel(3600), windowLabel(86_400), windowLabel(7 * 86_400)]).toEqual(['1 hour', '1 day', '7 days']);
   });
 });
@@ -51,29 +52,64 @@ describe('PoolHistoryChart', () => {
     ]);
   });
 
-  it('shows the stretch with data at readable bar width, not all 168 bars of the tab squeezed together', () => {
-    // A week of hourly bars with trades in only the last 12: the view starts 24 bars from the end (the minimum), so each bar is wide.
+  it('aggregates high-granularity Volume series into clean full-window bars so 100% of the claimed window is visible on screen', () => {
+    // 288 × 5m buckets (1D) coalesce into 24 × 1H bars spanning the full 24 hours, preserving exact volume sum.
+    const day5m: PoolDayHistory[] = Array.from({ length: 288 }, (_, index) => ({
+      day: index * 300, tradeCount: 1, volumeUsd: '10', tvlUsd: null,
+    }));
+    const agg1d = aggregateVolumeBuckets(day5m, 300);
+    expect(agg1d.step).toBe(3_600);
+    expect(agg1d.items).toHaveLength(24);
+    expect(agg1d.items.reduce((sum, b) => sum + Number(b.volumeUsd ?? 0), 0)).toBe(2880);
+
+    // 168 × 1H buckets (7D) coalesce into 42 × 4H bars framed cleanly from -0.75 to 41.5.
     const week: PoolDayHistory[] = Array.from({ length: 168 }, (_, index) => (index >= 156
       ? { day: index * 3600, tradeCount: 1, volumeUsd: '100', tvlUsd: null }
       : { day: index * 3600, tradeCount: 0, volumeUsd: null, tvlUsd: null }));
     render(<PoolHistoryChart items={week} complete metric="volume" intervalSeconds={3600} />);
     expect(fitContent).not.toHaveBeenCalled();
-    expect(setVisibleLogicalRange).toHaveBeenLastCalledWith({ from: 168 - 24, to: 167.5 });
+    expect(setVisibleLogicalRange).toHaveBeenLastCalledWith({ from: -0.75, to: 41.5 });
   });
 
-  it('caps the view at 60 bars when the data spans more, and shows everything when there are fewer bars than that', () => {
-    const many: PoolDayHistory[] = Array.from({ length: 168 }, (_, index) => ({ day: index * 3600, tradeCount: 1, volumeUsd: '10', tvlUsd: null }));
-    render(<PoolHistoryChart items={many} complete metric="volume" intervalSeconds={3600} />);
-    expect(setVisibleLogicalRange).toHaveBeenLastCalledWith({ from: 168 - 60, to: 167.5 });
-    setVisibleLogicalRange.mockClear();
+  it('frames short Volume series cleanly and never sets an inverted logical range on empty items or crashes on >9e13 values', () => {
     render(<PoolHistoryChart items={items} complete metric="volume" intervalSeconds={DAY} />);
-    expect(setVisibleLogicalRange).toHaveBeenLastCalledWith({ from: 0, to: 2.5 });
+    expect(setVisibleLogicalRange).toHaveBeenLastCalledWith({ from: -0.75, to: 2.5 });
+    setVisibleLogicalRange.mockClear();
+    render(<PoolHistoryChart items={[]} complete metric="volume" intervalSeconds={DAY} />);
+    expect(setVisibleLogicalRange).not.toHaveBeenCalled();
+    // Extreme >9e13 or NaN values are filtered fail-closed instead of crashing Lightweight Charts setData.
+    const extreme = buildContinuousTvlSeries([
+      { day: 10 * DAY, tradeCount: 1, volumeUsd: '1e25', tvlUsd: '1e25' },
+      { day: 11 * DAY, tradeCount: 1, volumeUsd: '100', tvlUsd: '50000' },
+      { day: 12 * DAY, tradeCount: 0, volumeUsd: '0', tvlUsd: null },
+    ]);
+    expect(extreme.points).toEqual([
+      { time: 10 * DAY },
+      { time: 11 * DAY, value: 50000 },
+      { time: 12 * DAY, value: 50000 },
+    ]);
+    // Pulsing live dot stays anchored on the real snapshot (day 11), and carried day 12 preserves snapshotDay = day 11.
+    expect(extreme.latestPoint).toEqual({ time: 11 * DAY, value: 50000 });
+    expect(extreme.resolvedByTime.get(12 * DAY)?.snapshotDay).toBe(11 * DAY);
   });
 
-  it('draws TVL as an area and leaves buckets without a snapshot as gaps', () => {
+  it('draws TVL as a continuous area, trimming excessive leading nulls and carrying forward intermediate snapshot gaps', () => {
     render(<PoolHistoryChart items={items} complete metric="tvl" />);
     expect(addSeries.mock.calls[0]![0]).toMatchObject({ kind: 'area' });
-    expect(setData.mock.calls.at(-1)![0]).toEqual([{ time: 10 * DAY, value: 40000 }, { time: 11 * DAY }, { time: 12 * DAY, value: 50000 }]);
+    expect(setData.mock.calls.at(-1)![0]).toEqual([
+      { time: 10 * DAY, value: 40000 },
+      { time: 11 * DAY, value: 40000 },
+      { time: 12 * DAY, value: 50000 },
+    ]);
+    // Leading empty window before first snapshot is trimmed to at most 2 padding slots so short-lived pools aren't crushed to a sliver.
+    const longEmpty = [
+      ...Array.from({ length: 50 }, (_, i) => ({ day: i * DAY, tradeCount: 0, volumeUsd: '0', tvlUsd: null })),
+      { day: 50 * DAY, tradeCount: 1, volumeUsd: '10', tvlUsd: '12000' },
+      { day: 51 * DAY, tradeCount: 0, volumeUsd: '0', tvlUsd: null },
+    ];
+    const built = buildContinuousTvlSeries(longEmpty);
+    expect(built.points.length).toBe(4); // 2 leading padding + day 50 + carried day 51
+    expect(built.points.at(-1)).toEqual({ time: 51 * DAY, value: 12000 });
   });
 
   it('shows the window total by default and the hovered bucket on hover, with "Unavailable" for a gap', () => {
@@ -85,17 +121,19 @@ describe('PoolHistoryChart', () => {
     const onMove = subscribeCrosshairMove.mock.calls.at(-1)![0] as (param: MouseEventParams<Time>) => void;
     act(() => { onMove({ time: (10 * DAY) as Time } as MouseEventParams<Time>); });
     expect(readout).toHaveTextContent('$1.5K');
-    expect(readout).toHaveTextContent('Volume · Jan 11, 1970');
+    expect(readout).toHaveTextContent(`Volume · ${formatBucketTime(10 * DAY, DAY)}`);
     act(() => { onMove({ time: (13 * DAY) as Time } as MouseEventParams<Time>); });
     expect(readout).toHaveTextContent('Unavailable');
     act(() => { onMove({} as MouseEventParams<Time>); });
     expect(readout).toHaveTextContent('Total, last 4 days');
   });
 
-  it('highlights the volume bar under the pointer and clears it when the pointer leaves', () => {
+  it('highlights the volume bar under the pointer (including the rightmost bar) and clears it when the pointer leaves', () => {
     render(<PoolHistoryChart items={items} complete metric="volume" intervalSeconds={DAY} />);
     const onMove = subscribeCrosshairMove.mock.calls.at(-1)![0] as (param: MouseEventParams<Time>) => void;
     act(() => { onMove({ time: (10 * DAY) as Time, point: { x: 50, y: 20 } } as MouseEventParams<Time>); });
+    expect(screen.getByTestId('chart-bar-highlight')).toBeInTheDocument();
+    act(() => { onMove({ time: (12 * DAY) as Time, point: { x: 550, y: 20 } } as MouseEventParams<Time>); });
     expect(screen.getByTestId('chart-bar-highlight')).toBeInTheDocument();
     act(() => { onMove({} as MouseEventParams<Time>); });
     expect(screen.queryByTestId('chart-bar-highlight')).toBeNull();
@@ -112,7 +150,7 @@ describe('PoolHistoryChart', () => {
     unmount();
     render(<PoolHistoryChart items={items} complete metric="tvl" intervalSeconds={DAY} />);
     expect(screen.getByTestId('pool-history-readout')).toHaveTextContent('$50.0K');
-    expect(screen.getByTestId('pool-history-readout')).toHaveTextContent('Latest, Jan 13, 1970');
+    expect(screen.getByTestId('pool-history-readout')).toHaveTextContent(`Latest, ${formatBucketTime(12 * DAY, DAY)}`);
   });
 
   it('says so when no TVL was recorded, and hides the chart', () => {
@@ -151,10 +189,12 @@ describe('withZeroBaseline', () => {
 });
 
 describe('formatUsdAxis', () => {
-  it('never shows a negative amount for a crosshair below the baseline', () => {
+  it('never shows a negative amount for a crosshair below the baseline and strips redundant .0 on compact suffixes', () => {
     expect(formatUsdAxis(-0.004)).toBe('$0.00');
     expect(formatUsdAxis(1.4e-16)).toBe('$0.00');
     expect(formatUsdAxis(1500)).toBe('$1.5K');
+    expect(formatUsdAxis(800_000)).toBe('$800K');
+    expect(formatUsdAxis(1_000_000)).toBe('$1M');
   });
 });
 

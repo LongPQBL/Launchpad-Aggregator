@@ -17,6 +17,9 @@ export interface CurvePoint {
 export interface CurveShape { points: CurvePoint[]; current: CurvePoint; graduation: CurvePoint }
 
 export function buildCurveShape(reserves: CurveReserves, steps = 80): CurveShape | null {
+  if (!Number.isInteger(steps) || steps < 1) return null;
+  if (!Number.isInteger(reserves.quoteDecimals) || reserves.quoteDecimals < 0 || reserves.quoteDecimals > 36) return null;
+  if (!Number.isInteger(reserves.tokenDecimals) || reserves.tokenDecimals < 0 || reserves.tokenDecimals > 36) return null;
   const quote = Number(reserves.quoteReserve);
   const token = Number(reserves.tokenReserve);
   const real = Number(reserves.realQuoteReserve);
@@ -24,19 +27,27 @@ export function buildCurveShape(reserves: CurveReserves, steps = 80): CurveShape
   if (![quote, token, real, threshold].every(Number.isFinite) || quote <= 0 || token <= 0 || threshold <= 0 || real < 0) return null;
   const virtual = quote - real;
   if (virtual < 0) return null;
-  const k = quote * token;
   const scaleQuote = 10 ** reserves.quoteDecimals;
   const scaleToken = 10 ** reserves.tokenDecimals;
+  const decimalFactor = 10 ** (reserves.tokenDecimals - reserves.quoteDecimals);
+  // Algebraically avoids computing k = quote * token (prevents float64 Infinity for >1e154 uint256 reserves)
+  // and eliminates catastrophic subtraction cancellation in tokensSold when real << virtual.
   const at = (progress: number): CurvePoint => {
-    const reserve = virtual + progress * threshold;
+    const clampedProgress = Math.min(1, Math.max(0, progress));
+    const deltaQuote = clampedProgress * threshold;
+    const reserve = virtual + deltaQuote;
+    const rawSold = virtual > 0 && reserve > 0 ? (quote / virtual) * (token / reserve) * (deltaQuote / scaleToken) : null;
     return {
-      progress,
-      price: (reserve * reserve / k) * 10 ** (reserves.tokenDecimals - reserves.quoteDecimals),
-      quotePaidIn: (progress * threshold) / scaleQuote,
-      tokensSold: virtual > 0 ? (k / virtual - k / reserve) / scaleToken : null,
+      progress: clampedProgress,
+      price: (reserve / quote) * (reserve / token) * decimalFactor,
+      quotePaidIn: deltaQuote / scaleQuote,
+      tokensSold: rawSold !== null && Number.isFinite(rawSold) ? Math.max(0, rawSold) : null,
     };
   };
-  const now = Math.min(1, real / threshold);
+  const now = Math.min(1, Math.max(0, real / threshold));
   const points = Array.from({ length: steps + 1 }, (_, index) => at(index / steps));
-  return { points, current: at(now), graduation: at(1) };
+  const current = at(now);
+  const graduation = points[points.length - 1]!;
+  if (!Number.isFinite(current.price) || !Number.isFinite(graduation.price) || graduation.price <= 0) return null;
+  return { points, current, graduation };
 }

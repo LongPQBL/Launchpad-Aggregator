@@ -22,11 +22,16 @@ export function buildCurveDepth(state: CurveDepthState, decimals: { quote: numbe
   const reserveToken = Number(state.tokenReserve);
   const fee = Number(state.feeBps) / 10_000;
   const k = reserveQuote * reserveToken;
+  if (![reserveQuote, reserveToken, fee, k].every(Number.isFinite) || reserveQuote <= 0 || reserveToken <= 0 || k <= 0 || fee < 0 || fee >= 1) {
+    return { asks: [], bids: [], spreadPercent: null, asksEndAtGraduation: true, bidsEndAtEmptyReserve: true };
+  }
   const scaleQuote = 10 ** decimals.quote;
   const scaleToken = 10 ** decimals.token;
   const displayPrice = (quote: number) => (quote * quote / k) * 10 ** (decimals.token - decimals.quote);
   const upRoom = Math.max(0, Number(state.graduationThreshold - state.realQuoteReserve));
-  const downRoom = Number(state.realQuoteReserve);
+  const rawDownRoom = Math.max(0, Number(state.realQuoteReserve));
+  // Guard against corrupt/zero-virtual-reserve states where realQuoteReserve >= quoteReserve (prevents k/0 Infinity).
+  const downRoom = rawDownRoom >= reserveQuote ? 0 : rawDownRoom;
   const side = (direction: 1 | -1): { rows: DepthRow[]; ended: boolean } => {
     const rows: DepthRow[] = [];
     // Room smaller than a millionth of the quote asset is dust (a curve nobody has traded on): no rows rather than a meaningless one.
@@ -41,6 +46,7 @@ export function buildCurveDepth(state: CurveDepthState, decimals: { quote: numbe
       ended = next >= room;
       const before = reserveQuote + direction * moved;
       const after = reserveQuote + direction * next;
+      if (after <= 0 || before <= 0) { ended = true; break; }
       const tokens = Math.abs(k / after - k / before);
       const quote = direction === 1 ? (next - moved) / (1 - fee) : (next - moved) * (1 - fee);
       cumulative += quote / scaleQuote;
@@ -103,8 +109,9 @@ export async function readCurveDepthAnswer(pool: Pool, client: LiquidityClient, 
     if (info.phase !== 0) return { ...base, ...common, unavailableReason: 'graduated' };
     const decimals = { quote: row.quote_asset_decimals, token: row.token_decimals };
     const price = (Number(state.quoteReserve) / Number(state.tokenReserve)) * 10 ** (decimals.token - decimals.quote);
+    if (!Number.isFinite(price) || price <= 0) return { ...base, ...common, unavailableReason: 'read_failed' };
     const depth = buildCurveDepth(state, decimals);
-    return { ...base, ...common, price, priceInverse: price > 0 ? 1 / price : null, asksEndAtGraduation: depth.asksEndAtGraduation, bidsEndAtEmptyReserve: depth.bidsEndAtEmptyReserve,
+    return { ...base, ...common, price, priceInverse: 1 / price, asksEndAtGraduation: depth.asksEndAtGraduation, bidsEndAtEmptyReserve: depth.bidsEndAtEmptyReserve,
       depth: { asks: depth.asks, bids: depth.bids, spreadPercent: depth.spreadPercent }, complete: true, unavailableReason: null };
   } catch {
     return { ...base, unavailableReason: 'read_failed' };

@@ -67,4 +67,26 @@ describe('buildDepth', () => {
     const dynamic = buildDepth({ ...input, feePips: 0x800000 });
     expect(dynamic.spreadPercent).toBeNull();
   });
+  it('returns empty depth safely when sqrtPriceX96 is zero or tickSpacing is invalid', () => {
+    expect(buildDepth({ ...input, sqrtPriceX96: 0n })).toEqual({ asks: [], bids: [], spreadPercent: null });
+    expect(buildDepth({ ...input, tickSpacing: 0 })).toEqual({ asks: [], bids: [], spreadPercent: null });
+  });
+  it('never emits a bid priced above spot when Q64.96 truncation puts sqrtPriceX96 slightly below an aligned tick boundary', () => {
+    const alignedTick = 60_000;
+    const truncatedSqrtX96 = BigInt(Math.floor(tickToSqrt(alignedTick) * 2 ** 96)) - 1n;
+    const spotPrice = sqrtToPrice(Number(truncatedSqrtX96) / 2 ** 96, 18, 18);
+    const depth = buildDepth({
+      ranges: [{ tickLower: 0, tickUpper: 120_000, liquidity: 10n ** 18n, active: true }],
+      currentTick: alignedTick,
+      sqrtPriceX96: truncatedSqrtX96,
+      tickSpacing: 60,
+      decimals0: 18,
+      decimals1: 18,
+      feePips: 500,
+      maxRows: 5,
+    });
+    expect(depth.bids.length).toBeGreaterThan(0);
+    expect(depth.bids.every((row) => row.price < spotPrice)).toBe(true);
+    expect(depth.asks.every((row) => row.price > spotPrice)).toBe(true);
+  });
 });

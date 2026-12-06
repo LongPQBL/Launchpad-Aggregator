@@ -36,4 +36,10 @@ describe('CurveShapeView', () => {
     expect(readout).toHaveTextContent('$5,000 paid in'); // 2 ETH x $2,500
     expect(readout).not.toHaveTextContent('ETH');
   });
+  it('formats dust paid-in reserves cleanly as $0.00 instead of 18-decimal scientific zeros', () => {
+    const dustShape = buildCurveShape({ quoteReserve: String(4 * e18), tokenReserve: String(1_000_000 * e18), realQuoteReserve: '17',
+      graduationThreshold: String(10 * e18), quoteDecimals: 18, tokenDecimals: 18 })!;
+    render(<CurveShapeView shape={dustShape} baseSymbol="EAR" quoteSymbol="ETH" quoteUsd={2500} />);
+    expect(screen.getByTestId('curve-shape-readout')).toHaveTextContent('$0.00 paid in');
+  });
 });

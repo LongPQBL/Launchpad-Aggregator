@@ -50,9 +50,44 @@ export function rangeWindowLabel(range: ChartRangeId): string {
   }
 }
 
-/** Bars of a day or more are labelled with dates only; shorter ones also show the time of day. */
+/** Bucket interval in seconds for a chart range tab. */
+export function rangeIntervalSeconds(range: ChartRangeId): number {
+  return WINDOWS[range].intervalSeconds;
+}
+
+/** Full time window in seconds covered by a chart range tab. */
+export function rangeWindowSeconds(range: ChartRangeId): number {
+  return WINDOWS[range].windowSeconds;
+}
+
+function formatCompactSpan(seconds: number): string {
+  // Roll cleanly at 59.5m -> 1H and 23.5h -> 1D so labels never print awkward "60m" or "24H".
+  if (seconds < 3_570) return `${Math.max(1, Math.round(seconds / 60))}m`;
+  if (seconds < 84_600) return `${Math.max(1, Math.round(seconds / 3_600))}H`;
+  return `${Math.max(1, Math.round(seconds / 86_400))}D`;
+}
+
+/**
+ * Formats a concise human span label for the visible series: when a newly launched token's visible
+ * history is substantially shorter than the tab's full window (e.g., 24m old on 1H/7D or 1 single
+ * candle), shows the truthful elapsed span (`1m`, `24m`, `3H`, `2D`) instead of claiming `7D`.
+ */
+export function formatVisibleSpanLabel(range: ChartRangeId, firstTimeSec?: number | null, lastTimeSec?: number | null): string {
+  if (firstTimeSec == null || lastTimeSec == null || !Number.isFinite(firstTimeSec) || !Number.isFinite(lastTimeSec) || lastTimeSec < firstTimeSec) {
+    return rangeWindowLabel(range);
+  }
+  const spec = WINDOWS[range];
+  const actualSpan = lastTimeSec === firstTimeSec ? spec.intervalSeconds : lastTimeSec - firstTimeSec;
+  if (actualSpan >= spec.windowSeconds * 0.5) return rangeWindowLabel(range);
+  return formatCompactSpan(actualSpan);
+}
+
+/**
+ * Show intra-day `HH:mm` ticks only on ranges up to 1W (`intervalSeconds < 4H`);
+ * 4H / 1M / 1D / 1Y windows use clean calendar date ticks (`MMM D`, `MMM`, `YYYY`) without `04:00` clutter.
+ */
 export function rangeShowsTime(range: ChartRangeId): boolean {
-  return WINDOWS[range].intervalSeconds < 86_400;
+  return WINDOWS[range].intervalSeconds < 14_400;
 }
 
 // Window and bar size of each tab, mirroring be/src/charts/ranges.ts (the server decides the real ones; these only space the time axis).

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_CHART_RANGE, defaultRangeFor, parseChartRange, rangeIsForStyle, rangesForStyle, rangeSlots, withWhitespace } from './ranges';
+import { DEFAULT_CHART_RANGE, defaultRangeFor, formatVisibleSpanLabel, parseChartRange, rangeIsForStyle, rangeShowsTime, rangesForStyle, rangeSlots, withWhitespace } from './ranges';
 
 describe('tabs per chart style', () => {
   it('keeps the candle-size tabs for candles and uses Uniswap-style spans of time for the line', () => {
@@ -52,5 +52,29 @@ describe('range time slots', () => {
   });
   it('fills the whole window when there is no real point', () => {
     expect(withWhitespace([], '5m', now).length).toBe(rangeSlots('5m', now).length);
+  });
+});
+
+describe('time-axis visibility & dynamic span labels', () => {
+  it('shows intra-day time only below 4H buckets so 4H/1M/1D/1Y stay date-clean', () => {
+    expect(rangeShowsTime('1m')).toBe(true);
+    expect(rangeShowsTime('5m')).toBe(true);
+    expect(rangeShowsTime('1h')).toBe(true);
+    expect(rangeShowsTime('w1w')).toBe(true);
+    expect(rangeShowsTime('4h')).toBe(false);
+    expect(rangeShowsTime('w1m')).toBe(false);
+    expect(rangeShowsTime('1d')).toBe(false);
+    expect(rangeShowsTime('w1y')).toBe(false);
+  });
+  it('uses the truthful elapsed span for young or single-candle launches and clean unit rounding', () => {
+    const start = 1_796_566_800;
+    expect(formatVisibleSpanLabel('1h', start, start)).toBe('1H');
+    expect(formatVisibleSpanLabel('1m', start, start)).toBe('1m');
+    expect(formatVisibleSpanLabel('1h', start, start + 25 * 60)).toBe('25m');
+    expect(formatVisibleSpanLabel('1h', start, start + 3_590)).toBe('1H');
+    expect(formatVisibleSpanLabel('1h', start, start + 85_500)).toBe('1D');
+    expect(formatVisibleSpanLabel('1h', start, start + 3 * 3_600)).toBe('3H');
+    expect(formatVisibleSpanLabel('1h', start, start + 5 * 86_400)).toBe('7D');
+    expect(formatVisibleSpanLabel('1m', start, start + 100 * 60)).toBe('2H');
   });
 });

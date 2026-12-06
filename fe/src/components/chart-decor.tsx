@@ -31,16 +31,16 @@ export const DOTTED_BACKGROUND_STYLE: CSSProperties = {
   backgroundSize: '14px 14px',
 };
 
-/** The left edge of the chart fades into the chart surface instead of being cut off. */
+/** The left edge of the chart fades into the chart surface without covering the bottom X-axis timestamps. */
 export function ChartLeftFade() {
-  return <div aria-hidden="true" style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: 48, pointerEvents: 'none', zIndex: 2,
+  return <div aria-hidden="true" style={{ position: 'absolute', left: 0, top: 0, bottom: 28, width: 36, pointerEvents: 'none', zIndex: 2,
     background: `linear-gradient(to right, ${BACKGROUND}, transparent)` }} />;
 }
 
 /** Tints everything to the right of the pointer, so the line reads as "up to here" while scrubbing. */
 export function ChartDimAfter({ x }: { x: number | null }) {
   if (x === null) return null;
-  return <div aria-hidden="true" data-testid="chart-dim" style={{ position: 'absolute', left: x, top: 0, bottom: 0, right: 0, pointerEvents: 'none', zIndex: 3,
+  return <div aria-hidden="true" data-testid="chart-dim" style={{ position: 'absolute', left: x, top: 0, bottom: 28, right: 0, pointerEvents: 'none', zIndex: 3,
     background: 'var(--chart-dim, rgba(10, 10, 11, 0.55))' }} />;
 }
 
@@ -117,6 +117,6 @@ export function ChartOhlcTooltip({ hover, format }: { hover: OhlcHover | null; f
 /** A translucent column over the bar under the pointer, like Uniswap's Volume chart. `x` is the bar's center, `width` the column width. */
 export function ChartBarHighlight({ x, width }: { x: number | null; width: number }) {
   if (x === null) return null;
-  return <div aria-hidden="true" data-testid="chart-bar-highlight" style={{ position: 'absolute', left: x - width / 2, width, top: 0, bottom: 0, pointerEvents: 'none', zIndex: 1,
+  return <div aria-hidden="true" data-testid="chart-bar-highlight" style={{ position: 'absolute', left: x - width / 2, width, top: 0, bottom: 28, pointerEvents: 'none', zIndex: 1,
     background: 'var(--chart-bar-highlight, rgba(255, 255, 255, 0.18))' }} />;
 }
