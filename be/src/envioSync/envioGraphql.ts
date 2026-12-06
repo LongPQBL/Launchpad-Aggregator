@@ -6,10 +6,10 @@ import type { CanonicalEventKey, RawPage, ReadRawPageInput } from './incremental
 export const ENVIO_GRAPHQL_MAX_PAGE_SIZE = 1_000;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_RETRIES = 5;
-const DEFAULT_MIN_REQUEST_INTERVAL_MS = 220;
+const DEFAULT_MIN_REQUEST_INTERVAL_MS = 150;
 const MAX_ADAPTIVE_INTERVAL_MS = 500;
-const PAGE_CACHE_TTL_MS = 3_000;
-const MAX_PAGE_CACHE_ENTRIES = 64;
+const PAGE_CACHE_TTL_MS = 5_000;
+const MAX_PAGE_CACHE_ENTRIES = 128;
 const MICRO_BATCH_WINDOW_MS = 8;
 const MAX_MICRO_BATCH_ALIASES = 20;
 const IDS_CHUNK = 500;
@@ -55,6 +55,15 @@ export function resolveEnvioEntityName(tableName: string): string {
   return entity;
 }
 
+export interface EnvioGraphqlPageCache {
+  readonly entries: Map<string, { expiresAt: number; promise: Promise<RawPage> }>;
+  generation: number;
+}
+
+export function createEnvioGraphqlPageCache(): EnvioGraphqlPageCache {
+  return { entries: new Map(), generation: 0 };
+}
+
 export interface EnvioGraphqlClientOptions {
   endpoint: string;
   token?: string;
@@ -62,6 +71,8 @@ export interface EnvioGraphqlClientOptions {
   maxPageSize?: number;
   minRequestIntervalMs?: number;
   enablePageCache?: boolean;
+  /** Optional shared pageCache so isolated micro-batch queues (e.g. tail & history) still reuse freshly fetched pages with 0 extra WAN calls. */
+  pageCache?: EnvioGraphqlPageCache;
   fetchImpl?: typeof fetch;
 }
 
@@ -157,10 +168,13 @@ export class EnvioGraphqlClient {
   private readonly rateLimiter: EnvioGraphqlRateLimiter;
   private readonly fetchImpl: typeof fetch;
   // Short-TTL in-flight + result dedup cache so concurrent sync cycles requesting the exact same raw page
-  // (e.g. `v4-swap` in incrementalSync and `swap` in syncV4Pools) share one WAN GraphQL fetch instead of two.
-  private readonly pageCache = new Map<string, { expiresAt: number; promise: Promise<RawPage> }>();
+  // (e.g. `v4-swap` in incrementalSync, `swap` in syncV4Pools, or caught-up `history` right after `tail`)
+  // share one WAN GraphQL fetch instead of repeating it.
+  private readonly sharedPageCache: EnvioGraphqlPageCache;
+  private get pageCache(): Map<string, { expiresAt: number; promise: Promise<RawPage> }> { return this.sharedPageCache.entries; }
+  private get pageCacheGeneration(): number { return this.sharedPageCache.generation; }
+  private set pageCacheGeneration(value: number) { this.sharedPageCache.generation = value; }
   private readonly enablePageCache: boolean;
-  private pageCacheGeneration = 0;
   private pendingMicroBatch: {
     req: EnvioBatchPageRequest; entity: string; cacheKey: string;
     enqueuedGeneration: number; promise: Promise<RawPage>;
@@ -179,7 +193,8 @@ export class EnvioGraphqlClient {
     const baseMinRequestIntervalMs = options.minRequestIntervalMs ?? (options.fetchImpl ? 0 : DEFAULT_MIN_REQUEST_INTERVAL_MS);
     this.rateLimiter = options.rateLimiter ?? createEnvioGraphqlRateLimiter(baseMinRequestIntervalMs);
     this.fetchImpl = options.fetchImpl ?? fetch;
-    this.enablePageCache = options.enablePageCache ?? !options.fetchImpl;
+    this.sharedPageCache = options.pageCache ?? createEnvioGraphqlPageCache();
+    this.enablePageCache = options.enablePageCache ?? (options.pageCache !== undefined || !options.fetchImpl);
   }
 
   clearPageCache(): void {
@@ -209,6 +224,9 @@ export class EnvioGraphqlClient {
           const delayMs = response.status === 429
             ? this.rateLimiter.onRateLimited(retryAfter, attempt)
             : Math.min(15_000, 1_000 * 2 ** attempt) + Math.floor(Math.random() * 250);
+          if (response.status === 429) {
+            console.warn(`[envio-graphql] HTTP 429 rate-limited (attempt ${attempt + 1}/${MAX_RETRIES}, retryAfter=${retryAfter ?? 'none'}s), backing off ${delayMs}ms`);
+          }
           await new Promise((resolve) => setTimeout(resolve, delayMs));
           continue;
         }
@@ -246,6 +264,102 @@ export class EnvioGraphqlClient {
     const processedBlock = BigInt(row.progressBlock);
     const headBlock = row.sourceBlock !== null && row.sourceBlock !== undefined ? BigInt(row.sourceBlock) : processedBlock;
     return { processedBlock, headBlock, isReady: row.isReady === true };
+  }
+
+  /**
+   * Fetches `_meta` AND all supplied tail streams in ONE single GraphQL HTTP round-trip, then seeds
+   * `pageCache` with strictly fence-bounded (`blockNumber <= progressBlock`) pages for any stream
+   * that did not hit `limit` and is not ahead of `progressBlock`. Eliminates the extra `_meta -> wait -> data`
+   * WAN round-trip on every new block while keeping fence/reorg invariants 100% identical.
+   */
+  async pollProgressAndPrefetchPages(
+    chainId: number,
+    requests: readonly Omit<EnvioBatchPageRequest, 'fence'>[],
+  ): Promise<{ processedBlock: bigint; headBlock: bigint; isReady: boolean }> {
+    if (!this.enablePageCache || requests.length === 0) return this.readProgress(chainId);
+    const deduped: { req: Omit<EnvioBatchPageRequest, 'fence'>; entity: string }[] = [];
+    const seen = new Set<string>();
+    for (const req of requests) {
+      if (!Number.isSafeInteger(req.limit) || req.limit < 1 || req.limit > this.maxPageSize) {
+        throw new Error(`Invalid GraphQL raw page limit: ${req.limit} (max ${this.maxPageSize})`);
+      }
+      const entity = resolveEnvioEntityName(req.table);
+      const dedupKey = `${entity}:${req.chainId}:${req.after.blockNumber}:${req.after.logIndex}:${req.after.rawId}:${req.limit}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      deduped.push({ req, entity });
+      if (deduped.length >= MAX_MICRO_BATCH_ALIASES) break;
+    }
+    const varDecls: string[] = [];
+    const selections: string[] = ['_meta { chainId progressBlock sourceBlock isReady }'];
+    const variables: Record<string, unknown> = {};
+    deduped.forEach(({ req, entity }, index) => {
+      const fields = ENTITY_FIELDS[entity]!;
+      const alias = `s${index}`;
+      varDecls.push(
+        `$${alias}_c: Int!`,
+        `$${alias}_b: numeric!`,
+        `$${alias}_l: Int!`,
+        `$${alias}_i: String!`,
+        `$${alias}_n: Int!`,
+      );
+      variables[`${alias}_c`] = req.chainId;
+      variables[`${alias}_b`] = req.after.blockNumber.toString();
+      variables[`${alias}_l`] = req.after.logIndex;
+      variables[`${alias}_i`] = req.after.rawId;
+      variables[`${alias}_n`] = req.limit;
+      selections.push(
+        `${alias}: ${entity}(`
+        + `where: { chainId: { _eq: $${alias}_c }, blockNumber: { _gte: $${alias}_b }, _or: [`
+        + `{ blockNumber: { _gt: $${alias}_b } }, `
+        + `{ blockNumber: { _eq: $${alias}_b }, logIndex: { _gt: $${alias}_l } }, `
+        + `{ blockNumber: { _eq: $${alias}_b }, logIndex: { _eq: $${alias}_l }, id: { _gt: $${alias}_i } }`
+        + `] }, order_by: [{ blockNumber: asc }, { logIndex: asc }, { id: asc }], limit: $${alias}_n) { ${fields} }`,
+      );
+    });
+    const generation = this.pageCacheGeneration;
+    const query = `query EnvioPollAndPrefetch(${varDecls.join(', ')}) { ${selections.join(' ')} }`;
+    const data = await this.execute<Record<string, unknown>>(query, variables);
+    const metaRaw = data._meta as EnvioMetaRow | EnvioMetaRow[] | undefined;
+    const list = Array.isArray(metaRaw) ? metaRaw : metaRaw ? [metaRaw] : [];
+    const row = list.find((item) => item && Number(item.chainId) === chainId);
+    if (!row || row.progressBlock === null || row.progressBlock === undefined) {
+      throw new Error(`Envio GraphQL chain progress is unavailable for chain ${chainId}`);
+    }
+    const processedBlock = BigInt(row.progressBlock);
+    const headBlock = row.sourceBlock !== null && row.sourceBlock !== undefined ? BigInt(row.sourceBlock) : processedBlock;
+    if (this.pageCacheGeneration === generation) {
+      const expiresAt = Date.now() + PAGE_CACHE_TTL_MS;
+      deduped.forEach(({ req, entity }, index) => {
+        if (req.after.blockNumber > processedBlock) return;
+        const rawRows = requireArrayField<Record<string, unknown>>(data, `s${index}`);
+        // If we hit `limit`, there could be more rows <= processedBlock or rows > processedBlock crowding the page:
+        // skip caching so normal bounded paging reads the exact slice safely.
+        if (rawRows.length >= req.limit) return;
+        const boundedRows = rawRows.filter((r) => BigInt(String(r.blockNumber)) <= processedBlock);
+        const last = boundedRows[boundedRows.length - 1];
+        const page: RawPage = {
+          rows: boundedRows,
+          lastPosition: last ? { blockNumber: BigInt(String(last.blockNumber)), logIndex: Number(last.logIndex), rawId: String(last.id) } : null,
+        };
+        const cacheKey = JSON.stringify([entity, req.chainId, req.after.blockNumber.toString(), req.after.logIndex, req.after.rawId, processedBlock.toString(), req.limit]);
+        this.putPageCache(cacheKey, expiresAt, Promise.resolve(page));
+      });
+    }
+    return { processedBlock, headBlock, isReady: row.isReady === true };
+  }
+
+  private putPageCache(cacheKey: string, expiresAt: number, promise: Promise<RawPage>): void {
+    const now = Date.now();
+    if (this.pageCache.size >= MAX_PAGE_CACHE_ENTRIES) {
+      for (const [k, v] of this.pageCache) if (v.expiresAt <= now) this.pageCache.delete(k);
+      while (this.pageCache.size >= MAX_PAGE_CACHE_ENTRIES) {
+        const oldest = this.pageCache.keys().next().value;
+        if (oldest === undefined) break;
+        this.pageCache.delete(oldest);
+      }
+    }
+    this.pageCache.set(cacheKey, { expiresAt, promise });
   }
 
   async checkTablesPresent(): Promise<boolean> {

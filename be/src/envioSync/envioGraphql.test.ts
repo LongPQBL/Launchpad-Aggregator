@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { EnvioGraphqlClient, ENVIO_GRAPHQL_MAX_PAGE_SIZE, isEnvioGraphqlClient, resolveEnvioEntityName } from './envioGraphql.js';
+import { createEnvioGraphqlPageCache, EnvioGraphqlClient, ENVIO_GRAPHQL_MAX_PAGE_SIZE, isEnvioGraphqlClient, resolveEnvioEntityName } from './envioGraphql.js';
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), { status, headers: { 'content-type': 'application/json' } });
@@ -160,5 +160,87 @@ describe('EnvioGraphqlClient', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     expect(a.get('v4')?.rows[0]?.id).toBe('4663-v4');
     expect(b.get('v3')?.rows[0]?.id).toBe('4663-v3');
+  });
+
+  it('polls _meta + streams in 1 HTTP round-trip, filters strictly to <= progressBlock, and serves both tail & history clients from shared pageCache', async () => {
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { query: string };
+      expect(body.query).toContain('_meta { chainId progressBlock sourceBlock isReady }');
+      expect(body.query).toContain('s0: RawV4Swap(');
+      return jsonResponse({
+        data: {
+          _meta: [{ chainId: 4663, progressBlock: 130_000_010, sourceBlock: 130_000_012, isReady: true }],
+          s0: [
+            { id: '4663-in-fence', blockNumber: '130000009', logIndex: 1 },
+            { id: '4663-above-fence', blockNumber: '130000011', logIndex: 0 },
+          ],
+        },
+      });
+    });
+    const sharedCache = createEnvioGraphqlPageCache();
+    const tailClient = new EnvioGraphqlClient({
+      endpoint: 'https://indexer.dev.hyperindex.xyz/test/v1/graphql',
+      fetchImpl: fetchImpl as never,
+      pageCache: sharedCache,
+    });
+    const historyClient = new EnvioGraphqlClient({
+      endpoint: 'https://indexer.dev.hyperindex.xyz/test/v1/graphql',
+      fetchImpl: fetchImpl as never,
+      pageCache: sharedCache,
+    });
+    const after = { blockNumber: 130_000_000n, logIndex: 2_147_483_647, rawId: '' };
+    const progress = await tailClient.pollProgressAndPrefetchPages(4663, [
+      { key: 'v4-swap', table: 'envio."RawV4Swap"', chainId: 4663, after, limit: 1000 },
+      // Duplicate entity+cursor (e.g. syncV4Pools 'swap') must deduplicate into one GraphQL alias
+      { key: 'v4:swap', table: 'envio."RawV4Swap"', chainId: 4663, after, limit: 1000 },
+    ]);
+    expect(progress).toEqual({ processedBlock: 130_000_010n, headBlock: 130_000_012n, isReady: true });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    // Both tail and history hit shared pageCache with 0 extra HTTP requests and only rows <= progressBlock.
+    const tailPage = await tailClient.readRawPagesBatch([
+      { key: 'v4-swap', table: 'envio."RawV4Swap"', chainId: 4663, after, fence: 130_000_010n, limit: 1000 },
+    ]);
+    const historyPage = await historyClient.readRawPagesBatch([
+      { key: 'v4-swap', table: 'envio."RawV4Swap"', chainId: 4663, after, fence: 130_000_010n, limit: 1000 },
+    ]);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(tailPage.get('v4-swap')?.rows.map((r) => r.id)).toEqual(['4663-in-fence']);
+    expect(historyPage.get('v4-swap')?.rows.map((r) => r.id)).toEqual(['4663-in-fence']);
+  });
+
+  it('skips seeding pageCache when a combined poll stream hits limit so bounded paging reads safely', async () => {
+    let calls = 0;
+    const fetchImpl = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return jsonResponse({
+          data: {
+            _meta: [{ chainId: 4663, progressBlock: 130_000_010, sourceBlock: 130_000_010, isReady: true }],
+            s0: [
+              { id: '4663-1', blockNumber: '130000001', logIndex: 0 },
+              { id: '4663-2', blockNumber: '130000002', logIndex: 0 },
+            ],
+          },
+        });
+      }
+      return jsonResponse({
+        data: { s0: [{ id: '4663-bounded', blockNumber: '130000001', logIndex: 0 }] },
+      });
+    });
+    const client = new EnvioGraphqlClient({
+      endpoint: 'https://indexer.dev.hyperindex.xyz/test/v1/graphql',
+      fetchImpl: fetchImpl as never,
+      enablePageCache: true,
+    });
+    const after = { blockNumber: 130_000_000n, logIndex: 0, rawId: '' };
+    await client.pollProgressAndPrefetchPages(4663, [
+      { key: 'v4-swap', table: 'envio."RawV4Swap"', chainId: 4663, after, limit: 2 },
+    ]);
+    const bounded = await client.readRawPagesBatch([
+      { key: 'v4-swap', table: 'envio."RawV4Swap"', chainId: 4663, after, fence: 130_000_010n, limit: 2 },
+    ]);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(bounded.get('v4-swap')?.rows[0]?.id).toBe('4663-bounded');
   });
 });

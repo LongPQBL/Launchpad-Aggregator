@@ -247,7 +247,9 @@ export async function resolveV4PoolCursorState(
   let after: CursorPosition;
   let beforeHistoryStart = false;
   if (cursor.processedWatermark !== null) {
-    after = position(cursor);
+    after = cursor.processedWatermark > cursor.blockNumber
+      ? { blockNumber: cursor.processedWatermark, logIndex: 2_147_483_647, rawId: '' }
+      : position(cursor);
   } else if (input.lane === 'tail') {
     after = { blockNumber: input.fence > 500n ? input.fence - 500n : 0n, logIndex: -1, rawId: '' };
   } else {

@@ -1,5 +1,7 @@
 import { Pool } from 'pg';
+import { and, eq } from 'drizzle-orm';
 import { createDatabase } from '../db/client.js';
+import { envioSyncCursors, poolSyncCursors } from '../db/schema.js';
 import { createChainPublicClient } from '../chains/clients.js';
 import { DEFAULT_CHAIN_ID, getChainConfig } from '../chains/registry.js';
 import { resolveSyncTablesFromEnv, runAllSyncsOnce, runIncrementalCycle, runRepairCycle,
@@ -8,8 +10,9 @@ import { resolveSyncTablesFromEnv, runAllSyncsOnce, runIncrementalCycle, runRepa
 import { ensureRegisteredSources } from '../envioSync/ensureSources.js';
 import { ensureEnvioReadIndexes, envioTablesPresent } from '../envioSync/ensureEnvioIndexes.js';
 import { indexedFromBlockFromEnv, readEnvioProgress, recordEnvioChainProgress } from '../envioSync/envioDb.js';
-import { createEnvioGraphqlRateLimiter, EnvioGraphqlClient, ENVIO_GRAPHQL_MAX_PAGE_SIZE, isEnvioGraphqlClient, type EnvioReadSource } from '../envioSync/envioGraphql.js';
-import { clearNonPonsCaches } from '../envioSync/incrementalSync.js';
+import { createEnvioGraphqlPageCache, createEnvioGraphqlRateLimiter, EnvioGraphqlClient, ENVIO_GRAPHQL_MAX_PAGE_SIZE, isEnvioGraphqlClient, type EnvioBatchPageRequest, type EnvioReadSource } from '../envioSync/envioGraphql.js';
+import { clearNonPonsCaches, DEFAULT_STREAM_TABLES, STREAM_ORDER } from '../envioSync/incrementalSync.js';
+import { DEFAULT_ADDITIONAL_POOL_TABLES, type AdditionalPoolStream } from '../pools/syncV3V2Pools.js';
 import { enrichMetadataSafely, resolveMetadataBatchLimit, startMetadataEnrichmentLoop } from '../launchpads/pons/metadataEnrichment.js';
 import { enrichPricesOnce, maintainRollingWindows, startPriceEnrichmentLoop } from '../market/quotePricing/priceEnrichment.js';
 import { getQuoteFeedRegistryForChain } from '../market/quoteFeedRegistry.js';
@@ -49,12 +52,14 @@ const { db, pool } = createDatabase(databaseUrl);
 let envioPool: EnvioReadSource;
 let historyEnvioPool: EnvioReadSource;
 if (envioGraphqlUrl && syncTarget === 'real') {
-  const sharedLimiter = createEnvioGraphqlRateLimiter(positiveIntEnv('ENVIO_GRAPHQL_MIN_INTERVAL_MS', 220, 0));
+  const sharedLimiter = createEnvioGraphqlRateLimiter(positiveIntEnv('ENVIO_GRAPHQL_MIN_INTERVAL_MS', 150, 0));
+  const sharedPageCache = createEnvioGraphqlPageCache();
   const gqlOpts = {
     endpoint: envioGraphqlUrl,
     token: process.env.ENVIO_GRAPHQL_TOKEN || undefined,
     timeoutMs: positiveIntEnv('ENVIO_STATEMENT_TIMEOUT_MS', 30_000, 1_000),
     rateLimiter: sharedLimiter,
+    pageCache: sharedPageCache,
   };
   envioPool = new EnvioGraphqlClient(gqlOpts);
   historyEnvioPool = new EnvioGraphqlClient(gqlOpts);
@@ -150,7 +155,11 @@ if (syncTarget === 'staging') {
     console.log('Waiting for Envio to create its tables...');
     while (!stopping && !(await envioTablesPresent(envioPool).catch(() => false))) await interruptibleSleep(5_000);
   }
-  const tailIntervalMs = positiveIntEnv('ENVIO_TAIL_PASS_INTERVAL_MS', isEnvioGraphqlClient(envioPool) ? 350 : 250, 50);
+  const tailIntervalMs = positiveIntEnv('ENVIO_TAIL_PASS_INTERVAL_MS', isEnvioGraphqlClient(envioPool) ? 200 : 250, 50);
+  // Envio Cloud commits batches roughly every ~1s; sleeping briefly right after a fresh commit skips
+  // guaranteed-empty polls in the first half of the next commit cycle, keeping request rate well below
+  // Envio Cloud's 429 threshold while still catching the next commit right as it lands.
+  const postCommitDelayMs = positiveIntEnv('ENVIO_TAIL_POST_COMMIT_DELAY_MS', isEnvioGraphqlClient(envioPool) ? 500 : 0, 0);
   const requestedLimit = positiveIntEnv(
     'ENVIO_INCREMENTAL_PAGE_LIMIT',
     isEnvioGraphqlClient(envioPool) ? ENVIO_GRAPHQL_MAX_PAGE_SIZE : 5000,
@@ -283,7 +292,63 @@ if (syncTarget === 'staging') {
     rollbackRequestedGen += 1;
   };
 
-  // Decoupled fast realtime tail loop: polls _meta on tailIntervalMs, skips all work when processedBlock
+  let wakeHistoryWaiter: (() => void) | null = null;
+  const wakeHistory = () => {
+    const fn = wakeHistoryWaiter;
+    wakeHistoryWaiter = null;
+    fn?.();
+  };
+  const sleepHistory = (ms: number): Promise<void> => new Promise((resolve) => {
+    if (stopping || ms <= 0) { resolve(); return; }
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (wakeHistoryWaiter === finish) wakeHistoryWaiter = null;
+      resolve();
+    };
+    wakeHistoryWaiter = finish;
+    const timer = setTimeout(finish, Math.min(ms, 1000));
+  });
+
+  const MAX_INT32 = 2_147_483_647;
+  const additionalPoolStreams: readonly AdditionalPoolStream[] = ['v3_created', 'v2_created', 'v3_swap', 'v2_swap'];
+  const buildTailPrefetchRequests = async (): Promise<Omit<EnvioBatchPageRequest, 'fence'>[] | null> => {
+    const [incRows, poolRows] = await Promise.all([
+      db.select().from(envioSyncCursors).where(and(eq(envioSyncCursors.chainId, chainId), eq(envioSyncCursors.lane, 'tail'))),
+      db.select().from(poolSyncCursors).where(and(eq(poolSyncCursors.chainId, chainId), eq(poolSyncCursors.lane, 'tail'))),
+    ]);
+    const incByStream = new Map(incRows.map((row) => [row.stream, row]));
+    const poolByStream = new Map(poolRows.map((row) => [row.stream, row]));
+    const requests: Omit<EnvioBatchPageRequest, 'fence'>[] = [];
+    const cursorAfter = (row: { blockNumber: bigint; logIndex: number; rawId: string; processedWatermark: bigint | null }) =>
+      row.processedWatermark !== null && row.processedWatermark > row.blockNumber
+        ? { blockNumber: row.processedWatermark, logIndex: MAX_INT32, rawId: '' }
+        : { blockNumber: row.blockNumber, logIndex: row.logIndex, rawId: row.rawId };
+
+    for (const stream of STREAM_ORDER) {
+      const row = incByStream.get(stream);
+      if (!row || row.processedWatermark === null) return null;
+      requests.push({ key: stream, table: DEFAULT_STREAM_TABLES[stream], chainId, after: cursorAfter(row), limit });
+    }
+    for (const stream of ['initialize', 'swap'] as const) {
+      const row = poolByStream.get(stream);
+      if (!row || row.processedWatermark === null) return null;
+      requests.push({ key: `v4:${stream}`, table: poolTables[stream], chainId, after: cursorAfter(row), limit });
+    }
+    if (additionalPoolSourcesReady) {
+      for (const stream of additionalPoolStreams) {
+        const row = poolByStream.get(stream);
+        if (!row || row.processedWatermark === null) return null;
+        requests.push({ key: `add:${stream}`, table: DEFAULT_ADDITIONAL_POOL_TABLES[stream], chainId, after: cursorAfter(row), limit });
+      }
+    }
+    return requests;
+  };
+
+  // Decoupled fast realtime tail loop: polls _meta + all tail streams in ONE single HTTP round-trip on
+  // GraphQL (seeding shared pageCache for both tail & caught-up history), skips all work when processedBlock
   // has not moved, and NEVER stalls behind slower multi-million-block history backfill passes.
   const runTailLoop = async () => {
     let failureStreak = 0;
@@ -305,7 +370,15 @@ if (syncTarget === 'staging') {
       let hasTailBacklog: boolean;
       const leaveLane = await enterSyncLane();
       try {
-        const progress = await readEnvioProgress(envioPool, tables.v1.progressTable, chainId);
+        let progress: { processedBlock: bigint; headBlock: bigint };
+        if (isEnvioGraphqlClient(envioPool)) {
+          const prefetchReqs = await buildTailPrefetchRequests();
+          progress = prefetchReqs
+            ? await envioPool.pollProgressAndPrefetchPages(chainId, prefetchReqs)
+            : await readEnvioProgress(envioPool, tables.v1.progressTable, chainId);
+        } else {
+          progress = await readEnvioProgress(envioPool, tables.v1.progressTable, chainId);
+        }
         latestProgress = progress;
         if (lastTailBlock !== null && progress.processedBlock === lastTailBlock) {
           failureStreak = 0;
@@ -323,7 +396,11 @@ if (syncTarget === 'staging') {
         failureStreak = 0;
         hasTailBacklog = hasFullStreamPage(tail) || hasFullPoolPage(poolPages)
           || (additionalPoolPages !== null && hasFullPoolPage(additionalPoolPages));
-        if (!hasTailBacklog && !hasPendingRollback()) lastTailBlock = progress.processedBlock;
+        if (!hasTailBacklog && !hasPendingRollback()) {
+          lastTailBlock = progress.processedBlock;
+          // Wake history immediately so it consumes the freshly seeded shared pageCache with 0 extra WAN calls.
+          wakeHistory();
+        }
         const tailHadStreamProgress = hasStreamProgress(tail);
         if (tailHadStreamProgress) {
           metadataLoop?.trigger();
@@ -346,7 +423,9 @@ if (syncTarget === 'staging') {
         leaveLane();
       }
       if (stopping) break;
-      if (!hasTailBacklog && !hasPendingRollback()) await interruptibleSleep(tailIntervalMs);
+      if (!hasTailBacklog && !hasPendingRollback()) {
+        await interruptibleSleep(postCommitDelayMs > 0 ? postCommitDelayMs : tailIntervalMs);
+      }
     }
   };
 
@@ -388,7 +467,7 @@ if (syncTarget === 'staging') {
             lastIdleProgressAt = Date.now();
           }
           leaveLane();
-          await interruptibleSleep(tailIntervalMs);
+          await sleepHistory(tailIntervalMs);
           continue;
         }
         // Only probe additional V3/V2 tables until ready; never flip ready=true back to false on a transient error.
@@ -443,7 +522,7 @@ if (syncTarget === 'staging') {
         } catch (error) { console.error(`[${startedAt}] Envio periodic reorg repair failed:`, error); }
       }
       if (stopping) break;
-      if (!hasBacklogPage && !hasPendingRollback()) await interruptibleSleep(tailIntervalMs);
+      if (!hasBacklogPage && !hasPendingRollback()) await sleepHistory(tailIntervalMs);
     }
   };
 

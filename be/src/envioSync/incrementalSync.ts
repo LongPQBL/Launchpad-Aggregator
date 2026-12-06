@@ -499,7 +499,14 @@ function isBeforeHistoryStart(cursor: SyncCursor, lane: Lane, fence: bigint): bo
 }
 
 function effectiveStartAfter(cursor: SyncCursor, lane: Lane, fence: bigint): CursorPosition {
-  if (cursor.processedWatermark !== null) return cursor.position;
+  if (cursor.processedWatermark !== null) {
+    // When processedWatermark is strictly ahead of the last applied event's block, every block up to
+    // processedWatermark was already scanned with 0 new rows — start directly after processedWatermark
+    // so Envio avoids scanning millions of empty blocks and tail/history share identical cache keys.
+    return cursor.processedWatermark > cursor.position.blockNumber
+      ? { blockNumber: cursor.processedWatermark, logIndex: MAX_INT32, rawId: '' }
+      : cursor.position;
+  }
   if (lane === 'tail') {
     return { blockNumber: fence > TAIL_SEED_DEPTH ? fence - TAIL_SEED_DEPTH : 0n, logIndex: -1, rawId: '' };
   }
