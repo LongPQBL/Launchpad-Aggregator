@@ -39,7 +39,7 @@ const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 
 // Postgres integer ceiling: "at or after every log of the block".
 const MAX_LOG_INDEX = 2_147_483_647;
-const CACHE_TTL_MS = 60_000;
+const CACHE_TTL_MS = 15_000;
 // A feed that fails (stale, RPC error, malformed answer) is remembered briefly: without this, every request
 // that needs the price repeats the failing RPC pair, so one broken feed multiplies into an RPC storm.
 const FAILURE_TTL_MS = 15_000;

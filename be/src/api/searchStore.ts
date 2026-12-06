@@ -115,7 +115,10 @@ export function createSearchStore(pool: Pool, rpcClient?: RpcClientProvider): Se
           JOIN launches l ON l.chain_id = m.chain_id AND l.token_address = m.token_address
           LEFT JOIN launches c0 ON c0.chain_id = pc.chain_id AND c0.token_address = pc.currency0
           LEFT JOIN launches c1 ON c1.chain_id = pc.chain_id AND c1.token_address = pc.currency1
-          WHERE pc.verified = true AND ($8::boolean OR ${launchMatch} OR pc.pool_id = $6)
+          WHERE pc.verified = true
+            AND (pc.protocol = 'uniswap_v4' OR EXISTS (SELECT 1 FROM pool_source_audits a
+              WHERE a.chain_id = pc.chain_id AND a.protocol = pc.protocol AND a.status = 'complete'))
+            AND ($8::boolean OR ${launchMatch} OR pc.pool_id = $6)
             AND ($7::integer[] IS NULL OR pc.chain_id = ANY($7))
           ORDER BY pc.chain_id, pc.protocol, pc.pool_id, match_rank, l.launch_block DESC
           ) ranked ORDER BY match_rank, sort_block DESC, chain_id, protocol, pool_id LIMIT $2 OFFSET $9`,

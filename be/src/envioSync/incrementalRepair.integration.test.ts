@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { Pool } from 'pg';
 import { eq, and } from 'drizzle-orm';
 import { createDatabase } from '../db/client.js';
-import { envioSyncCursors, launches, venues, trades, sources, rawLogs } from '../db/schema.js';
+import { envioSyncCursors, fastLaneRows, launches, venues, trades, sources, rawLogs } from '../db/schema.js';
 import { getPonsFactorySources } from '../launchpads/pons/sourceRegistry.js';
 import { STREAMS, claimSyncCursor, advanceSyncCursor } from './incrementalCursor.js';
 import { applyEnvioPage } from './incrementalSync.js';
@@ -310,9 +310,14 @@ describe('repairEnvioWindow: rows newer than the fence', () => {
       quoteAssetAddress: weth, sourceEvent: 'CurveBuy', activityKind: 'user_trade',
       priceNumeratorRaw: null, priceDenominatorRaw: null, traderAddress: token,
     });
-    // fence = 1000: block 1200 is newer than anything Envio has processed (a fast-lane row); block 600 is inside the window.
-    await db.insert(trades).values([trade(1200n, 'd1'), trade(600n, 'd2')]);
-    // Neither has a row in Envio's fixture table.
+    // fence = 1000: block 1200 is a live fast-lane row (exempt), block 1201 is an Envio-written rollback row
+    // above fence (NOT in fast_lane_rows, MUST be cleaned up), and block 600 is stale inside the window.
+    await db.insert(trades).values([trade(1200n, 'd1'), trade(1201n, 'd3'), trade(600n, 'd2')]);
+    await db.insert(fastLaneRows).values({
+      chainId, txHash: `0x${'d1'.repeat(32)}`, logIndex: 1, blockNumber: 1200n,
+      stream: 'v2-curve', raw: { feeRaw: '0', taxRaw: '0' },
+    }).onConflictDoNothing();
+    // None has a row in Envio's fixture table.
     await repairEnvioWindow(envioPool, db, { chainId, fence, depth, tables });
 
     const remaining = await db.select().from(trades).where(and(eq(trades.chainId, chainId), eq(trades.tokenAddress, token)));

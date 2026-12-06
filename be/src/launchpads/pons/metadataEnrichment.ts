@@ -223,18 +223,17 @@ export async function enrichMetadataOnce(
       // right after a successful save, same as "verified metadata arrives" in the spec's near-
       // realtime design, even if some individual fields (e.g. decimals alone) are still pending.
       if (coreSaved) {
+        // Decimals may have just gone from unknown to known — reprice any previously-unpriced trades
+        // BEFORE requesting launch_stats refresh & notifying listeners so the very first stats
+        // recomputation sees the freshly repriced curve/swap trades instead of missing them.
+        const launch = await lookupLaunch(db, claim.chainId, claim.tokenAddress);
+        if (launch) await repriceNullPricedTrades(envioPool, db, launch);
         // Trigger immediate launch_stats recompute so decimals_unknown clears without waiting for TTL.
         await db.$client.query(
           'UPDATE launch_stats SET refresh_requested_at = now() WHERE chain_id = $1 AND token_address = $2',
           [claim.chainId, claim.tokenAddress],
         ).catch(() => {});
         await notifyChanged(db, [{ kind: 'launch.changed', chainId: claim.chainId, tokenAddress: claim.tokenAddress, refreshStats: true }]);
-        // Decimals may have just gone from unknown to known — any trade recorded for this launch
-        // while they were unknown has a permanently-null price unless repriced now (trades are
-        // insert-only; nothing else ever revisits them). A no-op when decimals are still pending or
-        // there's nothing to reprice (final review, Critical 2).
-        const launch = await lookupLaunch(db, claim.chainId, claim.tokenAddress);
-        if (launch) await repriceNullPricedTrades(envioPool, db, launch);
       }
       corePending = !coreSaved || [core.name, core.symbol, core.decimals, core.graduated, core.quoteAssetSymbol, core.quoteAssetDecimals]
         .some((outcome) => outcome.state === 'pending');

@@ -101,7 +101,9 @@ function resolveV2SyncPrice(syncMap: Map<string, V2SyncPoint[]>, raw: Record<str
   return matched ? v2SqrtPriceX96(matched.reserve0, matched.reserve1) : null;
 }
 
-async function applyCreated(tx: DbOrTx, chainId: number, raw: Record<string, unknown>, source: AdditionalPoolProtocol): Promise<void> {
+async function applyCreated(
+  tx: DbOrTx, chainId: number, raw: Record<string, unknown>, source: AdditionalPoolProtocol, changes?: ChangeNotification[],
+): Promise<void> {
   const candidate = { chainId, factoryAddress: String(raw.factoryAddress), token0: String(raw.token0),
     token1: String(raw.token1), poolAddress: raw.poolAddress === undefined ? undefined : String(raw.poolAddress),
     pairAddress: raw.pairAddress === undefined ? undefined : String(raw.pairAddress),
@@ -111,15 +113,31 @@ async function applyCreated(tx: DbOrTx, chainId: number, raw: Record<string, unk
     txHash: String(raw.txHash), logIndex: Number(raw.logIndex) };
   const verified = source === 'uniswap_v3' ? verifyV3PoolCreated(candidate) : verifyV2PairCreated(candidate);
   if (!verified) throw new Error(`Invalid ${source} factory event ${String(raw.id)}`);
-  await tx.insert(poolCatalog).values({ ...verified, coverageStatus: 'incomplete' }).onConflictDoUpdate({
+  const rows = await tx.insert(poolCatalog).values({ ...verified, coverageStatus: 'incomplete' }).onConflictDoUpdate({
     target: [poolCatalog.chainId, poolCatalog.protocol, poolCatalog.poolId],
-    set: { blockNumber: verified.blockNumber, blockHash: verified.blockHash, txHash: verified.txHash,
-      logIndex: verified.logIndex, coverageStatus: 'incomplete' },
+    set: {
+      blockNumber: verified.blockNumber,
+      blockHash: verified.blockHash,
+      txHash: verified.txHash,
+      logIndex: verified.logIndex,
+      coverageStatus: sql`CASE WHEN ${poolCatalog.blockHash} IS DISTINCT FROM ${verified.blockHash}
+        OR ${poolCatalog.blockNumber} IS DISTINCT FROM ${verified.blockNumber}
+        OR ${poolCatalog.txHash} IS DISTINCT FROM ${verified.txHash}
+        OR ${poolCatalog.logIndex} IS DISTINCT FROM ${verified.logIndex}
+        THEN 'incomplete' ELSE ${poolCatalog.coverageStatus} END`,
+    },
     setWhere: lte(poolCatalog.blockNumber, verified.blockNumber),
-  });
+  }).returning({ inserted: sql<boolean>`xmax = 0` });
   await tx.insert(poolMembers).values([verified.currency0, verified.currency1].map((tokenAddress) => ({
     chainId, protocol: source, poolId: verified.poolId, tokenAddress,
   }))).onConflictDoNothing();
+  if (rows[0]?.inserted === true && changes) {
+    const rawTs = raw.timestamp !== undefined && raw.timestamp !== null ? Number(raw.timestamp) : undefined;
+    changes.push({
+      kind: 'pool.changed', chainId, poolId: verified.poolId, poolTokens: [verified.currency0, verified.currency1],
+      ...(rawTs !== undefined && Number.isSafeInteger(rawTs) && rawTs > 0 ? { blockTimestamp: rawTs } : {}),
+    });
+  }
 }
 
 async function applySwapBatch(
@@ -407,8 +425,9 @@ export async function syncV3V2PoolPage(envioPool: EnvioReadSource, appDb: Databa
   // Only the tail lane announces swaps (see syncV4Pools).
   const changes: ChangeNotification[] = [];
   await appDb.transaction(async (tx) => {
+    const tailChanges = input.lane === 'tail' ? changes : undefined;
     if (input.stream.endsWith('created')) {
-      for (const raw of page.rows) { await applyCreated(tx, input.chainId, raw, source); applied += 1; }
+      for (const raw of page.rows) { await applyCreated(tx, input.chainId, raw, source, tailChanges); applied += 1; }
       if (prefetchedPending) {
         for (let i = 0; i < prefetchedPending.missingIds.length; i += BULK_CHUNK) {
           await tx.delete(poolPendingSwaps).where(and(
@@ -431,7 +450,7 @@ export async function syncV3V2PoolPage(envioPool: EnvioReadSource, appDb: Databa
         }
       }
     } else {
-      for (const raw of onDemandCreated) await applyCreated(tx, input.chainId, raw, source);
+      for (const raw of onDemandCreated) await applyCreated(tx, input.chainId, raw, source, tailChanges);
       const outcome = await applySwapBatch(
         envioPool,
         tx,
@@ -439,7 +458,7 @@ export async function syncV3V2PoolPage(envioPool: EnvioReadSource, appDb: Databa
         page.rows,
         source,
         tables,
-        input.lane === 'tail' ? changes : undefined,
+        tailChanges,
         prefetchedV2SyncMap,
       );
       applied += outcome.applied;
@@ -511,14 +530,21 @@ export async function repairV3V2PoolWindow(envioPool: EnvioReadSource, appDb: Da
         eq(poolCatalog.poolId, row.poolId)));
       removedPools += 1;
     }
+    const rewindWatermark = start > 0n ? start - 1n : 0n;
     for (const stream of [`${prefix}_created`, `${prefix}_swap`] as AdditionalPoolStream[]) {
       for (const lane of ['tail', 'history'] as const) {
         const cursor = await claimCursor(tx, { chainId: input.chainId, stream, lane });
         const stale = stream.endsWith('created') ? removedPools > 0 : removedPools > 0 || removedSwaps > 0;
-        if ((stale || cursor.blockNumber > input.fence || (cursor.processedWatermark ?? 0n) > input.fence)
-          && cursor.blockNumber > start) await tx.update(poolSyncCursors).set({ blockNumber: start, logIndex: -1,
-            rawId: '', processedWatermark: start }).where(and(eq(poolSyncCursors.chainId, input.chainId),
-            eq(poolSyncCursors.stream, stream), eq(poolSyncCursors.lane, lane)));
+        const pastStart = cursor.blockNumber > start || (cursor.processedWatermark ?? 0n) > rewindWatermark;
+        if ((stale || cursor.blockNumber > input.fence || (cursor.processedWatermark ?? 0n) > input.fence) && pastStart) {
+          await tx.update(poolSyncCursors).set({
+            blockNumber: start, logIndex: -1, rawId: '', processedWatermark: rewindWatermark,
+          }).where(and(
+            eq(poolSyncCursors.chainId, input.chainId),
+            eq(poolSyncCursors.stream, stream),
+            eq(poolSyncCursors.lane, lane),
+          ));
+        }
       }
     }
   });

@@ -5,7 +5,14 @@ import { envioSyncCursors } from '../db/schema.js';
 export const STREAMS = [
   'v1-launch', 'v1-swap', 'v2-launch', 'v2-curve', 'v2-buyback', 'v2-lifecycle', 'v4-initialize', 'v4-swap',
 ] as const;
-export type Stream = typeof STREAMS[number];
+export const ALL_STREAMS = [
+  'v1-launch', 'v1-swap', 'v2-launch', 'v2-curve', 'v2-buyback', 'v2-lifecycle', 'v3-launch', 'v4-initialize', 'v4-swap',
+] as const;
+export type Stream = typeof ALL_STREAMS[number];
+
+export function streamsFor(includeV3 = false): readonly Stream[] {
+  return includeV3 ? ALL_STREAMS : STREAMS;
+}
 
 export const LANES = ['tail', 'history'] as const;
 export type Lane = typeof LANES[number];

@@ -20,6 +20,8 @@ const ENTITY_FIELDS: Readonly<Record<string, string>> = {
   RawLaunch: 'id chainId tokenAddress deployerAddress pairTokenAddress poolAddress factoryAddress blockNumber blockHash txHash logIndex',
   RawSwap: 'id chainId poolAddress txFrom amount0 amount1 sqrtPriceX96 blockNumber blockHash txHash logIndex timestamp',
   RawLaunchV2: 'id chainId tokenAddress curveAddress deployerAddress pairTokenAddress blockNumber blockHash txHash logIndex',
+  RawLaunchV3: 'id chainId tokenAddress deployerAddress pairTokenAddress factoryAddress hookAddress launchConfigId positionId startTick blockNumber blockHash txHash logIndex',
+  RawV3PoolRegistered: 'id chainId poolId tokenAddress quoteTokenAddress creatorAddress hookAddress blockNumber blockHash txHash logIndex',
   RawCurveTrade: 'id chainId curveAddress side tokenAmountRaw quoteAmountRaw feeRaw taxRaw txFrom blockNumber blockHash txHash logIndex timestamp',
   RawCurveBuyback: 'id chainId curveAddress quoteSpentRaw tokensLockedRaw txFrom blockNumber blockHash txHash logIndex timestamp',
   RawLifecycleTransition: 'id chainId tokenAddress phase kind blockNumber blockHash txHash logIndex',
@@ -376,6 +378,18 @@ export class EnvioGraphqlClient {
     try {
       await this.execute<{ RawV3PoolCreated: { id: string }[]; RawV2PairCreated: { id: string }[]; RawV2Sync: { id: string }[] }>(
         'query AdditionalPoolProbe { RawV3PoolCreated(limit: 1) { id } RawV2PairCreated(limit: 1) { id } RawV2Sync(limit: 1) { id } }',
+      );
+      return true;
+    } catch (error) {
+      if (isMissingSchemaFieldError(error)) return false;
+      throw error;
+    }
+  }
+
+  async checkPonsV3TablesReady(): Promise<boolean> {
+    try {
+      await this.execute<{ RawLaunchV3: { id: string }[] }>(
+        'query PonsV3Probe { RawLaunchV3(limit: 1) { id } }',
       );
       return true;
     } catch (error) {

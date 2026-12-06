@@ -45,8 +45,12 @@ export interface LaunchpadAdapterConfig {
   lifecycleSources: readonly LifecycleSourceMapping[];
   /** Optional prefix used for per-pool dynamic V4 venue source IDs (e.g. `'pons-v2-v4:'`). */
   v4SourceIdPrefix?: string;
+  /** Optional additional per-pool dynamic V4 venue source ID prefixes (e.g. `'pons-v3-v4:'`). */
+  additionalV4SourceIdPrefixes?: readonly string[];
   /** Optional canonical V4 hook contract per chain for launches graduating to Uniswap V4. */
   v4HooksByChain?: Readonly<Record<number, Address>>;
+  /** Optional per-version V4 hook overrides per chain (e.g. Pons V3 instant-launch meme hook). */
+  v4HooksByChainAndVersion?: Readonly<Record<number, Readonly<Record<string, Address>>>>;
   /** Optional Envio contract-name patterns validated by `sourceRegistryCheck.ts`. */
   envioContractPatterns: readonly RegExp[];
 }
@@ -70,8 +74,15 @@ export const ponsLaunchpadConfig: LaunchpadAdapterConfig = {
     { chainId: 4663, platform: 'pons', protocolVersion: 'v2', sourceId: 'pons-v2-lifecycle' },
   ],
   v4SourceIdPrefix: 'pons-v2-v4:',
+  additionalV4SourceIdPrefixes: ['pons-v3-v4:'],
   v4HooksByChain: {
     4663: '0xe5e702641ea86f4ae6cc3cdaed2b886f976be044',
+  },
+  v4HooksByChainAndVersion: {
+    4663: {
+      v2: '0xe5e702641ea86f4ae6cc3cdaed2b886f976be044',
+      v3: '0xb496109611aafb4f4b3792fff19f7bc80e5d65cc',
+    },
   },
   envioContractPatterns: [/^PonsV\w+Factory$/],
 };
@@ -157,13 +168,33 @@ export function getLifecycleSourceMappings(): readonly LifecycleSourceMapping[] 
 }
 
 export function getV4SourceIdPrefixes(): readonly string[] {
-  return LAUNCHPAD_REGISTRY
-    .map((entry) => entry.v4SourceIdPrefix)
-    .filter((prefix): prefix is string => typeof prefix === 'string' && prefix.length > 0);
+  return LAUNCHPAD_REGISTRY.flatMap((entry) => [
+    ...(entry.v4SourceIdPrefix ? [entry.v4SourceIdPrefix] : []),
+    ...(entry.additionalV4SourceIdPrefixes ?? []),
+  ]);
 }
 
-export function getLaunchpadV4Hook(platform: string, chainId: number): Address | undefined {
-  return getLaunchpadConfig(platform)?.v4HooksByChain?.[chainId];
+export function getLaunchpadV4Hook(platform: string, chainId: number, protocolVersion?: string): Address | undefined {
+  const config = getLaunchpadConfig(platform);
+  if (!config) return undefined;
+  if (protocolVersion) {
+    const versioned = config.v4HooksByChainAndVersion?.[chainId]?.[protocolVersion.toLowerCase()];
+    if (versioned) return versioned;
+  }
+  return config.v4HooksByChain?.[chainId];
+}
+
+export function getLaunchpadV4Hooks(platform: string, chainId: number): readonly Address[] {
+  const config = getLaunchpadConfig(platform);
+  if (!config) return [];
+  const hooks = new Set<Address>();
+  const primary = config.v4HooksByChain?.[chainId];
+  if (primary) hooks.add(primary.toLowerCase() as Address);
+  const byVersion = config.v4HooksByChainAndVersion?.[chainId];
+  if (byVersion) {
+    for (const hook of Object.values(byVersion)) hooks.add(hook.toLowerCase() as Address);
+  }
+  return [...hooks];
 }
 
 /** Resolves which launchpad owns a static or dynamic `sources.id` row. */
@@ -172,6 +203,7 @@ export function getLaunchpadSourcePlatform(sourceId: string): LaunchpadPlatform 
     if (entry.factories.some((source) => source.id === sourceId)) return entry.platform;
     if (entry.auxiliarySources.some((aux) => aux.id === sourceId)) return entry.platform;
     if (entry.v4SourceIdPrefix && sourceId.startsWith(entry.v4SourceIdPrefix)) return entry.platform;
+    if (entry.additionalV4SourceIdPrefixes?.some((prefix) => sourceId.startsWith(prefix))) return entry.platform;
   }
   return undefined;
 }

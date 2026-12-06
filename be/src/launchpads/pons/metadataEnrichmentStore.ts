@@ -64,7 +64,7 @@ export async function claimDueMetadataLaunches(db: Database, now: Date, limit: n
     // Existing row leases also mark a pass that is still making RPC calls. The budget-row lock
     // serializes this check with new claims across Envio processes, without a session DB lock.
     const activePass = await client.query(`SELECT 1 FROM launches
-      WHERE chain_id = 4663 AND platform = 'pons' AND protocol_version IN ('v1', 'v2')
+      WHERE chain_id = 4663 AND platform = 'pons' AND protocol_version IN ('v1', 'v2', 'v3')
         AND metadata_lease_until > $1 LIMIT 1`, [now]);
     if (activePass.rowCount) {
       await client.query('COMMIT');
@@ -85,7 +85,7 @@ export async function claimDueMetadataLaunches(db: Database, now: Date, limit: n
              FROM launch_volume24h_usd WHERE chain_id = 4663 AND rank_order <= 1 ORDER BY rank_order ASC, volume_usd DESC NULLS LAST LIMIT 1000) v
            JOIN launches l ON l.chain_id = v.chain_id AND l.token_address = v.token_address`
     : 'launches l'}
-        WHERE l.chain_id = 4663 AND l.platform = 'pons' AND l.protocol_version IN ('v1', 'v2')
+        WHERE l.chain_id = 4663 AND l.platform = 'pons' AND l.protocol_version IN ('v1', 'v2', 'v3')
           AND (
             (l.core_metadata_read_state = 'pending' AND (l.core_metadata_retry_at IS NULL OR l.core_metadata_retry_at <= $1))
             OR (

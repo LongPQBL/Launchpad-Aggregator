@@ -1,6 +1,6 @@
 import type { Pool } from 'pg';
 import { launchCoverageSql } from '../coverage/launchCoverageSql.js';
-import { decodeMetricCursor, encodeMetricCursor, type LaunchSort, type SortDirection } from './metricCursor.js';
+import { decodeMetricCursor, encodeMetricCursor, MAX_METRIC_OFFSET, type LaunchSort, type SortDirection } from './metricCursor.js';
 
 export interface MetricRankingInput {
   sort: LaunchSort;
@@ -17,15 +17,9 @@ export interface MetricRankingInput {
   perChainHead?: boolean;
 }
 
-const SORT_VALUES: Record<LaunchSort, string> = {
-  recent: 'base.block_number::numeric',
-  volume24hUsd: 'base.volume_usd',
-  // A launch without cached stats sorts as NULL whatever its coverage is, so the (expensive) coverage check runs only for launches that have stats.
-  fdvUsd: "CASE WHEN base.cached_stats IS NULL THEN NULL WHEN base.launch_coverage_complete THEN (base.cached_stats->>'fdvUsd')::numeric END",
-  tvlUsd: "(base.cached_stats->>'tvlUsd')::numeric",
-  change1h: "CASE WHEN base.cached_stats IS NULL THEN NULL WHEN base.launch_coverage_complete THEN (base.cached_stats->>'change1h')::numeric END",
-  change1d: "CASE WHEN base.cached_stats IS NULL THEN NULL WHEN base.launch_coverage_complete THEN (base.cached_stats->>'change1d')::numeric END",
-};
+function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
 
 export async function readMetricRankingPage(pool: Pool, input: MetricRankingInput): Promise<{ rows: Record<string, unknown>[]; nextCursor: string | null }> {
   const offset = input.cursor ? decodeMetricCursor(input.cursor, input.sort, input.direction).offset : 0;
@@ -39,7 +33,7 @@ export async function readMetricRankingPage(pool: Pool, input: MetricRankingInpu
   const statSort = input.sort === 'fdvUsd' || input.sort === 'tvlUsd' || input.sort === 'change1h' || input.sort === 'change1d';
   const volumeJoinSql = statSort ? '' : 'LEFT JOIN launch_volume24h_usd vr ON vr.chain_id = l.chain_id AND vr.token_address = l.token_address';
   const params: unknown[] = [input.chainId === undefined ? null : [input.chainId].flat(), input.platform === undefined ? null : [input.platform].flat(),
-    input.status ?? null, input.search ?? null, input.since, input.limit + 1, offset,
+    input.status ?? null, input.search ? escapeLike(input.search) : null, input.since, input.limit + 1, offset,
     ...(statSort ? [input.limit + 1 + offset] : [])];
   const coverageExpr = input.perChainHead ? launchCoverageSql('per_chain') : launchCoverageSql(params.push(input.headBlock?.toString() ?? null));
   const inWindowSql = process.env.API_ONLY_IN_WINDOW_ENTITIES === 'true'
@@ -53,7 +47,7 @@ export async function readMetricRankingPage(pool: Pool, input: MetricRankingInpu
         ${inWindowSql}
         AND l.name IS NOT NULL AND l.symbol IS NOT NULL
         AND ($3::text IS NULL OR l.lifecycle_status = $3)
-        AND ($4::text IS NULL OR l.name ILIKE '%' || $4 || '%' OR l.symbol ILIKE '%' || $4 || '%')`;
+        AND ($4::text IS NULL OR l.name ILIKE '%' || $4 || '%' ESCAPE '\\' OR l.symbol ILIKE '%' || $4 || '%' ESCAPE '\\')`;
   const officialVolumeRaw = `(SELECT COALESCE(sum(t.quote_amount_raw), 0)::text FROM trades t
          WHERE t.chain_id = l.chain_id AND t.token_address = l.token_address AND t.timestamp >= $5
            AND t.venue_id IN (SELECT v.id FROM venues v WHERE v.chain_id = l.chain_id AND v.token_address = l.token_address AND v.official = true)) AS official_volume_raw`;
@@ -87,19 +81,28 @@ export async function readMetricRankingPage(pool: Pool, input: MetricRankingInpu
       LEFT JOIN launch_volume24h_usd vr ON vr.chain_id = l.chain_id AND vr.token_address = l.token_address
       ORDER BY ${rankValue('page')} ${sqlDirection} NULLS LAST, page.block_number DESC, page.tx_hash DESC, page.log_index DESC`, params);
   } else {
+    const pageOrderExpr = input.sort === 'volume24hUsd' ? 'vr.volume_usd' : 'l.launch_block::numeric';
+    const outerOrderExpr = input.sort === 'volume24hUsd' ? 'page.volume_usd' : 'page.block_number::numeric';
     result = await pool.query(`
-      WITH base AS (SELECT l.*, l.launch_block AS block_number, l.launch_tx_hash AS tx_hash, l.launch_log_index AS log_index,
-          st.stats AS cached_stats, vr.volume_usd, vr.rank_category, vr.window_end,
-          ${officialVolumeRaw},
-          ${coverageExpr} AS launch_coverage_complete
-        FROM launches l ${filters})
-      SELECT base.* FROM base
-      ORDER BY ${SORT_VALUES[input.sort]} ${sqlDirection} NULLS LAST,
-        base.block_number DESC, base.tx_hash DESC, base.log_index DESC
-      LIMIT $6 OFFSET $7`, params);
+      WITH page AS (
+        SELECT l.chain_id, l.token_address, l.launch_block AS block_number, l.launch_tx_hash AS tx_hash, l.launch_log_index AS log_index,
+          st.stats AS cached_stats, vr.volume_usd, vr.rank_category, vr.window_end
+        FROM launches l ${filters}
+        ORDER BY ${pageOrderExpr} ${sqlDirection} NULLS LAST,
+          l.launch_block DESC, l.launch_tx_hash DESC, l.launch_log_index DESC
+        LIMIT $6 OFFSET $7
+      )
+      SELECT l.*, l.launch_block AS block_number, l.launch_tx_hash AS tx_hash, l.launch_log_index AS log_index,
+        page.cached_stats, page.volume_usd, page.rank_category, page.window_end,
+        ${officialVolumeRaw},
+        ${coverageExpr} AS launch_coverage_complete
+      FROM page JOIN launches l ON l.chain_id = page.chain_id AND l.token_address = page.token_address
+      ORDER BY ${outerOrderExpr} ${sqlDirection} NULLS LAST,
+        page.block_number DESC, page.tx_hash DESC, page.log_index DESC`, params);
   }
   const rows = result.rows.slice(0, input.limit) as Record<string, unknown>[];
-  const nextCursor = result.rows.length > input.limit
-    ? encodeMetricCursor({ version: 1, sort: input.sort, direction: input.direction, offset: offset + input.limit }) : null;
+  const nextOffset = offset + input.limit;
+  const nextCursor = result.rows.length > input.limit && nextOffset <= MAX_METRIC_OFFSET
+    ? encodeMetricCursor({ version: 1, sort: input.sort, direction: input.direction, offset: nextOffset }) : null;
   return { rows, nextCursor };
 }

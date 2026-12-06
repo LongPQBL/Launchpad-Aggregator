@@ -43,6 +43,10 @@ function normalizeDecimal(value: unknown): string | null {
   return text.includes('.') ? text.replace(/\.?0+$/, '') : text;
 }
 
+function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
 export async function readVolumeRankingPage(pool: Pool, input: VolumeRankPageInput): Promise<VolumeRankPage> {
   const cursor = input.cursor;
   // The ORDER BY spells out NULLS LAST on every column so it is exactly launch_volume24h_usd_rank_idx's order: without it the planner read and joined all
@@ -50,7 +54,7 @@ export async function readVolumeRankingPage(pool: Pool, input: VolumeRankPageInp
   // The row-comparison predicate walks the same order as ORDER BY: positive volume descending, then
   // known zero, then null (rank_order 2, which has no volume and orders by recency alone).
   const coverageExpr = input.perChainHead ? launchCoverageSql('per_chain') : launchCoverageSql(12);
-  const params: unknown[] = [input.chainId === undefined ? null : [input.chainId].flat(), input.platform === undefined ? null : [input.platform].flat(), input.status ?? null, input.search ?? null,
+  const params: unknown[] = [input.chainId === undefined ? null : [input.chainId].flat(), input.platform === undefined ? null : [input.platform].flat(), input.status ?? null, input.search ? escapeLike(input.search) : null,
     cursor !== null, cursor?.rankOrder ?? 0, cursor?.volumeUsd ?? null, cursor?.launchBlock ?? null,
     cursor?.launchTxHash ?? null, cursor?.launchLogIndex ?? null, input.limit + 1,
     ...(input.perChainHead ? [] : [input.headBlock?.toString() ?? null])];
@@ -71,7 +75,7 @@ export async function readVolumeRankingPage(pool: Pool, input: VolumeRankPageInp
       ${inWindowSql}
       AND l.name IS NOT NULL AND l.symbol IS NOT NULL
       AND ($3::text IS NULL OR l.lifecycle_status = $3)
-      AND ($4::text IS NULL OR l.name ILIKE '%' || $4 || '%' OR l.symbol ILIKE '%' || $4 || '%')
+      AND ($4::text IS NULL OR l.name ILIKE '%' || $4 || '%' ESCAPE '\\' OR l.symbol ILIKE '%' || $4 || '%' ESCAPE '\\')
       AND ($5::boolean = false OR (
         s.rank_order > $6::smallint OR (s.rank_order = $6::smallint AND (
           CASE WHEN $6::smallint = 2

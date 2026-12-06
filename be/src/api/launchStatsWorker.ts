@@ -19,7 +19,7 @@ export async function refreshLaunchStatsOnce(pool: Pool, rpcClient: RpcClientPro
   const idleBefore = new Date(now.getTime() - LAUNCH_STATS_IDLE_MAX_AGE_SECONDS * 1000);
   const tradedSince = `EXISTS (SELECT 1 FROM trades t WHERE t.chain_id = l.chain_id AND t.token_address = l.token_address
     AND t.timestamp > extract(epoch FROM s.computed_at)::bigint)`;
-  const columns = `l.*, s.computed_at AS stats_computed_at, ${launchCoverageSql(1)} AS launch_coverage_complete`;
+  const columns = `l.*, s.computed_at AS stats_computed_at, s.refresh_requested_at AS stats_refresh_requested_at, ${launchCoverageSql(1)} AS launch_coverage_complete`;
   // Only launches whose coverage is complete are picked: computeStats refuses the rest, and while the venue trade source trails the safe head (the
   // lane is down, Envio is behind) the newest launches stay incomplete, so picking them anyway refilled the "never computed" quota with the same
   // rows on every pass and no older launch ever got its turn ("refreshed 0" for hours, 170 launches without stats).
@@ -71,7 +71,8 @@ export async function refreshLaunchStatsOnce(pool: Pool, rpcClient: RpcClientPro
       const startedAt = new Date();
       const rowChainId = Number(row.chain_id);
       const client = resolveChainClient(rpcClient, rowChainId);
-      const stats = await computeStats(pool, client, row, row.launch_coverage_complete as boolean);
+      const freshTvl = row.stats_refresh_requested_at !== null && row.stats_refresh_requested_at !== undefined;
+      const stats = await computeStats(pool, client, row, row.launch_coverage_complete as boolean, { freshTvl });
       await writeLaunchStats(pool, rowChainId, String(row.token_address), stats, new Date(), startedAt);
       refreshed += 1;
     }
@@ -94,7 +95,7 @@ export async function recomputeLaunchStats(pool: Pool, rpcClient: RpcClientProvi
   if (!row) return false;
   if (!row.launch_coverage_complete) return true;
   const client = resolveChainClient(rpcClient, chainId);
-  const stats = await computeStats(pool, client, row, row.launch_coverage_complete as boolean);
+  const stats = await computeStats(pool, client, row, row.launch_coverage_complete as boolean, { freshTvl: true });
   await writeLaunchStats(pool, chainId, String(row.token_address), stats, now, startedAt);
   return true;
 }

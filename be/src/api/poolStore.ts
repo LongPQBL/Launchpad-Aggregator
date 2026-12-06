@@ -28,8 +28,10 @@ export interface PoolSummary extends PoolStats {
 // A static fee of 10% or more (fee is in hundredths of a basis point). 0x800000 and above is the dynamic-fee flag, not a rate.
 export const HIGH_FEE_PIPS = 100_000;
 export const DYNAMIC_FEE_FLAG = 0x800000;
+export type PoolListSort = 'tvlUsd' | 'recent';
 export interface PoolListQuery { limit: number; cursor?: string; chainId?: number; tokenAddress?: string;
   protocol?: PoolKey['protocol']; excludeOfficial?: boolean;
+  sort?: PoolListSort;
   /** Leave out pools whose static fee is 10% or more (see HIGH_FEE_PIPS): thousands of these are created a day. A dynamic-fee flag is not a rate and is never hidden. */
   hideHighFee?: boolean }
 export interface PoolPage { items: PoolSummary[]; nextCursor: string | null; supportedProtocols: readonly string[] }
@@ -74,6 +76,25 @@ const MAX_PG_BIGINT = 9_223_372_036_854_775_807n;
 const MAX_PG_INT = 2_147_483_647;
 const MAX_BLOCK_TIME_CACHE_ENTRIES = 2_000;
 
+function decodeRecentCursor(value: string): { block: bigint; log: number; chain: number; protocol: string; poolId: string } {
+  try {
+    const raw: unknown = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+    if (!Array.isArray(raw) || raw.length !== 6 || raw[0] !== 'recent'
+      || typeof raw[1] !== 'string' || !/^\d+$/.test(raw[1])
+      || !Number.isSafeInteger(raw[2]) || raw[2] < 0 || raw[2] > MAX_PG_INT
+      || !Number.isSafeInteger(raw[3]) || raw[3] < 1 || raw[3] > MAX_PG_INT
+      || !['uniswap_v4', 'uniswap_v3', 'uniswap_v2'].includes(raw[4])
+      || typeof raw[5] !== 'string' || !(raw[4] === 'uniswap_v4'
+        ? /^0x[0-9a-f]{64}$/.test(raw[5]) : /^0x[0-9a-f]{40}$/.test(raw[5]))) throw new Error('bad');
+    const block = BigInt(raw[1]);
+    if (block > MAX_PG_BIGINT) throw new Error('bad');
+    return { block, log: raw[2] as number, chain: raw[3] as number, protocol: raw[4], poolId: raw[5] };
+  } catch { throw new Error('Invalid pool cursor'); }
+}
+function encodeRecentCursor(row: Row): string {
+  return Buffer.from(JSON.stringify(['recent', String(row.block_number), Number(row.log_index), Number(row.chain_id),
+    row.protocol, row.pool_id])).toString('base64url');
+}
 function decodeCursor(value: string): { tvl: string; block: bigint; log: number; chain: number; protocol: string; poolId: string } {
   try {
     const raw: unknown = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
@@ -123,10 +144,11 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
     const client = clientFor(arg.chainId);
     if (!client?.getBlockNumber) return Promise.resolve(null);
     return readPoolLiquidityAnswer(pool, client as never, arg);
-  }, 60_000);
+  }, 60_000, Date.now, { shouldCache: (v) => v !== null });
   const emptyMetadata: TokenMetadata = { symbol: null, name: null, logoUri: null };
   // A token launched on a launchpad carries its own name, symbol and logo in `launches`; the asset directory only knows quote assets.
-  // Only a found logo is kept (a launch's logo can still arrive from the metadata enrichment).
+  // Only a found logo is kept (a launch's logo can still arrive from the metadata enrichment). Bounded to prevent unbounded heap growth.
+  const MAX_LAUNCHED_METADATA_ENTRIES = 5_000;
   const launchedMetadata = new Map<string, TokenMetadata>();
   async function launchedTokenMetadata(chainId: number, address: string): Promise<TokenMetadata | null> {
     const key = `${chainId}:${address.toLowerCase()}`;
@@ -135,7 +157,13 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
     const found = (await pool.query('SELECT name, symbol, logo_uri FROM launches WHERE chain_id = $1 AND token_address = $2', [chainId, address.toLowerCase()])).rows[0];
     if (!found) return null;
     const metadata = { name: found.name ?? null, symbol: found.symbol ?? null, logoUri: found.logo_uri ?? null };
-    if (metadata.logoUri !== null) launchedMetadata.set(key, metadata);
+    if (metadata.logoUri !== null) {
+      if (launchedMetadata.size >= MAX_LAUNCHED_METADATA_ENTRIES) {
+        const oldest = launchedMetadata.keys().next().value;
+        if (oldest !== undefined) launchedMetadata.delete(oldest);
+      }
+      launchedMetadata.set(key, metadata);
+    }
     return metadata;
   }
   async function currencyMetadata(chainId: number, address: string): Promise<TokenMetadata> {
@@ -217,6 +245,7 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
     : null;
   // Per-pool statistics cost about seven queries plus RPC reads each (a list of 50 pools: ~2.5 s), and a list or a live refresh asks for the same pools
   // again and again: fresh for 10 s, then served at once for up to 5 minutes while one background refresh recomputes them.
+  const MAX_LAST_GOOD_TVL_ENTRIES = 5_000;
   const lastGoodPoolTvl = new Map<string, { tvlUsd: string; computedAt: number }>();
   const poolStatsMemo = swrMemo(async (_key: string, arg: { key: PoolKey; displayedToken: string; createdTimestamp: number | null }) => {
     const remembered = lastGoodPoolTvl.get(_key);
@@ -225,7 +254,13 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
     const stats = await readPoolStats(pool, arg.key, arg.displayedToken, Math.floor(Date.now() / 1000), {
       rpcClient: clientFor(arg.key.chainId), createdTimestamp: arg.createdTimestamp, previousTvlUsd, onPreviousTvlUsed: () => { previousTvlUsed = true; },
     });
-    if (stats.tvlUsd !== null && !previousTvlUsed) lastGoodPoolTvl.set(_key, { tvlUsd: stats.tvlUsd, computedAt: Date.now() });
+    if (stats.tvlUsd !== null && !previousTvlUsed) {
+      if (lastGoodPoolTvl.size >= MAX_LAST_GOOD_TVL_ENTRIES && !lastGoodPoolTvl.has(_key)) {
+        const oldest = lastGoodPoolTvl.keys().next().value;
+        if (oldest !== undefined) lastGoodPoolTvl.delete(oldest);
+      }
+      lastGoodPoolTvl.set(_key, { tvlUsd: stats.tvlUsd, computedAt: Date.now() });
+    }
     if (remembered && Date.now() - remembered.computedAt > 300_000) lastGoodPoolTvl.delete(_key);
     return stats;
   }, 10_000, 300_000);
@@ -302,13 +337,27 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
       if (!Number.isSafeInteger(query.limit) || query.limit < 1 || query.limit > 100) throw new Error('Invalid pool limit');
       const supported = await supportedProtocols(query.chainId);
       if (query.protocol && !supported.includes(query.protocol)) throw new Error('Unsupported pool protocol');
-      const cursor = query.cursor ? decodeCursor(query.cursor) : null;
+      const sort: PoolListSort = query.sort ?? 'tvlUsd';
       const args: unknown[] = [query.chainId ?? null, query.tokenAddress ?? null, query.protocol ?? null];
-      if (cursor) args.push(cursor.tvl, cursor.block.toString(), cursor.log, cursor.chain, cursor.protocol, cursor.poolId);
+      let cursorWhere = '';
+      if (query.cursor) {
+        if (sort === 'recent') {
+          const cursor = decodeRecentCursor(query.cursor);
+          args.push(cursor.block.toString(), cursor.log, cursor.chain, cursor.protocol, cursor.poolId);
+          cursorWhere = 'AND (p.block_number,p.log_index,p.chain_id,p.protocol,p.pool_id) < ($4::bigint,$5::integer,$6::integer,$7::text,$8::text)';
+        } else {
+          const cursor = decodeCursor(query.cursor);
+          args.push(cursor.tvl, cursor.block.toString(), cursor.log, cursor.chain, cursor.protocol, cursor.poolId);
+          cursorWhere = 'AND (COALESCE(latest_tvl.tvl_usd::numeric, -1),p.block_number,p.log_index,p.chain_id,p.protocol,p.pool_id) < ($4::numeric,$5::bigint,$6::integer,$7::integer,$8::text,$9::text)';
+        }
+      }
       args.push(query.limit + 1);
       const inWindow = onlyInWindowEntities();
       const inWindowJoinSql = inWindow ? 'LEFT JOIN envio_chain_progress ecp ON ecp.chain_id=p.chain_id' : '';
       const inWindowWhereSql = inWindow ? 'AND p.block_number >= COALESCE(ecp.indexed_from_block, 0)' : '';
+      const orderBy = sort === 'recent'
+        ? 'ORDER BY p.block_number DESC,p.log_index DESC,p.chain_id DESC,p.protocol DESC,p.pool_id DESC'
+        : 'ORDER BY COALESCE(latest_tvl.tvl_usd::numeric, -1) DESC,p.block_number DESC,p.log_index DESC,p.chain_id DESC,p.protocol DESC,p.pool_id DESC';
       const result = await pool.query(`${select}
         ${inWindowJoinSql}
         WHERE p.verified=true AND ${supportedSourceSql} AND ($1::integer IS NULL OR p.chain_id=$1)
@@ -319,16 +368,18 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
         ${query.hideHighFee ? `AND NOT (p.fee >= ${HIGH_FEE_PIPS} AND p.fee < ${DYNAMIC_FEE_FLAG})` : ''}
         ${query.excludeOfficial ? `AND NOT EXISTS (SELECT 1 FROM venues v WHERE v.chain_id=p.chain_id
           AND v.kind IN ('v4_pool','v3_pool') AND v.ref=p.pool_id AND v.official=true)` : ''}
-        ${cursor ? 'AND (COALESCE(latest_tvl.tvl_usd::numeric, -1),p.block_number,p.log_index,p.chain_id,p.protocol,p.pool_id) < ($4::numeric,$5::bigint,$6::integer,$7::integer,$8::text,$9::text)' : ''}
-        ORDER BY COALESCE(latest_tvl.tvl_usd::numeric, -1) DESC,p.block_number DESC,p.log_index DESC,p.chain_id DESC,p.protocol DESC,p.pool_id DESC
+        ${cursorWhere}
+        ${orderBy}
         LIMIT $${args.length}`, args);
       const rows = result.rows as Row[];
       const visible = rows.slice(0, query.limit);
       // Each summary makes RPC reads for the current pool state, asset decimals and its creation block.
       // Bound fan-out so one 100-row page does not overwhelm the RPC and turn transient failures into blank fields.
       const items = await mapWithConcurrency(visible, POOL_SUMMARY_CONCURRENCY, (row) => toSummary(row, query.tokenAddress));
-      return { items, nextCursor: rows.length > query.limit && visible.length > 0 ? encodeCursor(visible.at(-1)!) : null,
-        supportedProtocols: supported };
+      const nextCursor = rows.length > query.limit && visible.length > 0
+        ? (sort === 'recent' ? encodeRecentCursor(visible.at(-1)!) : encodeCursor(visible.at(-1)!))
+        : null;
+      return { items, nextCursor, supportedProtocols: supported };
   }
   return {
     listPools(query) {
@@ -339,6 +390,7 @@ export function createPoolApiStore(pool: Pool, rpcClient?: RpcClientProvider,
         query.chainId ?? null,
         normalizedToken ?? null,
         query.protocol ?? null,
+        query.sort ?? 'tvlUsd',
         Boolean(query.excludeOfficial),
         Boolean(query.hideHighFee),
       ]);

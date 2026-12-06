@@ -9,9 +9,9 @@ import { syncV2Once, syncV2ToReal, DEFAULT_ENVIO_V2_TABLES, type EnvioV2TableNam
 import { syncV4Once, syncV4ToReal, DEFAULT_ENVIO_V4_TABLES, type EnvioV4TableNames } from './runSyncV4.js';
 import { readEnvioProgress, recordEnvioChainProgress } from './envioDb.js';
 import { isEnvioGraphqlClient, type EnvioReadSource } from './envioGraphql.js';
-import { clearNonPonsCaches, runTailPass, runHistoryPass, retryUnresolvedEvents, syncSourceCoverage, type SyncReport } from './incrementalSync.js';
+import { clearNonPonsCaches, DEFAULT_STREAM_TABLES, runTailPass, runHistoryPass, retryUnresolvedEvents, syncSourceCoverage, type SyncReport } from './incrementalSync.js';
 import { repairEnvioWindow, recordRepairOutcome, type RepairReport } from './incrementalRepair.js';
-import { STREAMS, detectEnvioRollback, type Lane, type Stream } from './incrementalCursor.js';
+import { streamsFor, detectEnvioRollback, type Lane, type Stream } from './incrementalCursor.js';
 import { listDueUnresolvedStreams } from './unresolvedEvents.js';
 import { DEFAULT_POOL_TABLES, detectV4PoolRollback, repairPoolWindow, resolveV4PoolCursorState, syncV4PoolPage, updatePoolCoverage,
   type PoolRepairReport, type PoolSyncPageResult, type PoolStream } from '../pools/syncV4Pools.js';
@@ -89,6 +89,8 @@ export interface IncrementalSyncDeps {
   lanes?: readonly Lane[];
   /** Optional coordinator hook for decoupled multi-lane loops: when provided, rollback detection notifies the coordinator instead of mutating shared tables concurrently. */
   onRollbackDetected?: () => void;
+  /** Enables optional Pons V3 (`RawLaunchV3`) sync once the Envio deployment exposes `RawLaunchV3`. */
+  includeV3?: boolean;
 }
 
 /**
@@ -113,32 +115,33 @@ export async function runIncrementalCycle(
         history: { lane: 'history', fence: processedBlock, results: {} },
       };
     }
-    await repairEnvioWindow(envioPool, appDb, { chainId, fence: processedBlock, depth: 500n, tables: deps.tables });
+    await repairEnvioWindow(envioPool, appDb, { chainId, fence: processedBlock, depth: 500n, tables: deps.tables, includeV3: deps.includeV3 });
     clearNonPonsCaches();
     if (isEnvioGraphqlClient(envioPool)) envioPool.clearPageCache();
   }
-  const passInput = { chainId, envioPool, appDb, fence: processedBlock, limit, tables: deps.tables };
+  const passInput = { chainId, envioPool, appDb, fence: processedBlock, limit, tables: deps.tables, includeV3: deps.includeV3 };
   const tail: SyncReport = lanes.includes('tail')
     ? await runTailPass(passInput)
     : { lane: 'tail', fence: processedBlock, results: {} };
   const history: SyncReport = lanes.includes('history')
     ? await runHistoryPass(passInput)
     : { lane: 'history', fence: processedBlock, results: {} };
-  // Query distinct due streams once (1 query instead of 8 empty-table probes per 250ms tick), preserving
-  // canonical `STREAMS` dependency order (launches before swaps/initialize) and falling back to all streams for mocks.
+  // Query distinct due streams once (1 query instead of N empty-table probes per 250ms tick), preserving
+  // canonical stream dependency order (launches before swaps/initialize) and falling back to all streams for mocks.
   if (lanes.includes('history') || lanes.length > 1) {
-    let dueStreams: readonly Stream[] = STREAMS;
+    const activeStreams = streamsFor(deps.includeV3 === true);
+    let dueStreams: readonly Stream[] = activeStreams;
     if (typeof (appDb as unknown as { selectDistinct?: unknown })?.selectDistinct === 'function') {
       const dueSet = new Set(await listDueUnresolvedStreams(appDb, chainId, new Date()));
-      dueStreams = STREAMS.filter((stream) => dueSet.has(stream));
+      dueStreams = activeStreams.filter((stream) => dueSet.has(stream));
     }
     for (const stream of dueStreams) {
-      await retryUnresolvedEvents(envioPool, appDb, { chainId, stream, limit, tables: deps.tables });
+      await retryUnresolvedEvents(envioPool, appDb, { chainId, stream, limit, tables: deps.tables, includeV3: deps.includeV3 });
     }
     // Advance source coverage first, then mirror chain progress so `envio_chain_progress.head_block`
     // never races ahead of `sources.confirmed_to_block` by a single tail tick and flaps caught-up
     // launches to 'backfilling' (which skips live stats and re-enqueues thousands of volume jobs).
-    await syncSourceCoverage(appDb, chainId, headBlock);
+    await (deps.includeV3 ? syncSourceCoverage(appDb, chainId, headBlock, true) : syncSourceCoverage(appDb, chainId, headBlock));
     await recordEnvioChainProgress(appDb, chainId, headBlock);
   }
   return { tail, history };
@@ -149,6 +152,7 @@ export interface RepairCycleDeps {
   depth?: bigint;
   progressTable?: string;
   progress?: EnvioChainProgress;
+  includeV3?: boolean;
 }
 
 // All-V4 discovery keeps its own cursor and trade tables so it never changes the official Pons feed.
@@ -294,6 +298,12 @@ export async function additionalPoolRawTablesReady(envioPool: EnvioReadSource): 
   return Number(result.rows[0]?.present) === names.length;
 }
 
+export async function ponsV3RawTablesReady(envioPool: EnvioReadSource): Promise<boolean> {
+  if (isEnvioGraphqlClient(envioPool)) return envioPool.checkPonsV3TablesReady();
+  const result = await envioPool.query('SELECT to_regclass($1) IS NOT NULL AS present', [DEFAULT_STREAM_TABLES['v3-launch']]);
+  return result.rows[0]?.present === true;
+}
+
 /**
  * Bounded reorg repair over the last `depth` blocks (default 500 — the standard reorg safety margin).
  * Records its own success/failure into envio_repair_state so a silently-failing repair worker stays
@@ -302,7 +312,7 @@ export async function additionalPoolRawTablesReady(envioPool: EnvioReadSource): 
 export async function runRepairCycle(envioPool: EnvioReadSource, appDb: Database, chainId: number, deps: RepairCycleDeps = {}): Promise<RepairReport> {
   try {
     const { processedBlock } = deps.progress ?? await readEnvioProgress(envioPool, deps.progressTable, chainId);
-    const report = await repairEnvioWindow(envioPool, appDb, { chainId, fence: processedBlock, depth: deps.depth ?? 500n, tables: deps.tables });
+    const report = await repairEnvioWindow(envioPool, appDb, { chainId, fence: processedBlock, depth: deps.depth ?? 500n, tables: deps.tables, includeV3: deps.includeV3 });
     clearNonPonsCaches();
     if (isEnvioGraphqlClient(envioPool)) envioPool.clearPageCache();
     await recordRepairOutcome(appDb, chainId, new Date(), null);

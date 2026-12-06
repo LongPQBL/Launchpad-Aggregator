@@ -19,8 +19,10 @@ export interface FactorySource {
 
 const v1LaunchEventSignature = 'TokenLaunched(address,address,address,address,address,uint256,uint256,uint256,uint256,uint256)';
 const v2LaunchEventSignature = 'TokenLaunched(address,address,address,address,uint256,uint256)';
+const v3LaunchEventSignature = 'TokenLaunchedInstant(address,address,address,uint256,uint256,int24)';
 const v1LaunchTopic = toEventSelector(v1LaunchEventSignature);
 const v2LaunchTopic = toEventSelector(v2LaunchEventSignature);
+const v3LaunchTopic = toEventSelector(v3LaunchEventSignature);
 
 const sources: readonly FactorySource[] = [
   {
@@ -62,6 +64,20 @@ const sources: readonly FactorySource[] = [
     launchEventSignature: v2LaunchEventSignature,
     envioContractName: 'PonsV2Factory',
     envioLaunchEventName: 'TokenLaunchedV2',
+    enabled: true,
+    registryVersion: 1,
+  },
+  {
+    id: 'pons-v3',
+    platform: 'pons',
+    chainId: 4663,
+    version: 'v3',
+    factory: '0x134216dE473810945cD63d6c874e7a5c42E64ced',
+    startBlock: 120700000n,
+    launchTopic: v3LaunchTopic,
+    launchEventSignature: v3LaunchEventSignature,
+    envioContractName: 'PonsV3Factory',
+    envioLaunchEventName: 'TokenLaunchedInstant',
     enabled: true,
     registryVersion: 1,
   },

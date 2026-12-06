@@ -1,3 +1,15 @@
+export function parseRawBigInt(value: unknown): bigint {
+  const text = String(value).trim();
+  // PostgreSQL `numeric` casts can append trailing fractional zeros (e.g. "900000.0000000000")
+  // for exact integers; require strict base-10 integer (with optional `.0+`) so "", ".000",
+  // hex strings, and non-zero fractions always fail closed.
+  if (!/^-?\d+(?:\.0+)?$/.test(text)) {
+    throw new Error(`Invalid integer string: ${text}`);
+  }
+  const normalized = text.includes('.') ? text.replace(/\.0+$/, '') : text;
+  return BigInt(normalized);
+}
+
 export function formatRational(numerator: bigint, denominator: bigint, decimals: number): string {
   if (numerator < 0n || denominator <= 0n || !Number.isInteger(decimals) || decimals < 0 || decimals > 100) {
     throw new Error('Invalid price rational');

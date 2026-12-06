@@ -9,10 +9,12 @@ export interface LaunchStatsSnapshot { stats: StatsFields; computedAt: Date }
 export async function writeLaunchStats(pool: Pool, chainId: number, tokenAddress: string, stats: StatsFields, computedAt: Date,
   startedAt: Date = computedAt): Promise<void> {
   // Skips a launch that was removed (for example by reorg repair) after it was read for recomputation.
-  await pool.query(`INSERT INTO launch_stats (chain_id, token_address, stats, computed_at)
-    SELECT chain_id, token_address, $3, $4 FROM launches WHERE chain_id = $1 AND token_address = $2
+  await pool.query(`INSERT INTO launch_stats (chain_id, token_address, stats, computed_at, refresh_requested_at)
+    SELECT chain_id, token_address, $3, $4,
+      CASE WHEN $3::jsonb->>'tvlUnavailableReason' = 'rpc_behind_launch' THEN now() ELSE NULL END
+    FROM launches WHERE chain_id = $1 AND token_address = $2
     ON CONFLICT (chain_id, token_address) DO UPDATE SET stats = CASE
-        WHEN EXCLUDED.stats->>'tvlUnavailableReason' IN ('chain_read_failed', 'quote_price_read_failed', 'onchain_read_failed')
+        WHEN EXCLUDED.stats->>'tvlUnavailableReason' IN ('chain_read_failed', 'quote_price_read_failed', 'onchain_read_failed', 'rpc_behind_launch')
         THEN EXCLUDED.stats || jsonb_strip_nulls(jsonb_build_object(
           'tvlUsd', CASE WHEN EXCLUDED.stats->>'tvlUsd' IS NULL THEN launch_stats.stats->'tvlUsd' ELSE NULL END,
           'tvlBasis', CASE WHEN EXCLUDED.stats->>'tvlUsd' IS NULL THEN launch_stats.stats->'tvlBasis' ELSE NULL END,
@@ -22,8 +24,21 @@ export async function writeLaunchStats(pool: Pool, chainId: number, tokenAddress
           'fdvUsd', CASE WHEN EXCLUDED.stats->>'fdvUsd' IS NULL THEN launch_stats.stats->'fdvUsd' ELSE NULL END,
           'marketCapUsd', CASE WHEN EXCLUDED.stats->>'marketCapUsd' IS NULL THEN launch_stats.stats->'marketCapUsd' ELSE NULL END,
           'priceUsd', CASE WHEN EXCLUDED.stats->>'priceUsd' IS NULL THEN launch_stats.stats->'priceUsd' ELSE NULL END))
-        ELSE EXCLUDED.stats END, computed_at = EXCLUDED.computed_at,
-      refresh_requested_at = CASE WHEN launch_stats.refresh_requested_at > $5 THEN launch_stats.refresh_requested_at ELSE NULL END`,
+        ELSE EXCLUDED.stats END,
+      computed_at = CASE
+        WHEN EXCLUDED.stats->>'tvlUnavailableReason' IN ('chain_read_failed', 'quote_price_read_failed', 'onchain_read_failed', 'rpc_behind_launch')
+          AND (
+            (EXCLUDED.stats->>'tvlUsd' IS NULL AND launch_stats.stats->>'tvlUsd' IS NOT NULL)
+            OR (EXCLUDED.stats->>'fdvUsd' IS NULL AND launch_stats.stats->>'fdvUsd' IS NOT NULL)
+            OR (EXCLUDED.stats->>'marketCapUsd' IS NULL AND launch_stats.stats->>'marketCapUsd' IS NOT NULL)
+            OR (EXCLUDED.stats->>'priceUsd' IS NULL AND launch_stats.stats->>'priceUsd' IS NOT NULL)
+          )
+        THEN launch_stats.computed_at
+        ELSE EXCLUDED.computed_at END,
+      refresh_requested_at = CASE
+        WHEN EXCLUDED.stats->>'tvlUnavailableReason' = 'rpc_behind_launch' THEN COALESCE(launch_stats.refresh_requested_at, now())
+        WHEN launch_stats.refresh_requested_at > $5 THEN launch_stats.refresh_requested_at
+        ELSE NULL END`,
   [chainId, tokenAddress.toLowerCase(), JSON.stringify(stats), computedAt, startedAt]);
 }
 

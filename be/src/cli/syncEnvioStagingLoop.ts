@@ -6,12 +6,14 @@ import { createChainPublicClient } from '../chains/clients.js';
 import { DEFAULT_CHAIN_ID, getChainConfig } from '../chains/registry.js';
 import { resolveSyncTablesFromEnv, runAllSyncsOnce, runIncrementalCycle, runRepairCycle,
   runPoolCatalogCycle, runPoolCatalogRepairCycle, runAdditionalPoolCatalogCycle,
-  runAdditionalPoolCatalogRepairCycle, additionalPoolRawTablesReady } from '../envioSync/syncAll.js';
+  runAdditionalPoolCatalogRepairCycle, additionalPoolRawTablesReady, ponsV3RawTablesReady } from '../envioSync/syncAll.js';
 import { ensureRegisteredSources } from '../envioSync/ensureSources.js';
 import { ensureEnvioReadIndexes, envioTablesPresent } from '../envioSync/ensureEnvioIndexes.js';
-import { indexedFromBlockFromEnv, readEnvioProgress, recordEnvioChainProgress } from '../envioSync/envioDb.js';
+import { historyStartBlockFromEnv, indexedFromBlockFromEnv, readEnvioProgress, recordEnvioChainProgress } from '../envioSync/envioDb.js';
 import { createEnvioGraphqlPageCache, createEnvioGraphqlRateLimiter, EnvioGraphqlClient, ENVIO_GRAPHQL_MAX_PAGE_SIZE, isEnvioGraphqlClient, type EnvioBatchPageRequest, type EnvioReadSource } from '../envioSync/envioGraphql.js';
-import { clearNonPonsCaches, DEFAULT_STREAM_TABLES, STREAM_ORDER } from '../envioSync/incrementalSync.js';
+import { getPonsFactorySources } from '../launchpads/pons/sourceRegistry.js';
+import { streamsFor } from '../envioSync/incrementalCursor.js';
+import { clearNonPonsCaches, DEFAULT_STREAM_TABLES } from '../envioSync/incrementalSync.js';
 import { DEFAULT_ADDITIONAL_POOL_TABLES, type AdditionalPoolStream } from '../pools/syncV3V2Pools.js';
 import { enrichMetadataSafely, resolveMetadataBatchLimit, startMetadataEnrichmentLoop } from '../launchpads/pons/metadataEnrichment.js';
 import { enrichPricesOnce, maintainRollingWindows, startPriceEnrichmentLoop } from '../market/quotePricing/priceEnrichment.js';
@@ -53,16 +55,16 @@ let envioPool: EnvioReadSource;
 let historyEnvioPool: EnvioReadSource;
 if (envioGraphqlUrl && syncTarget === 'real') {
   const sharedLimiter = createEnvioGraphqlRateLimiter(positiveIntEnv('ENVIO_GRAPHQL_MIN_INTERVAL_MS', 150, 0));
-  const sharedPageCache = createEnvioGraphqlPageCache();
-  const gqlOpts = {
+  const baseGqlOpts = {
     endpoint: envioGraphqlUrl,
     token: process.env.ENVIO_GRAPHQL_TOKEN || undefined,
     timeoutMs: positiveIntEnv('ENVIO_STATEMENT_TIMEOUT_MS', 30_000, 1_000),
     rateLimiter: sharedLimiter,
-    pageCache: sharedPageCache,
   };
-  envioPool = new EnvioGraphqlClient(gqlOpts);
-  historyEnvioPool = new EnvioGraphqlClient(gqlOpts);
+  // Keep tail and history page caches strictly isolated: tail's 1-RTT pollProgressAndPrefetchPages
+  // reads without an upper blockNumber fence, while authoritative history must ALWAYS fetch fenced pages.
+  envioPool = new EnvioGraphqlClient({ ...baseGqlOpts, pageCache: createEnvioGraphqlPageCache() });
+  historyEnvioPool = new EnvioGraphqlClient({ ...baseGqlOpts, pageCache: createEnvioGraphqlPageCache() });
 } else {
   // WAN-hardened pool for Envio Cloud / remote Postgres: TCP keep-alive prevents silent NAT socket drops,
   // bounded statement timeout prevents hung pages from wedging the realtime loop, and configurable max supports parallel pool syncs.
@@ -180,6 +182,49 @@ if (syncTarget === 'staging') {
   let additionalPoolSourcesReady = additionalPoolSourcesAllowed
     ? await additionalPoolRawTablesReady(envioPool).catch(() => false)
     : false;
+  const probePonsV3Ready = async (client: EnvioReadSource): Promise<boolean> => {
+    try {
+      return await ponsV3RawTablesReady(client);
+    } catch {
+      await interruptibleSleep(500);
+      return await ponsV3RawTablesReady(client).catch(() => false);
+    }
+  };
+  let latestProgress: { processedBlock: bigint; headBlock: bigint } | null = null;
+  let lastTailBlock: bigint | null = null;
+  let lastHistoryBlock: bigint | null = null;
+  let lastIdleProgressAt = Date.now();
+
+  const v3Factory = getPonsFactorySources().find((f) => f.version === 'v3' && f.chainId === chainId);
+  const onPonsV3Enabled = async () => {
+    clearNonPonsCaches();
+    if (!v3Factory) return;
+    const historyStart = historyStartBlockFromEnv();
+    const rewindStart = historyStart !== null && historyStart > v3Factory.startBlock ? historyStart : v3Factory.startBlock;
+    const rewindWatermark = rewindStart > 0n ? rewindStart - 1n : 0n;
+    for (const stream of ['v4-initialize', 'v4-swap'] as const) {
+      const [row] = await db.select().from(envioSyncCursors)
+        .where(and(eq(envioSyncCursors.chainId, chainId), eq(envioSyncCursors.stream, stream), eq(envioSyncCursors.lane, 'history')));
+      if (row && (row.blockNumber > rewindStart || (row.processedWatermark ?? 0n) > rewindWatermark)) {
+        await db.update(envioSyncCursors).set({
+          blockNumber: rewindStart, logIndex: -1, rawId: '', processedWatermark: rewindWatermark, updatedAt: new Date(),
+        }).where(and(eq(envioSyncCursors.chainId, chainId), eq(envioSyncCursors.stream, stream), eq(envioSyncCursors.lane, 'history')));
+      }
+    }
+    lastHistoryBlock = null;
+    console.log(`Pons V3 Envio raw table (RawLaunchV3) detected — V3 instant-launch sync enabled (v4 history rewound to block ${rewindStart}).`);
+  };
+  let ponsV3SourcesReady = await probePonsV3Ready(envioPool);
+  if (ponsV3SourcesReady) {
+    const [v3Cursor] = await db.select({ processedWatermark: envioSyncCursors.processedWatermark })
+      .from(envioSyncCursors)
+      .where(and(eq(envioSyncCursors.chainId, chainId), eq(envioSyncCursors.stream, 'v3-launch'), eq(envioSyncCursors.lane, 'history')));
+    if (!v3Cursor || v3Cursor.processedWatermark === null) {
+      await onPonsV3Enabled();
+    } else {
+      console.log('Pons V3 Envio raw table (RawLaunchV3) detected — V3 instant-launch sync enabled.');
+    }
+  }
   let indexesPending = true;
   let lastIndexCheckAt = 0;
   // Envio creates a raw table with its first event and does not build its declared indexes while catching up; see ensureEnvioIndexes.ts.
@@ -207,11 +252,6 @@ if (syncTarget === 'staging') {
     pages.some((page) => page.applied > 0 || page.pending > 0);
   const hasFullPoolPage = (pages: readonly { applied: number; pending: number }[]) =>
     pages.some((page) => (page.applied + page.pending) >= limit);
-
-  let latestProgress: { processedBlock: bigint; headBlock: bigint } | null = null;
-  let lastTailBlock: bigint | null = null;
-  let lastHistoryBlock: bigint | null = null;
-  let lastIdleProgressAt = Date.now();
 
   // Reader/writer repair coordinator: sync lanes (`tail`, `history`) run concurrently, while any
   // periodic OR rollback-triggered repair blocks new lane ticks AND waits for all in-flight lane ticks
@@ -254,7 +294,7 @@ if (syncTarget === 'staging') {
       const repairProgress = await readEnvioProgress(envioPool, tables.v1.progressTable, chainId);
       latestProgress = repairProgress;
       const [repairReport, poolRepair, additionalPoolRepair] = await Promise.all([
-        runRepairCycle(envioPool, db, chainId, { progressTable: tables.v1.progressTable, progress: repairProgress }),
+        runRepairCycle(envioPool, db, chainId, { progressTable: tables.v1.progressTable, progress: repairProgress, includeV3: ponsV3SourcesReady }),
         runPoolCatalogRepairCycle(envioPool, db, chainId, { progressTable: tables.v1.progressTable, tables: poolTables, progress: repairProgress }),
         additionalPoolSourcesReady
           ? runAdditionalPoolCatalogRepairCycle(envioPool, db, chainId, { progressTable: tables.v1.progressTable, progress: repairProgress })
@@ -327,7 +367,7 @@ if (syncTarget === 'staging') {
         ? { blockNumber: row.processedWatermark, logIndex: MAX_INT32, rawId: '' }
         : { blockNumber: row.blockNumber, logIndex: row.logIndex, rawId: row.rawId };
 
-    for (const stream of STREAM_ORDER) {
+    for (const stream of streamsFor(ponsV3SourcesReady)) {
       const row = incByStream.get(stream);
       if (!row || row.processedWatermark === null) return null;
       requests.push({ key: stream, table: DEFAULT_STREAM_TABLES[stream], chainId, after: cursorAfter(row), limit });
@@ -387,7 +427,7 @@ if (syncTarget === 'staging') {
           continue;
         }
         const [{ tail }, poolPages, additionalPoolPages] = await Promise.all([
-          runIncrementalCycle(envioPool, db, chainId, { limit, progressTable: tables.v1.progressTable, progress, lanes: ['tail'], onRollbackDetected }),
+          runIncrementalCycle(envioPool, db, chainId, { limit, progressTable: tables.v1.progressTable, progress, lanes: ['tail'], onRollbackDetected, includeV3: ponsV3SourcesReady }),
           runPoolCatalogCycle(envioPool, db, chainId, { limit, progressTable: tables.v1.progressTable, tables: poolTables, progress, lanes: ['tail'], onRollbackDetected }),
           additionalPoolSourcesReady
             ? runAdditionalPoolCatalogCycle(envioPool, db, chainId, { limit, progressTable: tables.v1.progressTable, progress, lanes: ['tail'], onRollbackDetected })
@@ -474,14 +514,22 @@ if (syncTarget === 'staging') {
           await sleepHistory(tailIntervalMs);
           continue;
         }
-        // Only probe additional V3/V2 tables until ready; never flip ready=true back to false on a transient error.
+        // Only probe optional V3/V2 pool and Pons V3 tables until ready; never flip ready=true back to false on a transient error.
         if (additionalPoolSourcesAllowed && !additionalPoolSourcesReady && tick % 30 === 0) {
           try {
             additionalPoolSourcesReady = await additionalPoolRawTablesReady(historyEnvioPool);
           } catch { /* transient GraphQL/network error — retry on next probe */ }
         }
+        if (!ponsV3SourcesReady && tick % 30 === 0) {
+          try {
+            if (await ponsV3RawTablesReady(historyEnvioPool)) {
+              await onPonsV3Enabled();
+              ponsV3SourcesReady = true;
+            }
+          } catch { /* transient GraphQL/network error — retry on next probe */ }
+        }
         const [{ history }, poolPages, additionalPoolPages] = await Promise.all([
-          runIncrementalCycle(historyEnvioPool, db, chainId, { limit, progressTable: tables.v1.progressTable, progress: historyTarget, lanes: ['history'], onRollbackDetected }),
+          runIncrementalCycle(historyEnvioPool, db, chainId, { limit, progressTable: tables.v1.progressTable, progress: historyTarget, lanes: ['history'], onRollbackDetected, includeV3: ponsV3SourcesReady }),
           runPoolCatalogCycle(historyEnvioPool, db, chainId, { limit, progressTable: tables.v1.progressTable, tables: poolTables, progress: historyTarget, lanes: ['history'], onRollbackDetected }),
           additionalPoolSourcesReady
             ? runAdditionalPoolCatalogCycle(historyEnvioPool, db, chainId, { limit, progressTable: tables.v1.progressTable, progress: historyTarget, lanes: ['history'], onRollbackDetected })

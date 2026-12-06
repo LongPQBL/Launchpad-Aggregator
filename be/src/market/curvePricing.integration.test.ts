@@ -112,8 +112,8 @@ describe('applyCurvePricingOnce', () => {
       `SELECT log_index, price_numerator_raw, price_denominator_raw FROM trades
        WHERE chain_id = $1 AND token_address = $2 ORDER BY block_number, log_index`, [chainId, token])).rows;
     expect(rows.map((row) => ({ logIndex: row.log_index, num: row.price_numerator_raw, den: row.price_denominator_raw }))).toEqual([
-      { logIndex: 1, num: '98', den: '910' },
-      { logIndex: 2, num: '55', den: '960' },
+      { logIndex: 1, num: '100', den: '90' },
+      { logIndex: 2, num: '40', den: '50' },
       { logIndex: 0, num: '65', den: '955' },
     ]);
 
@@ -138,7 +138,7 @@ describe('applyCurvePricingOnce', () => {
     expect(second.pricedTrades).toBe(1);
     const row = (await pool.query(
       `SELECT price_numerator_raw, price_denominator_raw FROM trades WHERE chain_id = $1 AND tx_hash = $2`, [chainId, hash('6')])).rows[0];
-    expect(row).toEqual({ price_numerator_raw: '55', price_denominator_raw: '960' });
+    expect(row).toEqual({ price_numerator_raw: '40', price_denominator_raw: '50' });
   });
 
   it('still finds a new trade right after a tick that found nothing, through the newest trades, without rescanning every launch', async () => {
@@ -211,7 +211,9 @@ describe('applyCurvePricingOnce', () => {
     const client = clientWith({ quoteReserve: () => 50n, realQuoteReserve: () => 0n }); // virtual quote 50, no tokenReserve: not checked
     await applyCurvePricingOnce(pool, envioPool, client as never, 10, new Date(), tables);
     const row = (await pool.query('SELECT price_numerator_raw, price_denominator_raw FROM trades WHERE chain_id = $1 AND tx_hash = $2', [chainId, hash('v1')])).rows[0];
-    expect(row).toEqual({ price_numerator_raw: '148', price_denominator_raw: '910' }); // 50 + 98 over 910, not 98 over 910
+    expect(row).toEqual({ price_numerator_raw: '100', price_denominator_raw: '90' });
+    const checkpoint = (await pool.query('SELECT quote_reserve_raw, token_reserve_raw FROM launch_curve_reserves WHERE chain_id = $1 AND token_address = $2', [chainId, token])).rows[0];
+    expect(checkpoint).toEqual({ quote_reserve_raw: '148', token_reserve_raw: '910' }); // 50 + 98 over 910, not 98 over 910
   });
 
   it('writes no price when the replay does not end where the chain says the curve was (a missing trade), and prices it once it does', async () => {
@@ -254,7 +256,9 @@ describe('applyCurvePricingOnce', () => {
     const client = clientWith({ quoteReserve: (b) => (b >= 970n ? 0n : 98n), tokenReserve: (b) => (b >= 970n ? 0n : 910n) });
     expect(await applyCurvePricingOnce(pool, envioPool, client as never, 10, new Date(), tables)).toMatchObject({ pricedTrades: 2, failed: 0 });
     const prices = (await pool.query('SELECT tx_hash, price_numerator_raw, price_denominator_raw FROM trades WHERE chain_id = $1 AND token_address = $2 ORDER BY block_number', [chainId, token])).rows;
-    expect(prices.map((row) => [row.price_numerator_raw, row.price_denominator_raw])).toEqual([['98', '910'], ['196', '820']]);
+    expect(prices.map((row) => [row.price_numerator_raw, row.price_denominator_raw])).toEqual([['100', '90'], ['100', '90']]);
+    const checkpoint = (await pool.query('SELECT quote_reserve_raw, token_reserve_raw FROM launch_curve_reserves WHERE chain_id = $1 AND token_address = $2', [chainId, token])).rows[0];
+    expect(checkpoint).toEqual({ quote_reserve_raw: '196', token_reserve_raw: '820' });
   });
 
   it('still refuses a sweep-block curve whose earlier history does not match the chain', async () => {
@@ -264,5 +268,86 @@ describe('applyCurvePricingOnce', () => {
       VALUES ($1,$2,$3,NULL,1,'swept',970,$4,$5,9)`, [chainId, token, source, hash('b'), hash('x2')]);
     const client = clientWith({ quoteReserve: (b) => (b >= 970n ? 0n : 5_000n), tokenReserve: (b) => (b >= 970n ? 0n : 910n) });
     expect(await applyCurvePricingOnce(pool, envioPool, client as never, 10, new Date(), tables)).toMatchObject({ pricedTrades: 0, failed: 1 });
+  });
+
+  it('serializes concurrent READ COMMITTED out-of-order buybacks via pg_advisory_xact_lock so no trade is skipped below checkpoint', async () => {
+    // Seed a pre-priced CurveBuy@(120, 0) (simulating v2-curve committing immediately before v2-buyback).
+    await addTrade(hash('c1'), 0, 120, 'CurveBuy', 'buy', 90n, 100n, 1n, 1n);
+    await pool.query(
+      `UPDATE trades SET price_numerator_raw = '100', price_denominator_raw = '90'
+       WHERE chain_id = $1 AND tx_hash = $2 AND log_index = 0`,
+      [chainId, hash('c1')],
+    );
+
+    const txB = await pool.connect();
+    let txBCommitted = false;
+    let txBStarted = false;
+    let txBReleaseTimer: ReturnType<typeof setTimeout> | null = null;
+
+    // During off-tx replay of CurveBuy@(120, 0), open Tx B on a second PG connection, insert
+    // BuybackLocked@(110, 0) + acquire the same per-launch advisory lock + run dropCurveCheckpointPassedBy
+    // (0 rows matched while checkpoint is null), and hold Tx B uncommitted briefly while Tx A enters BEGIN.
+    const racingClient = {
+      readContract: async ({ functionName }: { functionName: string }) => {
+        if (functionName === 'totalSupply') {
+          if (!txBStarted) {
+            txBStarted = true;
+            await txB.query('BEGIN');
+            await txB.query(
+              `INSERT INTO trades (chain_id, token_address, venue_id, block_number, block_hash, tx_hash, log_index, timestamp,
+                side, token_amount_raw, quote_amount_raw, quote_asset_address, source_event, activity_kind, trader_address)
+               VALUES ($1,$2,$3,110,$4,$5,0,1700000000,'buy','5','10',$6,'BuybackLocked','protocol_buyback',$2)`,
+              [chainId, token, venueId, hash('a'), hash('bb1'), quote],
+            );
+            await txB.query(`SELECT pg_advisory_xact_lock($1::int, hashtext('curve_cp:' || $2::text))`, [chainId, token.toLowerCase()]);
+            await txB.query(
+              `DELETE FROM launch_curve_reserves
+               WHERE chain_id = $1 AND token_address = $2 AND (last_block_number, last_log_index) > (110, 0)`,
+              [chainId, token],
+            );
+            // Commit Tx B after 80ms so Tx A hits pg_advisory_xact_lock while Tx B is still uncommitted.
+            txBReleaseTimer = setTimeout(async () => {
+              await txB.query('COMMIT');
+              txBCommitted = true;
+            }, 80);
+          }
+          return totalSupply;
+        }
+        throw new AbsentFunction(functionName);
+      },
+    };
+
+    try {
+      const firstTick = await applyCurvePricingOnce(pool, envioPool, racingClient as never, 10, new Date(), tables);
+      // Tx A MUST have waited for Tx B to commit, detected windowCount === 2 !== dueTrades.length (1),
+      // and rolled back without advancing the checkpoint past BuybackLocked@(110, 0).
+      expect(txBCommitted).toBe(true);
+      expect(firstTick).toMatchObject({ processed: 1, pricedTrades: 0, failed: 0 });
+      const cpAfterRace = (await pool.query(
+        'SELECT last_block_number FROM launch_curve_reserves WHERE chain_id = $1 AND token_address = $2',
+        [chainId, token],
+      )).rows;
+      expect(cpAfterRace).toHaveLength(0);
+
+      // Next tick replays BOTH BuybackLocked@(110, 0) and CurveBuy@(120, 0) cleanly in order.
+      const secondTick = await applyCurvePricingOnce(pool, envioPool, rpcClient as never, 10, new Date(), tables);
+      expect(secondTick).toMatchObject({ processed: 1, pricedTrades: 2, failed: 0 });
+      const rows = (await pool.query(
+        `SELECT block_number, source_event, price_numerator_raw, price_denominator_raw
+         FROM trades WHERE chain_id = $1 AND token_address = $2 ORDER BY block_number, log_index`,
+        [chainId, token],
+      )).rows;
+      expect(rows).toHaveLength(2);
+      expect(rows.every((r) => r.price_numerator_raw !== null && r.price_denominator_raw !== null)).toBe(true);
+      const cpFinal = (await pool.query(
+        'SELECT last_block_number, last_log_index FROM launch_curve_reserves WHERE chain_id = $1 AND token_address = $2',
+        [chainId, token],
+      )).rows[0];
+      expect(cpFinal).toEqual({ last_block_number: '120', last_log_index: 0 });
+    } finally {
+      if (txBReleaseTimer) clearTimeout(txBReleaseTimer);
+      if (!txBCommitted) await txB.query('ROLLBACK').catch(() => {});
+      txB.release();
+    }
   });
 });

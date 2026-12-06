@@ -23,7 +23,9 @@ export function encodeVolumeCursor(value: VolumeCursorValue, secret: string): st
 
 export function decodeVolumeCursor(value: string, secret: string, now: number): VolumeCursorValue {
   try {
-    const [payload, signature] = value.split('.');
+    const parts = value.split('.');
+    if (parts.length !== 2) throw new InvalidVolumeCursorError('Invalid cursor');
+    const [payload, signature] = parts;
     if (!payload || !signature) throw new InvalidVolumeCursorError('Invalid cursor');
     const expected = sign(payload, secret);
     const a = Buffer.from(signature);
@@ -37,7 +39,10 @@ export function decodeVolumeCursor(value: string, secret: string, now: number): 
     if (now - candidate.issuedAt > MAX_CURSOR_AGE_SECONDS) throw new InvalidVolumeCursorError('Invalid cursor');
     if (candidate.rankOrder !== 0 && candidate.rankOrder !== 1 && candidate.rankOrder !== 2) throw new InvalidVolumeCursorError('Invalid cursor');
     if (candidate.volumeUsd !== null && typeof candidate.volumeUsd !== 'string') throw new InvalidVolumeCursorError('Invalid cursor');
-    if (typeof candidate.launchBlock !== 'string' || typeof candidate.launchTxHash !== 'string' || typeof candidate.launchLogIndex !== 'number') {
+    if (typeof candidate.launchBlock !== 'string' || !/^\d+$/.test(candidate.launchBlock)
+      || typeof candidate.launchTxHash !== 'string'
+      || typeof candidate.launchLogIndex !== 'number' || !Number.isSafeInteger(candidate.launchLogIndex)
+      || candidate.launchLogIndex < 0 || candidate.launchLogIndex > 2_147_483_647) {
       throw new InvalidVolumeCursorError('Invalid cursor');
     }
     return candidate as unknown as VolumeCursorValue;

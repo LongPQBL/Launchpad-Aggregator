@@ -1,6 +1,7 @@
 import type { Pool } from 'pg';
 import { zeroAddress, type Address } from 'viem';
 import { poolPriceRational } from '../../pools/valuation.js';
+import { parseRawBigInt } from '../price.js';
 import { upsertPriceRounds, type PriceRound } from './priceRounds.js';
 import { MAX_PRICE_AGE_SECONDS } from './tradeValuation.js';
 
@@ -342,8 +343,8 @@ async function computeNewRoundsForVenue(pool: Pool, chainId: number, venue: Refe
     // (quote human units per 1 whole token) across curve, V3, and V4 launch adapters — do NOT re-apply
     // `10^(tokenDecimals - quoteDecimals)`, which would double-scale 18-dec tokens quoted in 6-dec USDG.
     for (const row of trades.rows) {
-      const pNum = BigInt(row.price_numerator_raw);
-      const pDen = BigInt(row.price_denominator_raw);
+      const pNum = parseRawBigInt(row.price_numerator_raw);
+      const pDen = parseRawBigInt(row.price_denominator_raw);
       const ans = computeDerivedUsdAnswerRaw(pNum, pDen, BigInt(row.answer_raw), Number(row.decimals));
       const blk = BigInt(row.block_number);
       const ts = Number(row.timestamp);
@@ -377,8 +378,8 @@ async function computeNewRoundsForVenue(pool: Pool, chainId: number, venue: Refe
       const r = latest.rows[0];
       if (r && BigInt(r.block_number) >= lastTradeBlock) {
         lastTradeBlock = BigInt(r.block_number);
-        lastPriceNum = BigInt(r.price_numerator_raw);
-        lastPriceDen = BigInt(r.price_denominator_raw);
+        lastPriceNum = parseRawBigInt(r.price_numerator_raw);
+        lastPriceDen = parseRawBigInt(r.price_denominator_raw);
       }
     }
   } else {

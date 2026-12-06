@@ -36,6 +36,7 @@ const tables: Record<Stream, string> = {
   'v1-launch': `${schema}."RawLaunch"`, 'v1-swap': `${schema}."RawSwap"`,
   'v2-launch': `${schema}."RawLaunchV2"`, 'v2-curve': `${schema}."RawCurveTrade"`,
   'v2-buyback': `${schema}."RawCurveBuyback"`, 'v2-lifecycle': `${schema}."RawLifecycleTransition"`,
+  'v3-launch': `${schema}."RawLaunchV3"`,
   'v4-initialize': `${schema}."RawV4Initialize"`, 'v4-swap': `${schema}."RawV4Swap"`,
 };
 const oldPathTables = {

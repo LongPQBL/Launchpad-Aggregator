@@ -121,6 +121,23 @@ export async function readV2Phase(client: V2ReadClient, factory: Address, token:
   return (await readV2LaunchRecord(client, factory, token, blockNumber)).phase;
 }
 
+function isValidDecimals(decimals: number | null): decimals is number {
+  return decimals !== null && Number.isInteger(decimals) && decimals >= 0 && decimals <= 36;
+}
+
+export function curveTradeExecutionPrice(
+  quoteAmountRaw: bigint,
+  tokenAmountRaw: bigint,
+  tokenDecimals: number | null,
+  quoteDecimals: number | null,
+): { priceNumeratorRaw: bigint; priceDenominatorRaw: bigint } | null {
+  if (!isValidDecimals(tokenDecimals) || !isValidDecimals(quoteDecimals) || quoteAmountRaw <= 0n || tokenAmountRaw <= 0n) return null;
+  return {
+    priceNumeratorRaw: quoteAmountRaw * 10n ** BigInt(tokenDecimals),
+    priceDenominatorRaw: tokenAmountRaw * 10n ** BigInt(quoteDecimals),
+  };
+}
+
 export function decodeCurveTrade(log: RpcLog, launch: Launch, venue: Venue, timestamp: number, traderAddress: Address, verifiedPostTradeReserves?: CurveReserves): Trade {
   if (launch.protocolVersion !== 'v2' || venue.kind !== 'curve' || !venue.official || !same(log.address, venue.ref as Address)
     || venue.chainId !== launch.chainId || !same(venue.tokenAddress, launch.tokenAddress)) {
@@ -142,15 +159,21 @@ export function decodeCurveTrade(log: RpcLog, launch: Launch, venue: Venue, time
   if (verifiedPostTradeReserves && (verifiedPostTradeReserves.quote <= 0n || verifiedPostTradeReserves.token <= 0n)) {
     throw new Error('Invalid verified curve reserves');
   }
+  const decimalsKnown = isValidDecimals(launch.tokenDecimals) && isValidDecimals(launch.quoteAsset.decimals);
+  const executionPrice = verifiedPostTradeReserves
+    ? null
+    : curveTradeExecutionPrice(quoteAmountRaw, tokenAmountRaw, launch.tokenDecimals, launch.quoteAsset.decimals);
   return {
     chainId: launch.chainId, tokenAddress: launch.tokenAddress, venueId: venue.id, blockNumber: log.blockNumber,
     blockHash: log.blockHash, txHash: log.transactionHash, logIndex: log.logIndex, timestamp, side, tokenAmountRaw,
     quoteAmountRaw, quoteAssetAddress: launch.quoteAsset.address, sourceEvent,
     activityKind: 'user_trade',
-    priceNumeratorRaw: verifiedPostTradeReserves && launch.tokenDecimals !== null
-      ? verifiedPostTradeReserves.quote * 10n ** BigInt(launch.tokenDecimals) : null,
-    priceDenominatorRaw: verifiedPostTradeReserves && launch.quoteAsset.decimals !== null
-      ? verifiedPostTradeReserves.token * 10n ** BigInt(launch.quoteAsset.decimals) : null,
+    priceNumeratorRaw: verifiedPostTradeReserves && decimalsKnown
+      ? verifiedPostTradeReserves.quote * 10n ** BigInt(launch.tokenDecimals!)
+      : (executionPrice?.priceNumeratorRaw ?? null),
+    priceDenominatorRaw: verifiedPostTradeReserves && decimalsKnown
+      ? verifiedPostTradeReserves.token * 10n ** BigInt(launch.quoteAsset.decimals!)
+      : (executionPrice?.priceDenominatorRaw ?? null),
     traderAddress: traderAddress.toLowerCase() as Address,
   };
 }
@@ -166,15 +189,16 @@ export function decodeCurveBuyback(log: RpcLog, launch: Launch, venue: Venue, ti
   if (verifiedPostTradeReserves && (verifiedPostTradeReserves.quote <= 0n || verifiedPostTradeReserves.token <= 0n)) {
     throw new Error('Invalid verified curve reserves');
   }
+  const decimalsKnown = isValidDecimals(launch.tokenDecimals) && isValidDecimals(launch.quoteAsset.decimals);
   return {
     chainId: launch.chainId, tokenAddress: launch.tokenAddress, venueId: venue.id, blockNumber: log.blockNumber,
     blockHash: log.blockHash, txHash: log.transactionHash, logIndex: log.logIndex, timestamp, side: 'buy',
     tokenAmountRaw: decoded.args.tokensLocked, quoteAmountRaw: decoded.args.quoteSpent,
     quoteAssetAddress: launch.quoteAsset.address, sourceEvent: 'BuybackLocked', activityKind: 'protocol_buyback',
-    priceNumeratorRaw: verifiedPostTradeReserves && launch.tokenDecimals !== null
-      ? verifiedPostTradeReserves.quote * 10n ** BigInt(launch.tokenDecimals) : null,
-    priceDenominatorRaw: verifiedPostTradeReserves && launch.quoteAsset.decimals !== null
-      ? verifiedPostTradeReserves.token * 10n ** BigInt(launch.quoteAsset.decimals) : null,
+    priceNumeratorRaw: verifiedPostTradeReserves && decimalsKnown
+      ? verifiedPostTradeReserves.quote * 10n ** BigInt(launch.tokenDecimals!) : null,
+    priceDenominatorRaw: verifiedPostTradeReserves && decimalsKnown
+      ? verifiedPostTradeReserves.token * 10n ** BigInt(launch.quoteAsset.decimals!) : null,
     traderAddress: traderAddress.toLowerCase() as Address,
   };
 }

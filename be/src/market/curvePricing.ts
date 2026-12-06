@@ -8,6 +8,7 @@ import { isEnvioGraphqlClient, type EnvioReadSource } from '../envioSync/envioGr
 import { historyStartBlockFromEnv, indexedFromBlockFromEnv } from '../envioSync/envioDb.js';
 import { readRawRowsByTxLogBatch } from '../envioSync/incrementalPage.js';
 import { v2FactoryStateAbi } from '../launchpads/pons/v2/abi.js';
+import { curveTradeExecutionPrice } from '../launchpads/pons/v2/adapter.js';
 import { replayCurveEvent, replayCurveBuyback, rewindCurveEvent, rewindCurveBuyback, type CurveReserves } from '../launchpads/pons/v2/curve.js';
 import type { UsdPriceClient } from './usdPricing.js';
 
@@ -525,7 +526,14 @@ export async function applyCurvePricingOnce(pool: Pool, envioPool: EnvioReadSour
         const anchored = await priceActiveCurveFromLatestReserves(client, launch, dueTrades, feeTaxByTrade, undefined, { preWindow: isPreWindow });
         anchorBlock = anchored.anchorBlock;
         reserves = anchored.reserves;
-        updates = anchored.updates;
+        updates = dueTrades.map((trade, index) => {
+          const exec = trade.sourceEvent === 'BuybackLocked'
+            ? null
+            : curveTradeExecutionPrice(trade.quoteAmountRaw, trade.tokenAmountRaw, launch.tokenDecimals, launch.quoteAssetDecimals);
+          return exec
+            ? { txHash: trade.txHash, logIndex: trade.logIndex, priceNumeratorRaw: exec.priceNumeratorRaw.toString(), priceDenominatorRaw: exec.priceDenominatorRaw.toString() }
+            : anchored.updates[index]!;
+        });
       } else {
         // A sweep empties the curve in the block it happens, which can be the block of its last trade: the end-of-block state then no longer
         // matches a replay of trades. Keep the reserves as they stood before that block and check the chain at the block before it instead.
@@ -537,14 +545,19 @@ export async function applyCurvePricingOnce(pool: Pool, envioPool: EnvioReadSour
           }
           if (trade.sourceEvent === 'BuybackLocked') {
             reserves = replayCurveBuyback(reserves, { quoteSpentRaw: trade.quoteAmountRaw, tokensLockedRaw: trade.tokenAmountRaw });
+            updates.push({ txHash: trade.txHash, logIndex: trade.logIndex,
+              ...priceFromReserves(reserves, launch.tokenDecimals, launch.quoteAssetDecimals) });
           } else {
             const feeTax = feeTaxByTrade.get(`${trade.txHash.toLowerCase()}:${trade.logIndex}`);
             if (!feeTax) throw new Error(`Missing raw curve trade row for ${trade.txHash}:${trade.logIndex}`);
             reserves = replayCurveEvent(reserves, { side: trade.side as 'buy' | 'sell',
               quoteAmountRaw: trade.quoteAmountRaw, tokenAmountRaw: trade.tokenAmountRaw, ...feeTax });
+            const exec = curveTradeExecutionPrice(trade.quoteAmountRaw, trade.tokenAmountRaw, launch.tokenDecimals, launch.quoteAssetDecimals);
+            updates.push({ txHash: trade.txHash, logIndex: trade.logIndex,
+              ...(exec
+                ? { priceNumeratorRaw: exec.priceNumeratorRaw.toString(), priceDenominatorRaw: exec.priceDenominatorRaw.toString() }
+                : priceFromReserves(reserves, launch.tokenDecimals, launch.quoteAssetDecimals)) });
           }
-          updates.push({ txHash: trade.txHash, logIndex: trade.logIndex,
-            ...priceFromReserves(reserves, launch.tokenDecimals, launch.quoteAssetDecimals) });
         }
         if (fromScratch) {
           if (sweepBlock !== null && last.blockNumber >= sweepBlock) {
@@ -558,7 +571,14 @@ export async function applyCurvePricingOnce(pool: Pool, envioPool: EnvioReadSour
                 const anchored = await priceActiveCurveFromLatestReserves(client, launch, dueTrades, feeTaxByTrade, launchInitialSupply);
                 anchorBlock = anchored.anchorBlock;
                 reserves = anchored.reserves;
-                updates = anchored.updates;
+                updates = dueTrades.map((trade, index) => {
+                  const exec = trade.sourceEvent === 'BuybackLocked'
+                    ? null
+                    : curveTradeExecutionPrice(trade.quoteAmountRaw, trade.tokenAmountRaw, launch.tokenDecimals, launch.quoteAssetDecimals);
+                  return exec
+                    ? { txHash: trade.txHash, logIndex: trade.logIndex, priceNumeratorRaw: exec.priceNumeratorRaw.toString(), priceDenominatorRaw: exec.priceDenominatorRaw.toString() }
+                    : anchored.updates[index]!;
+                });
               } else {
                 throw error;
               }
@@ -569,25 +589,48 @@ export async function applyCurvePricingOnce(pool: Pool, envioPool: EnvioReadSour
       const dbClient = await pool.connect();
       try {
         await dbClient.query('BEGIN');
-        // One statement for every price of the replay (it used to be one round trip per trade).
+        // Serialize unconditionally against concurrent `dropCurveCheckpointPassedBy` in `incrementalSync`
+        // (including initial replays when `checkpoint === null`, and concurrent trades inside `(after, last]`
+        // where `DELETE ... WHERE (last_block_number, last_log_index) > (trade)` would match 0 rows and take no lock).
         await dbClient.query(
+          `SELECT pg_advisory_xact_lock($1::int, hashtext('curve_cp:' || $2::text))`,
+          [launch.chainId, launch.tokenAddress.toLowerCase()],
+        );
+        // One statement for every price of the replay (it used to be one round trip per trade).
+        const updateResult = await dbClient.query(
           `UPDATE trades t SET price_numerator_raw = u.numerator, price_denominator_raw = u.denominator
            FROM unnest($2::text[], $3::int[], $4::text[], $5::text[]) AS u(tx_hash, log_index, numerator, denominator)
            WHERE t.chain_id = $1 AND t.tx_hash = u.tx_hash AND t.log_index = u.log_index`,
           [launch.chainId, updates.map((update) => update.txHash), updates.map((update) => update.logIndex),
             updates.map((update) => update.priceNumeratorRaw), updates.map((update) => update.priceDenominatorRaw)]);
-        // A trade inserted below the replay's last one (or anywhere in [last.blockNumber, anchorBlock] for a latest-reserve rewind,
-        // including higher logIndex in the same block) has no price here: drop the checkpoint so the next tick replays cleanly.
+        // Verify no trade was inserted/deleted/replaced inside the replayed window (or below the checkpoint,
+        // which drops/changes the checkpoint row) while we were replaying off-transaction. Checking
+        // exact trade count AND update rowCount rather than `price_numerator_raw IS NULL` is mandatory because
+        // CurveBuy / CurveSell rows are pre-priced at ingest time — an un-replayed concurrent trade or reorg
+        // replacement would still corrupt the reserve checkpoint and BuybackLocked prices.
+        if (checkpoint !== null) {
+          const cpCheck = await dbClient.query(
+            `SELECT last_block_number, last_log_index FROM launch_curve_reserves
+             WHERE chain_id = $1 AND token_address = $2 FOR UPDATE`,
+            [launch.chainId, launch.tokenAddress]);
+          const cpRow = cpCheck.rows[0] as { last_block_number: string; last_log_index: number } | undefined;
+          if (!cpRow || BigInt(cpRow.last_block_number) !== afterBlock || Number(cpRow.last_log_index) !== afterLogIndex) {
+            await dbClient.query('ROLLBACK');
+            await dbClient.query(`DELETE FROM launch_curve_reserves WHERE chain_id = $1 AND token_address = $2`, [launch.chainId, launch.tokenAddress]);
+            return;
+          }
+        }
         const missedCheckBlock = anchorBlock !== null ? anchorBlock : last.blockNumber;
         const missedCheckLogIndex = anchorBlock !== null ? 2_147_483_647 : last.logIndex;
-        const missed = await dbClient.query(
-          `SELECT 1 FROM trades t JOIN venues v ON v.id = t.venue_id
+        const windowCount = await dbClient.query(
+          `SELECT count(*)::int AS cnt FROM trades t JOIN venues v ON v.id = t.venue_id
            WHERE t.chain_id = $1 AND t.token_address = $2 AND v.kind = 'curve' AND v.official = true
              AND t.source_event IN ('CurveBuy', 'CurveSell', 'BuybackLocked')
-             AND (t.block_number, t.log_index) <= ($3, $4) AND t.price_numerator_raw IS NULL LIMIT 1`,
-          [launch.chainId, launch.tokenAddress, missedCheckBlock.toString(), missedCheckLogIndex]);
-        if (missed.rows.length > 0) {
-          // Roll back stale trade prices BEFORE dropping the checkpoint so wrong prices are never committed.
+             AND (t.block_number, t.log_index) > ($3, $4)
+             AND (t.block_number, t.log_index) <= ($5, $6)`,
+          [launch.chainId, launch.tokenAddress, afterBlock.toString(), afterLogIndex, missedCheckBlock.toString(), missedCheckLogIndex]);
+        if (Number(windowCount.rows[0]?.cnt ?? 0) !== dueTrades.length || (updateResult.rowCount ?? 0) !== updates.length) {
+          // Roll back stale trade prices BEFORE dropping the checkpoint so wrong prices/reserves are never committed.
           await dbClient.query('ROLLBACK');
           await dbClient.query(`DELETE FROM launch_curve_reserves WHERE chain_id = $1 AND token_address = $2`, [launch.chainId, launch.tokenAddress]);
           return;

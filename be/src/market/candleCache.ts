@@ -4,6 +4,7 @@ import type { Trade } from '../domain/types.js';
 import { rebuildLaunchVolume } from '../charts/volumeRollup.js';
 import { rebuildUsdCandles } from '../charts/usdCandleRollup.js';
 import { buildOfficialCandles, type Candle } from './aggregate.js';
+import { parseRawBigInt } from './price.js';
 
 export const CANDLE_INTERVALS = [60, 300, 900, 3600, 14400, 86400] as const;
 
@@ -44,8 +45,8 @@ function asTrade(row: Row): Trade {
     tokenAmountRaw: BigInt(String(row.token_amount_raw)), quoteAmountRaw: BigInt(String(row.quote_amount_raw)),
     quoteAssetAddress: String(row.quote_asset_address) as Address, sourceEvent: String(row.source_event),
     activityKind: String(row.activity_kind) as Trade['activityKind'],
-    priceNumeratorRaw: row.price_numerator_raw === null ? null : BigInt(String(row.price_numerator_raw)),
-    priceDenominatorRaw: row.price_denominator_raw === null ? null : BigInt(String(row.price_denominator_raw)),
+    priceNumeratorRaw: row.price_numerator_raw === null ? null : parseRawBigInt(row.price_numerator_raw),
+    priceDenominatorRaw: row.price_denominator_raw === null ? null : parseRawBigInt(row.price_denominator_raw),
     traderAddress: String(row.trader_address) as Address,
   };
 }

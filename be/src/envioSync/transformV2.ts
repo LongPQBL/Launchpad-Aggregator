@@ -1,6 +1,6 @@
 import { zeroAddress, type Address, type Hash } from 'viem';
 import { logKey } from '../domain/ids.js';
-import { hydrateV2Launch, type V2LaunchEvent, type V2LaunchRecord, type V2LaunchWithVenue } from '../launchpads/pons/v2/adapter.js';
+import { curveTradeExecutionPrice, hydrateV2Launch, type V2LaunchEvent, type V2LaunchRecord, type V2LaunchWithVenue } from '../launchpads/pons/v2/adapter.js';
 import type { FactorySource } from '../launchpads/pons/sourceRegistry.js';
 import type { ExtendedLaunchMetadata } from '../launchpads/pons/extendedMetadata.js';
 import type { Launch, Trade, Venue } from '../domain/types.js';
@@ -82,11 +82,11 @@ export interface EnvioRawCurveBuybackRow {
   timestamp: number;
 }
 
-// Mirrors decodeCurveTrade's output shape (be/src/launchpads/pons/v2/adapter.ts) but Envio already
-// decoded and side/leg-mapped the event (see envio/src/EventHandlers.ts's CurveBuy/CurveSell
-// handlers), so there is no raw log to re-decode here. Price stays null — see this plan's Global
-// Constraints (matches current production behavior, which never computes curve trade price either).
+// Mirrors decodeCurveTrade's output shape (be/src/launchpads/pons/v2/adapter.ts) and computes the
+// exact Pons execution price (`quoteAmount / tokenAmount` scaled by decimals) immediately at 0ms
+// whenever token & quote decimals are known, matching Pons's headline price, candles, and % change.
 export function hydrateCurveTradeFromDecoded(row: EnvioRawCurveTradeRow, venue: Venue, launch: Launch): Trade {
+  const price = curveTradeExecutionPrice(row.quoteAmountRaw, row.tokenAmountRaw, launch.tokenDecimals, launch.quoteAsset.decimals);
   return {
     chainId: launch.chainId, tokenAddress: launch.tokenAddress, venueId: venue.id,
     blockNumber: row.blockNumber, blockHash: row.blockHash.toLowerCase() as Hash,
@@ -95,7 +95,7 @@ export function hydrateCurveTradeFromDecoded(row: EnvioRawCurveTradeRow, venue: 
     quoteAssetAddress: launch.quoteAsset.address,
     sourceEvent: row.side === 'buy' ? 'CurveBuy' : 'CurveSell',
     activityKind: 'user_trade',
-    priceNumeratorRaw: null, priceDenominatorRaw: null,
+    priceNumeratorRaw: price?.priceNumeratorRaw ?? null, priceDenominatorRaw: price?.priceDenominatorRaw ?? null,
     traderAddress: row.txFrom.toLowerCase() as Address,
   };
 }

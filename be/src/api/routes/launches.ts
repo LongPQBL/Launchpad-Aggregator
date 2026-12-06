@@ -10,49 +10,76 @@ import { candle, curveDepthResponse, curveSummary, poolHistory, globalTransactio
 import type { ApiDeps, LaunchListQuery } from '../server.js';
 
 const LIFECYCLE_STATUSES = new Set(['trading', 'swept', 'graduated', 'rescued']);
+const MAX_SEARCH_LENGTH = 100;
+const MAX_FILTER_ITEMS = 20;
+const MAX_PG_INT = 2_147_483_647;
+
+type RawQuery = Record<string, unknown>;
+function singleString(value: unknown): string | undefined | null {
+  if (value === undefined) return undefined;
+  return typeof value === 'string' ? value : null;
+}
 
 function chainId(value: string): number | null {
   const parsed = Number(value);
-  return /^\d+$/.test(value) && Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  return /^\d+$/.test(value) && Number.isSafeInteger(parsed) && parsed > 0 && parsed <= MAX_PG_INT ? parsed : null;
 }
 
-function listQuery(value: Record<string, string | undefined>): { limit: number; cursor?: string; chainId?: number; venue?: 'curve' } | null {
-  const requested = value.limit === undefined ? 50 : Number(value.limit);
+function listQuery(value: RawQuery): { limit: number; cursor?: string; chainId?: number; venue?: 'curve' } | null {
+  const rawLimit = singleString(value.limit);
+  const rawChainId = singleString(value.chainId);
+  const rawCursor = singleString(value.cursor);
+  const rawVenue = singleString(value.venue);
+  if (rawLimit === null || rawChainId === null || rawCursor === null || rawVenue === null) return null;
+  if (rawLimit !== undefined && !/^\d+$/.test(rawLimit)) return null;
+  const requested = rawLimit === undefined ? 50 : Number(rawLimit);
   if (!Number.isSafeInteger(requested) || requested < 1) return null;
-  const id = value.chainId === undefined ? undefined : chainId(value.chainId);
+  const id = rawChainId === undefined ? undefined : chainId(rawChainId);
   if (id === null) return null;
-  if (value.cursor) {
-    try { decodeCursor(value.cursor); } catch { return null; }
+  if (rawCursor) {
+    try { decodeCursor(rawCursor); } catch { return null; }
   }
-  if (value.venue !== undefined && value.venue !== 'curve') return null;
-  return { limit: Math.min(requested, 100), ...(value.cursor ? { cursor: value.cursor } : {}), ...(id ? { chainId: id } : {}),
-    ...(value.venue === 'curve' ? { venue: 'curve' as const } : {}) };
+  if (rawVenue !== undefined && rawVenue !== 'curve') return null;
+  return { limit: Math.min(requested, 100), ...(rawCursor ? { cursor: rawCursor } : {}), ...(id ? { chainId: id } : {}),
+    ...(rawVenue === 'curve' ? { venue: 'curve' as const } : {}) };
 }
 
-function launchListQuery(value: Record<string, string | undefined>): LaunchListQuery | null {
-  const requested = value.limit === undefined ? 50 : Number(value.limit);
+function launchListQuery(value: RawQuery): LaunchListQuery | null {
+  const rawLimit = singleString(value.limit);
+  const rawChainId = singleString(value.chainId);
+  const rawSearch = singleString(value.search);
+  const rawStatus = singleString(value.status);
+  const rawPlatform = singleString(value.platform);
+  const rawSort = singleString(value.sort);
+  const rawDirection = singleString(value.direction);
+  const rawCursor = singleString(value.cursor);
+  if (rawLimit === null || rawChainId === null || rawSearch === null || rawStatus === null
+    || rawPlatform === null || rawSort === null || rawDirection === null || rawCursor === null) return null;
+  if (rawLimit !== undefined && !/^\d+$/.test(rawLimit)) return null;
+  const requested = rawLimit === undefined ? 50 : Number(rawLimit);
   if (!Number.isSafeInteger(requested) || requested < 1) return null;
-  const ids = value.chainId?.split(',').map(chainId);
-  if (ids?.some((id) => id === null) || ids?.length === 0) return null;
+  const ids = rawChainId?.split(',').map(chainId);
+  if (ids && (ids.length === 0 || ids.length > MAX_FILTER_ITEMS || ids.some((id) => id === null))) return null;
   const id = ids?.length === 1 ? ids[0]! : ids as number[] | undefined;
-  const search = value.search?.trim();
-  if (value.status !== undefined && !LIFECYCLE_STATUSES.has(value.status)) return null;
-  const platforms = value.platform?.split(',').map((item) => item.trim());
-  if (platforms?.some((item) => !item)) return null;
+  const search = rawSearch?.trim();
+  if (search !== undefined && search.length > MAX_SEARCH_LENGTH) return null;
+  if (rawStatus !== undefined && !LIFECYCLE_STATUSES.has(rawStatus)) return null;
+  const platforms = rawPlatform?.split(',').map((item) => item.trim());
+  if (platforms && (platforms.length === 0 || platforms.length > MAX_FILTER_ITEMS || platforms.some((item) => !item || item.length > 64))) return null;
   const platform = platforms?.length === 1 ? platforms[0] : platforms;
   const allowedSorts = new Set<LaunchSort>(['volume24hUsd', 'recent', 'fdvUsd', 'tvlUsd', 'change1h', 'change1d']);
-  if (value.sort !== undefined && !allowedSorts.has(value.sort as LaunchSort)) return null;
-  if (value.direction !== undefined && value.direction !== 'asc' && value.direction !== 'desc') return null;
-  const sort = value.sort as LaunchSort | undefined;
-  const direction = value.direction as SortDirection | undefined;
+  if (rawSort !== undefined && !allowedSorts.has(rawSort as LaunchSort)) return null;
+  if (rawDirection !== undefined && rawDirection !== 'asc' && rawDirection !== 'desc') return null;
+  const sort = rawSort as LaunchSort | undefined;
+  const direction = rawDirection as SortDirection | undefined;
   // Only default recency uses the plain block/tx/log cursor. Volume uses a signed
   // cursor; the other metric sorts use an offset cursor, both validated in the store.
-  if (value.cursor && (sort === undefined || sort === 'recent') && (direction === undefined || direction === 'asc')) {
-    try { decodeCursor(value.cursor); } catch { return null; }
+  if (rawCursor && (sort === undefined || sort === 'recent') && (direction === undefined || direction === 'asc')) {
+    try { decodeCursor(rawCursor); } catch { return null; }
   }
   return {
-    limit: Math.min(requested, 100), ...(value.cursor ? { cursor: value.cursor } : {}), ...(id ? { chainId: id } : {}),
-    ...(search ? { search } : {}), ...(value.status ? { status: value.status } : {}), ...(platform ? { platform } : {}),
+    limit: Math.min(requested, 100), ...(rawCursor ? { cursor: rawCursor } : {}), ...(id ? { chainId: id } : {}),
+    ...(search ? { search } : {}), ...(rawStatus ? { status: rawStatus } : {}), ...(platform ? { platform } : {}),
     ...(sort ? { sort } : {}), ...(direction ? { direction } : {}),
   };
 }
@@ -65,17 +92,21 @@ function tokenParams(value: { chainId: string; tokenAddress: string }): { chainI
 
 export function registerLaunchRoutes(app: FastifyInstance, deps: ApiDeps): void {
   // Latest official trades across every launch (the Explore "Transactions" feed).
-  app.get<{ Querystring: Record<string, string | undefined> }>('/v1/transactions', { schema: { response: { 200: pageSchema(globalTransaction) } } }, async (request, reply) => {
+  app.get<{ Querystring: RawQuery }>('/v1/transactions', { schema: { response: { 200: pageSchema(globalTransaction) } } }, async (request, reply) => {
     // chainId may be one id or a comma-separated list, like /v1/launches.
-    const ids = request.query.chainId?.split(',').map(chainId);
-    if (ids?.some((id) => id === null)) return reply.code(400).send({ error: 'Invalid transaction query' });
+    const rawChainId = singleString(request.query.chainId);
+    if (rawChainId === null) return reply.code(400).send({ error: 'Invalid transaction query' });
+    const ids = rawChainId?.split(',').map(chainId);
+    if (ids && (ids.length === 0 || ids.length > MAX_FILTER_ITEMS || ids.some((id) => id === null))) {
+      return reply.code(400).send({ error: 'Invalid transaction query' });
+    }
     const query = listQuery({ ...request.query, chainId: undefined });
     if (!query) return reply.code(400).send({ error: 'Invalid transaction query' });
     if (ids) (query as { chainId?: number | number[] }).chainId = ids as number[];
     if (!deps.data.listAllTransactions) return reply.code(503).send({ error: 'Transactions feed unavailable' });
     return deps.data.listAllTransactions(query);
   });
-  app.get<{ Querystring: Record<string, string | undefined> }>('/v1/launches', { schema: { response: { 200: pageSchema(launchSummary) } } }, async (request, reply) => {
+  app.get<{ Querystring: RawQuery }>('/v1/launches', { schema: { response: { 200: pageSchema(launchSummary) } } }, async (request, reply) => {
     const query = launchListQuery(request.query);
     if (!query) return reply.code(400).send({ error: 'Invalid launch query' });
     try {
@@ -104,7 +135,7 @@ export function registerLaunchRoutes(app: FastifyInstance, deps: ApiDeps): void 
     return launch ?? reply.code(404).send({ error: 'Launch not found' });
     });
 
-  app.get<{ Params: { chainId: string; tokenAddress: string }; Querystring: Record<string, string | undefined> }>(
+  app.get<{ Params: { chainId: string; tokenAddress: string }; Querystring: RawQuery }>(
     '/v1/launches/:chainId/:tokenAddress/trades', { schema: { response: { 200: pageSchema(trade) } } }, async (request, reply) => {
       const identity = tokenParams(request.params);
       const query = listQuery(request.query);
@@ -114,7 +145,7 @@ export function registerLaunchRoutes(app: FastifyInstance, deps: ApiDeps): void 
     },
   );
 
-  app.get<{ Params: { chainId: string; tokenAddress: string }; Querystring: Record<string, string | undefined> }>(
+  app.get<{ Params: { chainId: string; tokenAddress: string }; Querystring: RawQuery }>(
     '/v1/launches/:chainId/:tokenAddress/transactions', { schema: { response: { 200: pageSchema(transaction) } } }, async (request, reply) => {
       const identity = tokenParams(request.params);
       const query = listQuery(request.query);
@@ -124,16 +155,20 @@ export function registerLaunchRoutes(app: FastifyInstance, deps: ApiDeps): void 
     },
   );
 
-  app.get<{ Params: { chainId: string; tokenAddress: string }; Querystring: Record<string, string | undefined> }>(
+  app.get<{ Params: { chainId: string; tokenAddress: string }; Querystring: RawQuery }>(
     '/v1/launches/:chainId/:tokenAddress/history', { schema: { response: { 200: poolHistory } } }, async (request, reply) => {
       const identity = tokenParams(request.params);
       if (!identity) return reply.code(404).send({ error: 'Launch not found' });
-      const range = request.query.range === undefined ? DEFAULT_RANGE : parseRange(request.query.range);
+      const rawRange = singleString(request.query.range);
+      const rawVenue = singleString(request.query.venue);
+      if (rawRange === null) return reply.code(400).send({ error: 'Invalid history range' });
+      if (rawVenue === null) return reply.code(400).send({ error: 'Invalid venue' });
+      const range = rawRange === undefined ? DEFAULT_RANGE : parseRange(rawRange);
       if (!range) return reply.code(400).send({ error: 'Invalid history range' });
       const spec = rangeSpec(range);
-      if (request.query.venue !== undefined && request.query.venue !== 'curve') return reply.code(400).send({ error: 'Invalid venue' });
+      if (rawVenue !== undefined && rawVenue !== 'curve') return reply.code(400).send({ error: 'Invalid venue' });
       if (!deps.data.listLaunchHistory) { reply.code(503); return { error: 'History unavailable' }; }
-      const history = await deps.data.listLaunchHistory(identity.chainId, identity.tokenAddress, { intervalSeconds: spec.intervalSeconds, buckets: spec.buckets, ...(request.query.venue === 'curve' ? { venueKind: 'curve' } : {}) });
+      const history = await deps.data.listLaunchHistory(identity.chainId, identity.tokenAddress, { intervalSeconds: spec.intervalSeconds, buckets: spec.buckets, ...(rawVenue === 'curve' ? { venueKind: 'curve' } : {}) });
       if (!history) return reply.code(404).send({ error: 'Launch not found' });
       return history;
     },
@@ -159,28 +194,37 @@ export function registerLaunchRoutes(app: FastifyInstance, deps: ApiDeps): void 
     },
   );
 
-  app.get<{ Params: { chainId: string; tokenAddress: string }; Querystring: Record<string, string | undefined> }>(
+  app.get<{ Params: { chainId: string; tokenAddress: string }; Querystring: RawQuery }>(
     '/v1/launches/:chainId/:tokenAddress/candles', { schema: { response: { 200: { type: 'object', properties: { items: { type: 'array', items: candle }, complete: { type: 'boolean' } } } } } }, async (request, reply) => {
       const identity = tokenParams(request.params);
-      const range = request.query.range === undefined ? null : parseRange(request.query.range);
-      if (request.query.range !== undefined && !range) return reply.code(400).send({ error: 'Invalid candle range' });
-      const interval = range ? rangeSpec(range).intervalSeconds : request.query.intervalSeconds === undefined ? 60 : Number(request.query.intervalSeconds);
-      const before = request.query.before === undefined ? undefined : Number(request.query.before);
+      const rawRange = singleString(request.query.range);
+      const rawInterval = singleString(request.query.intervalSeconds);
+      const rawBefore = singleString(request.query.before);
+      const rawCurrency = singleString(request.query.currency);
+      const rawVenue = singleString(request.query.venue);
       if (!identity) return reply.code(404).send({ error: 'Launch not found' });
+      if (rawRange === null) return reply.code(400).send({ error: 'Invalid candle range' });
+      const range = rawRange === undefined ? null : parseRange(rawRange);
+      if (rawRange !== undefined && !range) return reply.code(400).send({ error: 'Invalid candle range' });
+      if (rawInterval === null || (rawInterval !== undefined && !/^\d+$/.test(rawInterval))) return reply.code(400).send({ error: 'Invalid candle interval' });
+      const interval = range ? rangeSpec(range).intervalSeconds : rawInterval === undefined ? 60 : Number(rawInterval);
       if (![60, 300, 900, 3600, 14400, 86400].includes(interval)) return reply.code(400).send({ error: 'Invalid candle interval' });
-      if (before !== undefined && (!/^\d+$/.test(request.query.before!) || !Number.isSafeInteger(before) || before < 1)) {
+      if (rawBefore === null) return reply.code(400).send({ error: 'Invalid candle boundary' });
+      const before = rawBefore === undefined ? undefined : Number(rawBefore);
+      if (before !== undefined && (!/^\d+$/.test(rawBefore!) || !Number.isSafeInteger(before) || before < 1 || before > MAX_PG_INT)) {
         return reply.code(400).send({ error: 'Invalid candle boundary' });
       }
-      const currency = request.query.currency ?? 'quote';
+      if (rawCurrency === null) return reply.code(400).send({ error: 'Invalid candle currency' });
+      const currency = rawCurrency ?? 'quote';
       if (currency !== 'quote' && currency !== 'usd') return reply.code(400).send({ error: 'Invalid candle currency' });
       // USD candles are stored for the five range buckets only; the legacy 15-minute size is not carried over.
       if (currency === 'usd' && interval === 900) return reply.code(400).send({ error: 'Invalid candle interval' });
-      if (request.query.venue !== undefined && request.query.venue !== 'curve') return reply.code(400).send({ error: 'Invalid venue' });
+      if (rawVenue === null || (rawVenue !== undefined && rawVenue !== 'curve')) return reply.code(400).send({ error: 'Invalid venue' });
       // USD candles come from the launch-wide cache, which has no venue dimension.
-      if (request.query.venue !== undefined && currency === 'usd') return reply.code(400).send({ error: 'USD candles are not available per venue' });
+      if (rawVenue !== undefined && currency === 'usd') return reply.code(400).send({ error: 'USD candles are not available per venue' });
       const page = currency === 'usd'
         ? await deps.data.listUsdCandles(identity.chainId, identity.tokenAddress, interval, before)
-        : await deps.data.listCandles(identity.chainId, identity.tokenAddress, interval, before, request.query.venue === 'curve' ? 'curve' : undefined);
+        : await deps.data.listCandles(identity.chainId, identity.tokenAddress, interval, before, rawVenue === 'curve' ? 'curve' : undefined);
       const items = range ? trimToRange(page.items as readonly { bucketStart: number }[], range, Math.floor(Date.now() / 1000)) as unknown as typeof page.items : page.items;
       return { ...page, items };
     },

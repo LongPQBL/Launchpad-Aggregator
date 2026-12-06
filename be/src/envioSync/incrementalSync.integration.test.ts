@@ -24,17 +24,22 @@ const envioPool = new Pool({ connectionString: databaseUrl });
 const rawLaunchTable = 'envio_fixture_incremental."RawLaunch"';
 const rawSwapTable = 'envio_fixture_incremental."RawSwap"';
 const rawLaunchV2Table = 'envio_fixture_incremental."RawLaunchV2"';
+const rawLaunchV3Table = 'envio_fixture_incremental."RawLaunchV3"';
 const rawLifecycleTable = 'envio_fixture_incremental."RawLifecycleTransition"';
 const rawV4InitializeTable = 'envio_fixture_incremental."RawV4Initialize"';
+const rawV4SwapTable = 'envio_fixture_incremental."RawV4Swap"';
 const chainId = 4663; // hydrateV1Launch binds launch.chainId from the factory source, always 4663 — not test-swappable.
 const legacyFactory = getPonsFactorySources().find((factory) => factory.id === 'pons-v1-legacy')!.factory;
-const v2Factory = getPonsFactorySources()[2]!;
+const v2Factory = getPonsFactorySources().find((factory) => factory.version === 'v2')!;
+const v3Factory = getPonsFactorySources().find((factory) => factory.version === 'v3')!;
 const weth = '0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73';
 const PONS_HOOK = '0xe5e702641ea86f4ae6cc3cdaed2b886f976be044';
+const PONS_V3_HOOK = '0xb496109611aafb4f4b3792fff19f7bc80e5d65cc';
 const zeroAddress = '0x0000000000000000000000000000000000000000';
 const tables = {
   'v1-launch': rawLaunchTable, 'v1-swap': rawSwapTable, 'v2-launch': rawLaunchV2Table,
-  'v2-lifecycle': rawLifecycleTable, 'v4-initialize': rawV4InitializeTable,
+  'v3-launch': rawLaunchV3Table,
+  'v2-lifecycle': rawLifecycleTable, 'v4-initialize': rawV4InitializeTable, 'v4-swap': rawV4SwapTable,
 };
 
 const testTokens: string[] = [];
@@ -66,13 +71,21 @@ beforeAll(async () => {
   await envioPool.query(`CREATE TABLE IF NOT EXISTS ${rawLaunchV2Table} (
     id text primary key, "chainId" int, "tokenAddress" text, "curveAddress" text, "deployerAddress" text,
     "pairTokenAddress" text, "blockNumber" numeric, "blockHash" text, "txHash" text, "logIndex" int)`);
+  await envioPool.query(`CREATE TABLE IF NOT EXISTS ${rawLaunchV3Table} (
+    id text primary key, "chainId" int, "tokenAddress" text, "deployerAddress" text, "pairTokenAddress" text,
+    "factoryAddress" text, "hookAddress" text, "launchConfigId" numeric, "positionId" numeric, "startTick" int,
+    "blockNumber" numeric, "blockHash" text, "txHash" text, "logIndex" int)`);
   await envioPool.query(`CREATE TABLE IF NOT EXISTS ${rawLifecycleTable} (
     id text primary key, "chainId" int, "tokenAddress" text, phase int, kind text,
     "blockNumber" numeric, "blockHash" text, "txHash" text, "logIndex" int)`);
   await envioPool.query(`CREATE TABLE IF NOT EXISTS ${rawV4InitializeTable} (
     id text primary key, "chainId" int, "poolId" text, currency0 text, currency1 text, fee int, "tickSpacing" int,
     hooks text, "sqrtPriceX96" numeric, tick int, "blockNumber" numeric, "blockHash" text, "txHash" text, "logIndex" int)`);
-  await envioPool.query(`TRUNCATE ${rawLaunchTable}, ${rawSwapTable}, ${rawLaunchV2Table}, ${rawLifecycleTable}, ${rawV4InitializeTable}`);
+  await envioPool.query(`CREATE TABLE IF NOT EXISTS ${rawV4SwapTable} (
+    id text primary key, "chainId" int, "poolId" text, sender text, "txFrom" text, amount0 numeric, amount1 numeric,
+    "sqrtPriceX96" numeric, liquidity numeric, tick int, fee int, "blockNumber" numeric, "blockHash" text,
+    "txHash" text, "logIndex" int, "timestamp" int)`);
+  await envioPool.query(`TRUNCATE ${rawLaunchTable}, ${rawSwapTable}, ${rawLaunchV2Table}, ${rawLaunchV3Table}, ${rawLifecycleTable}, ${rawV4InitializeTable}, ${rawV4SwapTable}`);
 });
 
 // Every test reads its own stream from genesis (via resetCursor), so a row left over from an earlier
@@ -81,7 +94,7 @@ beforeAll(async () => {
 // (chainId, stream) only, so a leftover row would otherwise be claimed (and "resolved" as
 // gone-from-raw, since the fixture truncate above removes its raw row too) by an unrelated test.
 beforeEach(async () => {
-  await envioPool.query(`TRUNCATE ${rawLaunchTable}, ${rawSwapTable}, ${rawLaunchV2Table}, ${rawLifecycleTable}, ${rawV4InitializeTable}`);
+  await envioPool.query(`TRUNCATE ${rawLaunchTable}, ${rawSwapTable}, ${rawLaunchV2Table}, ${rawLaunchV3Table}, ${rawLifecycleTable}, ${rawV4InitializeTable}, ${rawV4SwapTable}`);
   await db.delete(unresolvedEvents).where(eq(unresolvedEvents.chainId, chainId));
 });
 
@@ -614,30 +627,44 @@ describe('repriceNullPricedTrades (final review, Critical 2)', () => {
     expect(secondPass).toBe(0);
   });
 
-  it('never touches a curve/buyback trade, which is null by design regardless of decimals', async () => {
+  it('reprices null-priced CurveBuy/CurveSell trades with exact execution price once decimals resolve, leaving BuybackLocked untouched', async () => {
     await resetCursor('v2-launch', 'history');
     const { token, poolAddress: curveAddress, txHash: launchTxHash } = freshToken();
     await envioPool.query(`INSERT INTO ${rawLaunchV2Table} VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
       [`reprice-v2-${token}`, chainId, token, curveAddress, '0xb9f5f4ea1af1f5d3678470eb98e8fbdcadeb24b0', zeroAddress,
         100, `0x${'a7'.repeat(32)}`, launchTxHash, 1]);
     await applyEnvioPage(envioPool, db, { chainId, stream: 'v2-launch', lane: 'history', fence: 500n, limit: 10, tables });
+    await db.update(launches).set({ tokenDecimals: 18 }).where(and(eq(launches.chainId, chainId), eq(launches.tokenAddress, token)));
     const launch = await lookupLaunch(db, chainId, token);
     await db.insert(venues).values({
       id: `curve-${token}`, chainId, tokenAddress: token, kind: 'curve', ref: curveAddress,
       sourceId: 'pons-v2-curve', sourceLogId: null, effectiveFromBlock: 100n, official: true,
     });
-    await db.insert(trades).values({
-      chainId, tokenAddress: token, venueId: `curve-${token}`, blockNumber: 105n, blockHash: `0x${'e1'.repeat(32)}`,
-      txHash: `0x${'e2'.repeat(32)}`, logIndex: 1, timestamp: 1_700_000_100, side: 'buy',
-      tokenAmountRaw: '1000000000000000000', quoteAmountRaw: '2000000000000000000',
-      quoteAssetAddress: zeroAddress, sourceEvent: 'CurveBuy', activityKind: 'user_trade',
-      priceNumeratorRaw: null, priceDenominatorRaw: null, traderAddress: zeroAddress,
-    });
+    await db.insert(trades).values([
+      {
+        chainId, tokenAddress: token, venueId: `curve-${token}`, blockNumber: 105n, blockHash: `0x${'e1'.repeat(32)}`,
+        txHash: `0x${'e2'.repeat(32)}`, logIndex: 1, timestamp: 1_700_000_100, side: 'buy',
+        tokenAmountRaw: '1000000000000000000', quoteAmountRaw: '2000000000000000000',
+        quoteAssetAddress: zeroAddress, sourceEvent: 'CurveBuy', activityKind: 'user_trade',
+        priceNumeratorRaw: null, priceDenominatorRaw: null, traderAddress: zeroAddress,
+      },
+      {
+        chainId, tokenAddress: token, venueId: `curve-${token}`, blockNumber: 106n, blockHash: `0x${'e3'.repeat(32)}`,
+        txHash: `0x${'e4'.repeat(32)}`, logIndex: 2, timestamp: 1_700_000_101, side: 'buy',
+        tokenAmountRaw: '1000000000000000000', quoteAmountRaw: '2000000000000000000',
+        quoteAssetAddress: zeroAddress, sourceEvent: 'BuybackLocked', activityKind: 'protocol_buyback',
+        priceNumeratorRaw: null, priceDenominatorRaw: null, traderAddress: zeroAddress,
+      },
+    ]);
 
     const repricedCount = await repriceNullPricedTrades(envioPool, db, launch!, tables);
-    expect(repricedCount).toBe(0);
-    const [tradeRow] = await db.select().from(trades).where(and(eq(trades.chainId, chainId), eq(trades.tokenAddress, token)));
-    expect(tradeRow!.priceNumeratorRaw).toBeNull();
+    expect(repricedCount).toBe(1);
+    const rows = await db.select().from(trades).where(and(eq(trades.chainId, chainId), eq(trades.tokenAddress, token)));
+    const buyRow = rows.find((r) => r.sourceEvent === 'CurveBuy');
+    const buybackRow = rows.find((r) => r.sourceEvent === 'BuybackLocked');
+    expect(buyRow!.priceNumeratorRaw).toBe((2_000_000_000_000_000_000n * 10n ** 18n).toString());
+    expect(buyRow!.priceDenominatorRaw).toBe((1_000_000_000_000_000_000n * 10n ** 18n).toString());
+    expect(buybackRow!.priceNumeratorRaw).toBeNull();
   });
 });
 
@@ -748,5 +775,72 @@ describe('applyLiveRows', () => {
     const result = await applyLiveRows(db, chainId, [liveSwap('0x20ffff000000000000000000000000000000ffff', 'unknown-pool', 120)]);
     expect(result).toMatchObject({ applied: 0, unresolved: 1, outcomes: ['unresolved'] });
     expect(await db.select().from(unresolvedEvents).where(eq(unresolvedEvents.chainId, chainId))).toHaveLength(queuedBefore.length);
+  });
+});
+
+describe('Pons V3 instant-launch incremental sync', () => {
+  it('applies RawLaunchV3 -> RawV4Initialize -> RawV4Swap end-to-end and advances V3 source coverage', async () => {
+    const token = '0x38781b467b5f518a0d8477fb00371e9ebac5f6b5';
+    const poolId = '0x600843f0caaa21ff86070de1b8a933d3ae17a9d6bc07d486748b7b16f0359cd4';
+    const txHash = '0x5fddc2ffd9f25b65144b006c8a02618bcd1b06cd7d189ef25b135a20d4c96347';
+    const blockHash = '0x123d22cfca3bfca91f90bc856ab666db112288d47c6f86844271cb0a94ac5c1b';
+    const block = 131336945n;
+    testTokens.push(token);
+
+    for (const s of ['v3-launch', 'v4-initialize', 'v4-swap'] as const) {
+      await resetCursor(s, 'history');
+    }
+    await envioPool.query(
+      `INSERT INTO ${rawLaunchV3Table} (id, "chainId", "tokenAddress", "deployerAddress", "pairTokenAddress", "factoryAddress", "hookAddress", "launchConfigId", "positionId", "startTick", "blockNumber", "blockHash", "txHash", "logIndex")
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+      ['v3-launch-1', chainId, token, '0xbe2da3f2d3cdea2d281329b792bb1d8ccf965c79', zeroAddress,
+        v3Factory.factory.toLowerCase(), PONS_V3_HOOK, '0', '4438641', 202000, block.toString(), blockHash, txHash, 23],
+    );
+    await envioPool.query(
+      `INSERT INTO ${rawV4InitializeTable} (id, "chainId", "poolId", currency0, currency1, fee, "tickSpacing", hooks, "sqrtPriceX96", tick, "blockNumber", "blockHash", "txHash", "logIndex")
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+      ['v3-init-1', chainId, poolId, zeroAddress, token, 0, 200, PONS_V3_HOOK,
+        '1927678248329847372080333878109930', 202000, block.toString(), blockHash, txHash, 6],
+    );
+    await envioPool.query(
+      `INSERT INTO ${rawV4SwapTable} (id, "chainId", "poolId", sender, "txFrom", amount0, amount1, "sqrtPriceX96", liquidity, tick, fee, "blockNumber", "blockHash", "txHash", "logIndex", "timestamp")
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+      ['v3-swap-1', chainId, poolId, '0x1111111111111111111111111111111111111111', '0xbe2da3f2d3cdea2d281329b792bb1d8ccf965c79',
+        '-10000000000000000', '5000000000000000000000000', '1927678248329847372080333878109930', '0', 0, 0,
+        block.toString(), blockHash, txHash, 18, 1796548144],
+    );
+
+    const r1 = await applyEnvioPage(envioPool, db, { chainId, stream: 'v3-launch', lane: 'history', fence: block, limit: 100, tables, includeV3: true });
+    expect(r1.applied).toBe(1);
+    // Simulate core metadata decimals resolved before V4 swap hydration
+    await db.update(launches).set({ name: 'Asian Lives Matter', symbol: 'ALM', tokenDecimals: 18 })
+      .where(and(eq(launches.chainId, chainId), eq(launches.tokenAddress, token)));
+
+    const r2 = await applyEnvioPage(envioPool, db, { chainId, stream: 'v4-initialize', lane: 'history', fence: block, limit: 100, tables, includeV3: true });
+    expect(r2.applied).toBe(1);
+
+    const r3 = await applyEnvioPage(envioPool, db, { chainId, stream: 'v4-swap', lane: 'history', fence: block, limit: 100, tables, includeV3: true });
+    expect(r3.applied).toBe(1);
+
+    const [launchRow] = await db.select().from(launches).where(and(eq(launches.chainId, chainId), eq(launches.tokenAddress, token)));
+    expect(launchRow).toMatchObject({ protocolVersion: 'v3', lifecycleStatus: 'graduated', sourceId: 'pons-v3', v4PoolFee: 0, v4TickSpacing: 200 });
+
+    const [venueRow] = await db.select().from(venues).where(and(eq(venues.chainId, chainId), eq(venues.tokenAddress, token)));
+    expect(venueRow).toMatchObject({ kind: 'v4_pool', ref: poolId, sourceId: `pons-v3-v4:${poolId}`, official: true });
+
+    const tradeRows = await db.select().from(trades).where(and(eq(trades.chainId, chainId), eq(trades.tokenAddress, token)));
+    expect(tradeRows).toHaveLength(1);
+    expect(tradeRows[0]).toMatchObject({ side: 'buy', activityKind: 'user_trade', sourceEvent: 'Swap' });
+    expect(tradeRows[0]!.priceNumeratorRaw).not.toBeNull();
+
+    await syncSourceCoverage(db, chainId, block, true);
+    const [v3Source] = await db.select().from(sources).where(eq(sources.id, 'pons-v3'));
+    const [v3PoolSource] = await db.select().from(sources).where(eq(sources.id, `pons-v3-v4:${poolId}`));
+    expect(v3Source?.status).toBe('caught_up');
+    expect(v3PoolSource?.status).toBe('caught_up');
+    await db.delete(trades).where(and(eq(trades.chainId, chainId), eq(trades.tokenAddress, token)));
+    await db.delete(venues).where(and(eq(venues.chainId, chainId), eq(venues.tokenAddress, token)));
+    await db.delete(launches).where(and(eq(launches.chainId, chainId), eq(launches.tokenAddress, token)));
+    await db.delete(sources).where(eq(sources.id, `pons-v3-v4:${poolId}`));
   });
 });

@@ -1,5 +1,22 @@
 import { describe, expect, it } from 'vitest';
-import { formatPriceRational, formatRational, multiplyRationalByUsd } from './price.js';
+import { formatPriceRational, formatRational, multiplyRationalByUsd, parseRawBigInt } from './price.js';
+
+describe('parseRawBigInt', () => {
+  it('parses integer strings and strips exact PostgreSQL numeric trailing zeros', () => {
+    expect(parseRawBigInt('123456789012345678901234567890')).toBe(123456789012345678901234567890n);
+    expect(parseRawBigInt('900000000000000000000000000.0000000000')).toBe(900000000000000000000000000n);
+    expect(parseRawBigInt(' 42.0 ')).toBe(42n);
+  });
+
+  it('rejects genuine non-zero fractional values, empty strings, and hex literals', () => {
+    expect(() => parseRawBigInt('42.5')).toThrow();
+    expect(() => parseRawBigInt('100.0001')).toThrow();
+    expect(() => parseRawBigInt('')).toThrow();
+    expect(() => parseRawBigInt('   ')).toThrow();
+    expect(() => parseRawBigInt('.000')).toThrow();
+    expect(() => parseRawBigInt('0x10')).toThrow();
+  });
+});
 
 describe('formatPriceRational', () => {
   it('matches formatRational for normal prices >= 1e-12', () => {

@@ -6,7 +6,7 @@ import type { Trade } from '../domain/types.js';
 import { getAllFactorySources, getBaseSourceIds, getLaunchpadSourcePlatform, getV4SourceIdPrefixes } from '../launchpads/registry.js';
 import { readLaunchParityCoverage } from '../coverage/repairRanges.js';
 import { launchCoverageSql, readSafeHead } from '../coverage/launchCoverageSql.js';
-import { formatPriceRational, multiplyRationalByUsd } from '../market/price.js';
+import { formatPriceRational, multiplyRationalByUsd, parseRawBigInt } from '../market/price.js';
 import { buildOfficialCandles, computePriceChange } from '../market/aggregate.js';
 import { read52WeekHighLowFromCandles, read52WeekHighLowUsd } from '../market/candleStats.js';
 import { readUsdPrice, type UsdPriceClient } from '../market/usdPricing.js';
@@ -21,7 +21,7 @@ import { getQuoteFeedRegistryForChain } from '../market/quoteFeedRegistry.js';
 import { decodeVolumeCursor, encodeVolumeCursor } from './volumeCursor.js';
 import { readVolumeRankingPage } from '../market/launchVolume/ranking.js';
 import { assertVolumeRankingAvailable } from '../market/launchVolume/state.js';
-import { computeFdvUsd, readTotalSupply } from '../market/tokenStats.js';
+import { computeFdvUsd, readSupplyInfo, type TokenSupplyInfo } from '../market/tokenStats.js';
 import { intervalTtlMemo } from '../charts/intervalMemo.js';
 import { isRollupBackfilled } from '../charts/rollupState.js';
 import { ttlMemo } from './ttlMemo.js';
@@ -82,15 +82,27 @@ const NULL_STATS: StatsFields = { fdvUsd: null, marketCapUsd: null, priceUsd: nu
 // The launch page recomputes these per request; the RPC answers change on the scale of minutes, and
 // the page is re-fetched on every visit, so a short per-(pool, client) cache keeps repeat loads fast.
 const CHAIN_READ_TTL_MS = 60_000;
+const USD_PRICE_TTL_MS = 15_000;
+const SUPPLY_READ_TTL_MS = 300_000;
 // An announced change drops cached history only if it was computed this long ago: a second announcement shortly after the first
 // (the sync's, then the candle worker's) must still be able to replace an answer that was computed from the not yet rebuilt buckets.
 const usdPriceMemos = new WeakMap<Pool, WeakMap<UsdPriceClient, ReturnType<typeof ttlMemo<string, Awaited<ReturnType<typeof readUsdPrice>>>>>>();
-const totalSupplyMemos = new WeakMap<UsdPriceClient, ReturnType<typeof ttlMemo<string, bigint | null>>>();
+const supplyInfoMemos = new WeakMap<UsdPriceClient, ReturnType<typeof ttlMemo<string, TokenSupplyInfo | null>>>();
+const TRANSIENT_TVL_REASONS = new Set(['rpc_behind_launch', 'chain_read_failed', 'quote_price_read_failed', 'onchain_read_failed']);
+
 function cachedUsdPrice(pool: Pool, client: UsdPriceClient, chainId: number, quoteAssetAddress: string) {
   let byClient = usdPriceMemos.get(pool);
   if (!byClient) { byClient = new WeakMap(); usdPriceMemos.set(pool, byClient); }
   let memo = byClient.get(client);
-  if (!memo) { memo = ttlMemo((key: string) => { const [chain, quote] = key.split(':'); return readUsdPrice(pool, client, Number(chain), quote!); }, CHAIN_READ_TTL_MS); byClient.set(client, memo); }
+  if (!memo) {
+    memo = ttlMemo(
+      (key: string) => { const [chain, quote] = key.split(':'); return readUsdPrice(pool, client, Number(chain), quote!); },
+      USD_PRICE_TTL_MS,
+      Date.now,
+      { shouldCache: (v) => v !== null },
+    );
+    byClient.set(client, memo);
+  }
   return memo(`${chainId}:${quoteAssetAddress}`);
 }
 // The quote asset's own USD price for the launch detail. Unlike priceUsd it does not depend on the
@@ -109,12 +121,23 @@ function cachedTvl(pool: Pool, client: UsdPriceClient, row: Row): Promise<TvlFie
   let byClient = tvlMemos.get(pool);
   if (!byClient) { byClient = new WeakMap(); tvlMemos.set(pool, byClient); }
   let memo = byClient.get(client);
-  if (!memo) { memo = ttlMemo((_key: string, launchRow: Row) => computeTvl(pool, client, launchRow), CHAIN_READ_TTL_MS); byClient.set(client, memo); }
+  if (!memo) {
+    memo = ttlMemo(
+      (_key: string, launchRow: Row) => computeTvl(pool, client, launchRow),
+      CHAIN_READ_TTL_MS,
+      Date.now,
+      { shouldCache: (v) => !TRANSIENT_TVL_REASONS.has(v.tvlUnavailableReason ?? '') },
+    );
+    byClient.set(client, memo);
+  }
   return memo(`${number(row.chain_id)}:${string(row.token_address)}`, row);
 }
-function cachedTotalSupply(client: UsdPriceClient, tokenAddress: string) {
-  let memo = totalSupplyMemos.get(client);
-  if (!memo) { memo = ttlMemo((token: string) => readTotalSupply(client, token as Address), CHAIN_READ_TTL_MS); totalSupplyMemos.set(client, memo); }
+function cachedSupplyInfo(client: UsdPriceClient, tokenAddress: string) {
+  let memo = supplyInfoMemos.get(client);
+  if (!memo) {
+    memo = ttlMemo((token: string) => readSupplyInfo(client, token as Address), SUPPLY_READ_TTL_MS, Date.now, { shouldCache: (v) => v !== null });
+    supplyInfoMemos.set(client, memo);
+  }
   return memo(tokenAddress);
 }
 
@@ -127,10 +150,9 @@ function statsForCoverage(stored: StatsFields | undefined): StatsFields {
 }
 
 // The launch's current official venue: the curve until sweep, then its verified pool. Null when it has none the readers understand.
-// A V4 venue's fee and tick spacing come from the launch when it knows them, otherwise from the verified pool catalog row (the Envio
-// sync learns them from the pool's Initialize event and never writes them onto the launch).
-async function currentOfficialVenue(pool: Pool, row: Row): Promise<{ kind: VenueAmountInput['kind']; ref: string; v4PoolFee: number | null; v4TickSpacing: number | null; v4Hooks: string | null } | null> {
-  const venueResult = await pool.query(`SELECT v.kind, v.ref, c.fee AS catalog_fee, c.tick_spacing AS catalog_tick_spacing, c.hooks AS catalog_hooks
+// A V4 venue's fee, tick spacing, and hook come from the launch when it knows them, otherwise from the verified pool catalog row.
+async function currentOfficialVenue(pool: Pool, row: Row): Promise<{ kind: VenueAmountInput['kind']; ref: string; effectiveFromBlock: bigint; v4PoolFee: number | null; v4TickSpacing: number | null; v4Hooks: string | null } | null> {
+  const venueResult = await pool.query(`SELECT v.kind, v.ref, v.effective_from_block, c.fee AS catalog_fee, c.tick_spacing AS catalog_tick_spacing, c.hooks AS catalog_hooks
     FROM venues v LEFT JOIN pool_catalog c ON v.kind = 'v4_pool' AND c.chain_id = v.chain_id AND c.protocol = 'uniswap_v4'
       AND c.pool_id = lower(v.ref) AND c.verified = true
     WHERE v.chain_id = $1 AND v.token_address = $2 AND v.official = true AND v.effective_to_block IS NULL
@@ -142,9 +164,21 @@ async function currentOfficialVenue(pool: Pool, row: Row): Promise<{ kind: Venue
   const launchFee = row.v4_pool_fee === null || row.v4_pool_fee === undefined ? null : number(row.v4_pool_fee);
   const launchSpacing = row.v4_tick_spacing === null || row.v4_tick_spacing === undefined ? null : number(row.v4_tick_spacing);
   return { kind: kind as VenueAmountInput['kind'], ref: string(current.ref),
+    effectiveFromBlock: BigInt(string(current.effective_from_block)),
     v4PoolFee: launchFee ?? (current.catalog_fee === null ? null : number(current.catalog_fee)),
     v4TickSpacing: launchSpacing ?? (current.catalog_tick_spacing === null ? null : number(current.catalog_tick_spacing)),
-    v4Hooks: nullableString(current.catalog_hooks) };
+    v4Hooks: nullableString(row.v4_hooks) ?? nullableString(current.catalog_hooks) };
+}
+
+function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+function minBlockForLaunchVenue(row: Row, venue: { effectiveFromBlock: bigint } | null): bigint | null {
+  const launchBlock = row.launch_block !== undefined && row.launch_block !== null ? BigInt(string(row.launch_block)) : null;
+  const venueBlock = venue?.effectiveFromBlock ?? null;
+  if (launchBlock !== null && venueBlock !== null) return venueBlock > launchBlock ? venueBlock : launchBlock;
+  return venueBlock ?? launchBlock;
 }
 
 // For a launch with no priced trade yet: its price is still defined by the official venue's own state (initial reserves or pool price).
@@ -153,7 +187,10 @@ async function computeVenueSpotPrice(pool: Pool, rpcClient: UsdPriceClient, row:
   try {
     const [venue, blockNumber] = await Promise.all([currentOfficialVenue(pool, row), rpcClient.getBlockNumber()]);
     if (!venue) return null;
+    const minBlock = minBlockForLaunchVenue(row, venue);
+    if (minBlock !== null && blockNumber < minBlock) return null;
     return await readVenueSpotPrice(rpcClient as never, { ...venue, chainId: number(row.chain_id), platform: string(row.platform),
+      protocolVersion: string(row.protocol_version),
       token: string(row.token_address), quote: string(row.quote_asset_address),
       blockNumber, tokenDecimals: number(row.token_decimals), quoteDecimals: number(row.quote_asset_decimals) });
   } catch { return null; }
@@ -161,7 +198,10 @@ async function computeVenueSpotPrice(pool: Pool, rpcClient: UsdPriceClient, row:
 const spotMemos = new WeakMap<UsdPriceClient, ReturnType<typeof ttlMemo<string, { numerator: bigint; denominator: bigint } | null, { pool: Pool; row: Row }>>>();
 function cachedVenueSpotPrice(pool: Pool, client: UsdPriceClient, row: Row) {
   let memo = spotMemos.get(client);
-  if (!memo) { memo = ttlMemo((_key: string, arg: { pool: Pool; row: Row }) => computeVenueSpotPrice(arg.pool, client, arg.row), CHAIN_READ_TTL_MS); spotMemos.set(client, memo); }
+  if (!memo) {
+    memo = ttlMemo((_key: string, arg: { pool: Pool; row: Row }) => computeVenueSpotPrice(arg.pool, client, arg.row), CHAIN_READ_TTL_MS, Date.now, { shouldCache: (v) => v !== null });
+    spotMemos.set(client, memo);
+  }
   return memo(`${number(row.chain_id)}:${string(row.token_address)}`, { pool, row });
 }
 
@@ -172,40 +212,48 @@ async function computeTvl(pool: Pool, rpcClient: UsdPriceClient, row: Row): Prom
   }
   try {
     const venue = await currentOfficialVenue(pool, row);
+    const minBlockNumber = minBlockForLaunchVenue(row, venue);
     return await readCurrentTvl(pool, rpcClient, { chainId: number(row.chain_id), platform: string(row.platform),
       token: string(row.token_address),
       quote: string(row.quote_asset_address), tokenDecimals: number(row.token_decimals),
       quoteDecimals: number(row.quote_asset_decimals), protocolVersion: string(row.protocol_version),
       factory: string(row.factory_address), lifecycleStatus: string(row.lifecycle_status),
       venue: venue && { kind: venue.kind, ref: venue.ref },
-      v4PoolFee: venue?.v4PoolFee ?? null, v4TickSpacing: venue?.v4TickSpacing ?? null, v4Hooks: venue?.v4Hooks ?? null });
+      v4PoolFee: venue?.v4PoolFee ?? null, v4TickSpacing: venue?.v4TickSpacing ?? null, v4Hooks: venue?.v4Hooks ?? null,
+      minBlockNumber });
   } catch { return { ...NULL_TVL, tvlUnavailableReason: 'onchain_read_failed' }; }
 }
 
 // TVL reads current chain state independently of historical trade coverage. FDV and 52W extrema
 // retain their existing coverage gate. An RPC error in either path cannot erase the other.
 export async function computeStats(pool: Pool, rpcClient: UsdPriceClient | undefined, row: Row,
-  complete: boolean): Promise<StatsFields> {
+  complete: boolean, options: { freshTvl?: boolean } = {}): Promise<StatsFields> {
   // Started now so the TVL reads run alongside the price and supply reads below, not after them.
-  const tvlPromise = rpcClient ? cachedTvl(pool, rpcClient, row) : Promise.resolve(NULL_TVL);
+  // Live trade recomputations pass freshTvl: true so a 60s in-memory cache never masks the just-landed trade.
+  const tvlPromise = rpcClient
+    ? (options.freshTvl ? computeTvl(pool, rpcClient, row) : cachedTvl(pool, rpcClient, row))
+    : Promise.resolve(NULL_TVL);
   // The latest indexed trade and the 52-week range cannot be presented as current/complete
   // while an official source is behind the safe head. Match priceQuote's coverage rule.
   if (!rpcClient || !complete) return { ...NULL_STATS, ...(await tvlPromise) };
   try {
-    const [usdPrice, totalSupply, priceResult] = await Promise.all([
+    const [usdPrice, supplyInfo, priceResult] = await Promise.all([
       cachedUsdPrice(pool, rpcClient, number(row.chain_id), string(row.quote_asset_address)),
-      cachedTotalSupply(rpcClient, string(row.token_address)),
+      cachedSupplyInfo(rpcClient, string(row.token_address)),
       pool.query(`SELECT t.price_numerator_raw, t.price_denominator_raw FROM trades t JOIN venues v ON v.id = t.venue_id
         WHERE t.chain_id = $1 AND t.token_address = $2 AND v.official = true
-          AND t.price_numerator_raw IS NOT NULL AND t.price_denominator_raw IS NOT NULL
+          AND t.price_numerator_raw IS NOT NULL AND t.price_denominator_raw IS NOT NULL AND t.price_denominator_raw::numeric > 0
         ORDER BY t.block_number DESC, t.log_index DESC LIMIT 1`, [number(row.chain_id), string(row.token_address)]),
     ]);
     const priceRow = priceResult.rows[0] as Row | undefined;
     // Until the first priced trade, the price is what the official venue's own state says (the curve's initial reserves, a pool's price).
-    const venuePrice = priceRow ? { numerator: BigInt(string(priceRow.price_numerator_raw)), denominator: BigInt(string(priceRow.price_denominator_raw)) }
+    const venuePrice = priceRow ? { numerator: parseRawBigInt(priceRow.price_numerator_raw), denominator: parseRawBigInt(priceRow.price_denominator_raw) }
       : await cachedVenueSpotPrice(pool, rpcClient, row);
-    const fdvUsd = totalSupply !== null && row.token_decimals !== null
-      ? computeFdvUsd(totalSupply, number(row.token_decimals), venuePrice?.numerator ?? null, venuePrice?.denominator ?? null,
+    const fdvUsd = supplyInfo !== null && row.token_decimals !== null
+      ? computeFdvUsd(supplyInfo.totalSupply, number(row.token_decimals), venuePrice?.numerator ?? null, venuePrice?.denominator ?? null,
+        usdPrice?.priceUsd ?? null) : null;
+    const marketCapUsd = supplyInfo !== null && row.token_decimals !== null
+      ? computeFdvUsd(supplyInfo.circulatingSupply, number(row.token_decimals), venuePrice?.numerator ?? null, venuePrice?.denominator ?? null,
         usdPrice?.priceUsd ?? null) : null;
     // Exact BigInt rational * quote USD price, formatted as a plain decimal string (no scientific notation).
     const priceUsd = venuePrice && usdPrice
@@ -225,7 +273,7 @@ export async function computeStats(pool: Pool, rpcClient: UsdPriceClient | undef
     const pricedPoint = (condition: string, order: 'ASC' | 'DESC', args: unknown[]) => pool.query(`SELECT t.price_numerator_raw, t.price_denominator_raw, t.timestamp
         FROM trades t JOIN venues v ON v.id = t.venue_id
         WHERE t.chain_id = $1 AND t.token_address = $2 AND v.official = true AND ${condition}
-          AND t.price_numerator_raw IS NOT NULL AND t.price_denominator_raw IS NOT NULL
+          AND t.price_numerator_raw IS NOT NULL AND t.price_denominator_raw IS NOT NULL AND t.price_denominator_raw::numeric > 0
         ORDER BY t.timestamp ${order}, t.block_number ${order}, t.log_index ${order} LIMIT 1`,
     [number(row.chain_id), string(row.token_address), ...args]);
     const [baseline, firstInDay, atHourAgo, latestPriced] = await Promise.all([
@@ -234,7 +282,7 @@ export async function computeStats(pool: Pool, rpcClient: UsdPriceClient | undef
       pricedPoint('t.timestamp <= $3 AND t.timestamp >= $4', 'DESC', [nowSeconds - 3_600, floor52w]),
       pricedPoint('t.timestamp <= $3 AND t.timestamp >= $4', 'DESC', [nowSeconds, floor52w]),
     ]);
-    const formatTradePrice = (r: Row) => formatPriceRational(BigInt(string(r.price_numerator_raw)), BigInt(string(r.price_denominator_raw)), 18);
+    const formatTradePrice = (r: Row) => formatPriceRational(parseRawBigInt(r.price_numerator_raw), parseRawBigInt(r.price_denominator_raw), 18);
     const pricedTrades = [...new Map([...baseline.rows, ...firstInDay.rows, ...atHourAgo.rows, ...latestPriced.rows]
       .map((r: Row) => ({ timestamp: number(r.timestamp), price: formatTradePrice(r) }))
       .map((point) => [`${point.timestamp}:${point.price}`, point] as const)).values()];
@@ -248,7 +296,7 @@ export async function computeStats(pool: Pool, rpcClient: UsdPriceClient | undef
       const extremeTrade = (direction: 'DESC' | 'ASC') => pool.query(`SELECT t.price_numerator_raw, t.price_denominator_raw
         FROM trades t JOIN venues v ON v.id = t.venue_id
         WHERE t.chain_id = $1 AND t.token_address = $2 AND v.official = true AND t.timestamp >= $3
-          AND t.price_numerator_raw IS NOT NULL AND t.price_denominator_raw IS NOT NULL
+          AND t.price_numerator_raw IS NOT NULL AND t.price_denominator_raw IS NOT NULL AND t.price_denominator_raw::numeric > 0
         ORDER BY t.price_numerator_raw::float8 / NULLIF(t.price_denominator_raw::float8, 0) ${direction} NULLS LAST LIMIT 1`,
       [number(row.chain_id), string(row.token_address), nowSeconds - 52 * 7 * 86_400]);
       const [highRow, lowRow] = await Promise.all([extremeTrade('DESC'), extremeTrade('ASC')]);
@@ -265,7 +313,7 @@ export async function computeStats(pool: Pool, rpcClient: UsdPriceClient | undef
       if (anyTrade.rowCount === 0) { change1h ??= '0'; change1d ??= '0'; }
     }
 
-    return { fdvUsd, marketCapUsd: fdvUsd, priceUsd, week52High: high, week52Low: low,
+    return { fdvUsd, marketCapUsd, priceUsd, week52High: high, week52Low: low,
       week52HighUsd: usdExtrema.complete ? usdExtrema.high : null, week52LowUsd: usdExtrema.complete ? usdExtrema.low : null, change1h, change1d, ...(await tvlPromise) };
   } catch {
     return { ...NULL_STATS, ...(await tvlPromise) };
@@ -308,7 +356,7 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
     const client = clientFor(arg.chainId);
     if (!client?.getBlockNumber) return Promise.resolve(null);
     return readCurveDepthAnswer(pool, client as never, arg);
-  }, 60_000);
+  }, 60_000, Date.now, { shouldCache: (v) => v !== null });
   const launchHistoryMemo = intervalTtlMemo(
     async (_key: string, arg: { chainId: number; tokenAddress: string; window: { intervalSeconds: number; buckets: number; venueKind?: string } }) => {
       const head = await safeHead(arg.chainId);
@@ -322,7 +370,8 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
       return readLaunchHistory(pool, { chainId: arg.chainId, tokenAddress: arg.tokenAddress, ...arg.window, asOf: Math.floor(Date.now() / 1000),
         complete: Boolean(launch.launch_coverage_complete), rpcClient: clientFor(arg.chainId) });
     },
-    (arg) => arg.window.intervalSeconds);
+    (arg) => arg.window.intervalSeconds,
+    { shouldCache: (v) => v !== null });
   // GREATEST(a, b) ignores a NULL operand (returning the other) unless both are NULL — exactly the
   // "use whichever source has a reading, prefer the more current one" behavior needed here.
   // observed_blocks is only ever written by the RPC-scan indexer; envio_chain_progress mirrors
@@ -338,7 +387,7 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
       pool.query('SELECT id, status, confirmed_to_block, start_block FROM sources WHERE chain_id = $1', [chainId]),
       safeHead(chainId),
       pool.query('SELECT source_id, from_block, to_block, reason FROM source_gaps ORDER BY source_id, from_block'),
-      pool.query(`SELECT DISTINCT CASE WHEN l.platform = 'pons' THEN 'pons-v2-v4:' || lower(v.ref) ELSE v.source_id END AS id
+      pool.query(`SELECT DISTINCT CASE WHEN l.platform = 'pons' AND l.protocol_version = 'v2' THEN 'pons-v2-v4:' || lower(v.ref) ELSE v.source_id END AS id
         FROM venues v JOIN launches l ON l.chain_id = v.chain_id AND l.token_address = v.token_address
         WHERE v.chain_id = $1 AND v.kind = 'v4_pool' AND v.official = true`, [chainId]),
       pool.query(`SELECT count(*)::int AS count FROM launches l LEFT JOIN phase_observations p
@@ -514,7 +563,7 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
         cursor?.logIndex ?? null,
         query.limit + 1,
         since,
-        query.search ?? null,
+        query.search ? escapeLike(query.search) : null,
         query.status ?? null,
         query.platform === undefined ? null : [query.platform].flat(),
         singleChain,
@@ -547,7 +596,7 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
             AND ($10::integer IS NULL OR l.chain_id = $10)
             ${inWindowLaunchSql}
             AND ($2::bigint IS NULL OR (l.launch_block, l.launch_tx_hash, l.launch_log_index) < ($2::bigint, $3::text, $4::integer))
-            AND ($7::text IS NULL OR l.name ILIKE '%' || $7 || '%' OR l.symbol ILIKE '%' || $7 || '%')
+            AND ($7::text IS NULL OR l.name ILIKE '%' || $7 || '%' ESCAPE '\\' OR l.symbol ILIKE '%' || $7 || '%' ESCAPE '\\')
             AND l.name IS NOT NULL AND l.symbol IS NOT NULL
             AND ($8::text IS NULL OR l.lifecycle_status = $8)
             AND ($9::text[] IS NULL OR l.platform = ANY($9))
@@ -605,7 +654,7 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
       // Derive live USD price directly from the latest verified trade spot price and current quote USD price
       // so the headline price never lags behind the live chart or renders "—" while waiting for launch_stats.
       const livePriceUsd = complete && priced && quotePriceUsd !== null
-        ? multiplyRationalByUsd(BigInt(string(priced.price_numerator_raw)), BigInt(string(priced.price_denominator_raw)), Number(quotePriceUsd))
+        ? multiplyRationalByUsd(parseRawBigInt(priced.price_numerator_raw), parseRawBigInt(priced.price_denominator_raw), Number(quotePriceUsd))
         : null;
       const resolvedStats = livePriceUsd !== null ? { ...stats, priceUsd: livePriceUsd } : stats;
       return { ...summary(row, complete, resolvedStats, snapshot?.computedAt.toISOString() ?? null),
@@ -618,7 +667,7 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
         effectiveFromBlock: string(venue.effective_from_block),
         effectiveToBlock: venue.effective_to_block === null ? null : string(venue.effective_to_block),
       })), priceQuote: complete && priced
-        ? formatPriceRational(BigInt(string(priced.price_numerator_raw)), BigInt(string(priced.price_denominator_raw)), 18) : null,
+        ? formatPriceRational(parseRawBigInt(priced.price_numerator_raw), parseRawBigInt(priced.price_denominator_raw), 18) : null,
       quotePriceUsd,
       priceStale: row.protocol_version === 'v2' && row.lifecycle_status !== 'trading'
         && (row.lifecycle_status !== 'graduated' || priced?.venue_kind !== 'v4_pool') };
@@ -663,8 +712,12 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
         activityKind: string(row.activity_kind),
         tokenAmount: row.token_decimals === null ? null : formatUnits(BigInt(string(row.token_amount_raw)), number(row.token_decimals)),
         quoteAmount: row.quote_asset_decimals === null ? null : formatUnits(BigInt(string(row.quote_amount_raw)), number(row.quote_asset_decimals)),
-        priceQuote: row.price_numerator_raw === null || row.price_denominator_raw === null ? null
-          : formatPriceRational(BigInt(string(row.price_numerator_raw)), BigInt(string(row.price_denominator_raw)), 18),
+        priceQuote: (() => {
+          if (row.price_numerator_raw === null || row.price_denominator_raw === null) return null;
+          const num = parseRawBigInt(row.price_numerator_raw);
+          const den = parseRawBigInt(row.price_denominator_raw);
+          return num >= 0n && den > 0n ? formatPriceRational(num, den, 18) : null;
+        })(),
         traderAddress: string(row.trader_address),
         usdValue: valuations[i]!.status === 'priced' ? (valuations[i] as { status: 'priced'; usdValue: string }).usdValue : null,
         usdValueApprox: valuations[i]!.status === 'priced',
@@ -1077,12 +1130,12 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
       const volume = (await pool.query(`SELECT COALESCE(sum(quote_amount_raw), 0)::text AS raw, count(*)::int AS trades FROM trades
         WHERE chain_id = $1 AND token_address = $2 AND venue_id = $3 AND timestamp >= $4`, [chainId, token, string(venue.id), since])).rows[0] as Row;
       const last = (await pool.query(`SELECT price_numerator_raw, price_denominator_raw FROM trades WHERE chain_id = $1 AND token_address = $2 AND venue_id = $3
-        AND price_numerator_raw IS NOT NULL AND price_denominator_raw IS NOT NULL
+        AND price_numerator_raw IS NOT NULL AND price_denominator_raw IS NOT NULL AND price_denominator_raw::numeric > 0
         ORDER BY block_number DESC, log_index DESC LIMIT 1`, [chainId, token, string(venue.id)])).rows[0] as Row | undefined;
       return {
         venueId: string(venue.id), curveAddress: string(venue.ref), active: venue.effective_to_block === null,
         volume24hQuote: formatUnits(BigInt(string(volume.raw)), number(venue.quote_asset_decimals)), tradeCount24h: number(volume.trades),
-        lastPriceQuote: last ? formatPriceRational(BigInt(string(last.price_numerator_raw)), BigInt(string(last.price_denominator_raw)), 18) : null,
+        lastPriceQuote: last ? formatPriceRational(parseRawBigInt(last.price_numerator_raw), parseRawBigInt(last.price_denominator_raw), 18) : null,
       };
     },
     async listCandles(chainId: number, tokenAddress: string, intervalSeconds: number, before?: number, venueKind?: string): Promise<{ items: readonly CandleResponse[]; complete: boolean }> {
@@ -1102,24 +1155,24 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
       // doubles, which halves the cost and cannot change a price shown to 18 decimals).
       const aggregatedCandles = async (): Promise<{ items: CandleResponse[]; allPriced: boolean }> => {
         const result = await pool.query(`SELECT (t.timestamp / $3::bigint) * $3::bigint AS bucket_start,
-            bool_or(t.price_numerator_raw IS NULL OR t.price_denominator_raw IS NULL) AS any_unpriced,
+            bool_or(t.price_numerator_raw IS NULL OR t.price_denominator_raw IS NULL OR t.price_denominator_raw::numeric <= 0) AS any_unpriced,
             (array_agg(t.price_numerator_raw || '/' || t.price_denominator_raw ORDER BY t.block_number, t.log_index)
-              FILTER (WHERE t.price_numerator_raw IS NOT NULL AND t.price_denominator_raw IS NOT NULL))[1] AS open_price,
+              FILTER (WHERE t.price_numerator_raw IS NOT NULL AND t.price_denominator_raw IS NOT NULL AND t.price_denominator_raw::numeric > 0))[1] AS open_price,
             (array_agg(t.price_numerator_raw || '/' || t.price_denominator_raw ORDER BY t.block_number DESC, t.log_index DESC)
-              FILTER (WHERE t.price_numerator_raw IS NOT NULL AND t.price_denominator_raw IS NOT NULL))[1] AS close_price,
+              FILTER (WHERE t.price_numerator_raw IS NOT NULL AND t.price_denominator_raw IS NOT NULL AND t.price_denominator_raw::numeric > 0))[1] AS close_price,
             (array_agg(t.price_numerator_raw || '/' || t.price_denominator_raw
               ORDER BY t.price_numerator_raw::float8 / NULLIF(t.price_denominator_raw::float8, 0) DESC NULLS LAST, t.block_number, t.log_index)
-              FILTER (WHERE t.price_numerator_raw IS NOT NULL AND t.price_denominator_raw IS NOT NULL))[1] AS high_price,
+              FILTER (WHERE t.price_numerator_raw IS NOT NULL AND t.price_denominator_raw IS NOT NULL AND t.price_denominator_raw::numeric > 0))[1] AS high_price,
             (array_agg(t.price_numerator_raw || '/' || t.price_denominator_raw
               ORDER BY t.price_numerator_raw::float8 / NULLIF(t.price_denominator_raw::float8, 0) ASC NULLS LAST, t.block_number, t.log_index)
-              FILTER (WHERE t.price_numerator_raw IS NOT NULL AND t.price_denominator_raw IS NOT NULL))[1] AS low_price,
+              FILTER (WHERE t.price_numerator_raw IS NOT NULL AND t.price_denominator_raw IS NOT NULL AND t.price_denominator_raw::numeric > 0))[1] AS low_price,
             sum(t.quote_amount_raw::numeric)::text AS quote_volume_raw
           FROM trades t JOIN venues v ON v.id = t.venue_id
           WHERE t.chain_id = $1 AND t.token_address = $2 AND v.official = true
             AND ($6::text IS NULL OR v.kind = $6)
             AND t.timestamp >= $4 AND t.timestamp < $5
           GROUP BY 1 ORDER BY 1`, [chainId, tokenAddress.toLowerCase(), intervalSeconds, start, end, venueKind ?? null]);
-        const rational = (value: string) => { const [numerator, denominator] = value.split('/'); return formatPriceRational(BigInt(numerator!), BigInt(denominator!), 18); };
+        const rational = (value: string) => { const [numerator, denominator] = value.split('/'); return formatPriceRational(parseRawBigInt(numerator!), parseRawBigInt(denominator!), 18); };
         const rows = result.rows as Row[];
         const items = rows.filter((row) => !row.any_unpriced).map((row) => ({
           intervalSeconds, bucketStart: number(row.bucket_start),
@@ -1141,8 +1194,8 @@ export function createApiStore(pool: Pool, rpcClient?: RpcClientProvider, events
           side: string(row.side) as Trade['side'], tokenAmountRaw: BigInt(string(row.token_amount_raw)),
           quoteAmountRaw: BigInt(string(row.quote_amount_raw)), quoteAssetAddress: string(row.quote_asset_address) as Address,
           sourceEvent: string(row.source_event), activityKind: string(row.activity_kind) as Trade['activityKind'],
-          priceNumeratorRaw: row.price_numerator_raw === null ? null : BigInt(string(row.price_numerator_raw)),
-          priceDenominatorRaw: row.price_denominator_raw === null ? null : BigInt(string(row.price_denominator_raw)),
+          priceNumeratorRaw: row.price_numerator_raw === null ? null : parseRawBigInt(row.price_numerator_raw),
+          priceDenominatorRaw: row.price_denominator_raw === null ? null : parseRawBigInt(row.price_denominator_raw),
           traderAddress: string(row.trader_address) as Address,
         }));
         const items = buildOfficialCandles(mapped, intervalSeconds, { chainId, tokenAddress: tokenAddress.toLowerCase() as Address,

@@ -193,13 +193,18 @@ export async function readPoolRollingVolume(pool: Pool, key: PoolKey,
   return sumUsdValues([...directValues, bucketValue, dirtyBucketValue]);
 }
 
+const MAX_PG_BIGINT = 9_223_372_036_854_775_807n;
+const MAX_PG_INT = 2_147_483_647;
+
 function decodeTradeCursor(cursor: string): { blockNumber: bigint; logIndex: number; txHash: string } {
   try {
     const value: unknown = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
     if (!Array.isArray(value) || value.length !== 3 || typeof value[0] !== 'string'
-      || !/^\d+$/.test(value[0]) || !Number.isSafeInteger(value[1]) || value[1] < 0
+      || !/^\d+$/.test(value[0]) || !Number.isSafeInteger(value[1]) || value[1] < 0 || value[1] > MAX_PG_INT
       || typeof value[2] !== 'string' || !/^0x[0-9a-f]{64}$/.test(value[2])) throw new Error('bad');
-    return { blockNumber: BigInt(value[0]), logIndex: value[1] as number, txHash: value[2] };
+    const blockNumber = BigInt(value[0]);
+    if (blockNumber > MAX_PG_BIGINT) throw new Error('bad');
+    return { blockNumber, logIndex: value[1] as number, txHash: value[2] };
   } catch { throw new Error('Invalid pool trade cursor'); }
 }
 
@@ -271,6 +276,7 @@ export async function readPoolTrades(pool: Pool, key: PoolKey, displayedToken: s
 // A token's decimals never change, so a successful read is remembered (per chain and address); a failed read is not, and is retried next time.
 // The pending read itself is shared too: a list of pools asks for the same token's decimals from many rows at once, and each of those asks used
 // to become its own RPC call.
+const MAX_DECIMALS_CACHE = 10_000;
 const decimalsCache = new Map<string, Promise<number | null>>();
 /** Test-only: forget the remembered decimals (module state otherwise survives between tests of one file). */
 export function __resetAssetDecimalsCacheForTests(): void { decimalsCache.clear(); }
@@ -281,6 +287,10 @@ export async function assetDecimals(client: UsdPriceClient | undefined, address:
   const key = `${client.chain?.id ?? 0}:${address.toLowerCase()}`;
   const known = decimalsCache.get(key);
   if (known) return known;
+  if (decimalsCache.size >= MAX_DECIMALS_CACHE) {
+    const oldest = decimalsCache.keys().next().value;
+    if (oldest !== undefined) decimalsCache.delete(oldest);
+  }
   const pending = (async (): Promise<number | null> => {
     try {
       const value = await client.readContract({ address: address as Address, abi: erc20DecimalsAbi, functionName: 'decimals' });

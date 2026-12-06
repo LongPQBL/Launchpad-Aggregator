@@ -155,8 +155,8 @@ describe('hydrateCurveTradeFromDecoded', () => {
     const trade = hydrateCurveTradeFromDecoded(row, venue, launch);
     expect(trade).toEqual(expected);
     expect(trade.side).toBe('buy');
-    expect(trade.priceNumeratorRaw).toBeNull();
-    expect(trade.priceDenominatorRaw).toBeNull();
+    expect(trade.priceNumeratorRaw).toBe(row.quoteAmountRaw * 10n ** 18n);
+    expect(trade.priceDenominatorRaw).toBe(row.tokenAmountRaw * 10n ** 18n);
   });
 
   it('maps a CurveSell row without swapping the token/quote legs', () => {

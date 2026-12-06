@@ -10,13 +10,14 @@ const coreHandlers = readFileSync(new URL('../../../envio/src/EventHandlersCore.
 const sources = getPonsFactorySources();
 
 describe('Pons launch source registry', () => {
-  it('matches both V1 factories and V2 to Envio config and handlers', () => {
+  it('matches V1, V2, and V3 factories to Envio config and handlers', () => {
     expect(sources.map((s) => [s.id, s.startBlock])).toEqual([
-      ['pons-v1-legacy', 8600612n], ['pons-v1-active', 8991118n], ['pons-v2', 26841846n],
+      ['pons-v1-legacy', 8600612n], ['pons-v1-active', 8991118n], ['pons-v2', 26841846n], ['pons-v3', 120700000n],
     ]);
     expect(sources.every((s) => s.enabled && s.registryVersion === 1)).toBe(true);
     expect(sources[0]?.launchTopic).toBe(sources[1]?.launchTopic);
     expect(sources[2]?.launchTopic).not.toBe(sources[0]?.launchTopic);
+    expect(sources[3]?.launchTopic).not.toBe(sources[2]?.launchTopic);
     expect(handlerPaths.length).toBeGreaterThan(0);
     expect(validateLaunchSourceConfig(sources, config, handlers)).toEqual([]);
     expect(validateLaunchSourceConfig(sources, config, coreHandlers)).toEqual([]);

@@ -1,24 +1,27 @@
 import type { Pool } from 'pg';
-import { and, eq, inArray, isNull, gte, lte, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, gte, lte, or, sql } from 'drizzle-orm';
 import type { Database, DbOrTx } from '../db/client.js';
 import type { EnvioReadSource } from './envioGraphql.js';
 import { launches, venues, trades, lifecycleTransitions, envioRepairState } from '../db/schema.js';
 import { getPonsFactorySources } from '../launchpads/pons/sourceRegistry.js';
 import { readRawWindowKeys, type CanonicalEventKey } from './incrementalPage.js';
-import { advanceSyncCursor, claimSyncCursor, LANES, type Stream } from './incrementalCursor.js';
-import { DEFAULT_STREAM_TABLES, STREAM_ORDER } from './incrementalSync.js';
+import { advanceSyncCursor, claimSyncCursor, LANES, streamsFor, type Stream } from './incrementalCursor.js';
+import { DEFAULT_STREAM_TABLES } from './incrementalSync.js';
+import { indexedFromBlockFromEnv } from './envioDb.js';
 import { notifyChanged } from './notifyChanges.js';
 import { invalidateLaunchVolume } from '../market/launchVolume/store.js';
 import { invalidateCurveReserve } from '../market/curvePricing.js';
 
 const v1SourceIds = getPonsFactorySources().filter((factory) => factory.version === 'v1').map((factory) => factory.id);
-const v2Factory = getPonsFactorySources()[2]!;
+const v2Factory = getPonsFactorySources().find((factory) => factory.version === 'v2')!;
+const v3Factory = getPonsFactorySources().find((factory) => factory.version === 'v3')!;
 
 export interface RepairInput {
   chainId: number;
   fence: bigint;
   depth: bigint;
   tables?: Partial<Record<Stream, string>>;
+  includeV3?: boolean;
 }
 export interface RepairReport {
   changedLaunchKeys: { chainId: number; tokenAddress: string }[];
@@ -30,6 +33,13 @@ interface AppKeyedRow extends CanonicalEventKey { tokenAddress: string }
 function staleAppRows(envioKeys: readonly CanonicalEventKey[], appRows: readonly AppKeyedRow[]): AppKeyedRow[] {
   const envioByKey = new Map(envioKeys.map((key) => [`${key.txHash}:${key.logIndex}`, key.blockHash]));
   return appRows.filter((row) => envioByKey.get(`${row.txHash}:${row.logIndex}`) !== row.blockHash);
+}
+
+/** True when Envio has a canonical key in the repair window that is missing from `appRows` (e.g. dropped by an unfenced read or transient skip). */
+function hasMissingCanonicalRow(envioKeys: readonly CanonicalEventKey[], appRows: readonly AppKeyedRow[]): boolean {
+  if (envioKeys.length === 0) return false;
+  const appByKey = new Map(appRows.map((row) => [`${row.txHash}:${row.logIndex}`, row.blockHash]));
+  return envioKeys.some((key) => appByKey.get(`${key.txHash}:${key.logIndex}`) !== key.blockHash);
 }
 
 // ---- v1-launch / v2-launch: one row per token; a stale key means the whole launch is wrong and
@@ -57,12 +67,16 @@ async function appTradeWindow(
   tx: DbOrTx, chainId: number, venueKinds: readonly string[], sourceEvents: readonly string[], windowStart: bigint, fence: bigint,
 ): Promise<AppKeyedRow[]> {
   const venueIds = tx.select({ id: venues.id }).from(venues).where(inArray(venues.kind, venueKinds));
-  // Rows above `fence` are newer than anything Envio has processed (for example rows the WebSocket fast lane wrote): Envio's
-  // canonical set cannot confirm or contradict them yet, so repair must not look at them.
+  // Only exempt rows above `fence` that were genuinely written by the WebSocket fast lane (`fast_lane_rows`).
+  // Envio-written rows left above `fence` after an Envio rollback MUST be inspected and cleaned up.
   const rows = await tx.select({ txHash: trades.txHash, logIndex: trades.logIndex, blockHash: trades.blockHash, tokenAddress: trades.tokenAddress })
     .from(trades).where(and(
       eq(trades.chainId, chainId), inArray(trades.venueId, venueIds), inArray(trades.sourceEvent, sourceEvents),
-      isNull(trades.sourceLogId), gte(trades.blockNumber, windowStart), lte(trades.blockNumber, fence),
+      isNull(trades.sourceLogId), gte(trades.blockNumber, windowStart),
+      or(
+        lte(trades.blockNumber, fence),
+        sql`NOT EXISTS (SELECT 1 FROM fast_lane_rows f WHERE f.chain_id = ${trades.chainId} AND f.tx_hash = ${trades.txHash} AND f.log_index = ${trades.logIndex})`,
+      ),
     ));
   return rows.map((row) => ({ txHash: row.txHash.toLowerCase(), logIndex: row.logIndex, blockHash: row.blockHash.toLowerCase(), tokenAddress: row.tokenAddress }));
 }
@@ -124,12 +138,14 @@ async function repairV4InitializeCascade(tx: DbOrTx, chainId: number, removedLif
 // (this lane's own recorded watermark now exceeds the current fence) is checked independently,
 // since tail and history advance at different rates and only one may actually be affected.
 async function rewindStreamCursors(tx: DbOrTx, chainId: number, stream: Stream, windowStart: bigint, fence: bigint, staleFound: boolean): Promise<void> {
+  const rewindWatermark = windowStart > 0n ? windowStart - 1n : 0n;
   for (const lane of LANES) {
     const key = { chainId, stream, lane };
     const cursor = await claimSyncCursor(tx, key);
-    const laneRolledBack = fence < (cursor.processedWatermark ?? 0n);
-    if ((staleFound || laneRolledBack) && cursor.position.blockNumber > windowStart) {
-      await advanceSyncCursor(tx, key, { blockNumber: windowStart, logIndex: -1, rawId: '' }, windowStart);
+    const laneRolledBack = cursor.position.blockNumber > fence || (cursor.processedWatermark ?? 0n) > fence;
+    const pastWindowStart = cursor.position.blockNumber > windowStart || (cursor.processedWatermark ?? 0n) > rewindWatermark;
+    if ((staleFound || laneRolledBack) && pastWindowStart) {
+      await advanceSyncCursor(tx, key, { blockNumber: windowStart, logIndex: -1, rawId: '' }, rewindWatermark);
     }
   }
 }
@@ -153,29 +169,36 @@ export async function repairEnvioWindow(envioPool: EnvioReadSource, appDb: Datab
   // re-read or re-applied — a permanent loss, not a delay (final review, Important 7).
   const cascadeRewind = new Set<Stream>();
 
-  // Prefetch all 7 canonical Envio key windows BEFORE opening the app-DB transaction so WAN
+  const includeV3 = input.includeV3 === true;
+  const activeStreams = streamsFor(includeV3);
+
+  // Prefetch all canonical Envio key windows BEFORE opening the app-DB transaction so WAN
   // GraphQL pagination and 429 retries never hold Postgres row locks.
-  const [v1LaunchKeys, v1SwapKeys, v2LaunchKeys, v2CurveKeys, v2BuybackKeys, v2LifecycleKeys, v4SwapKeys] = await Promise.all([
+  const [v1LaunchKeys, v1SwapKeys, v2LaunchKeys, v2CurveKeys, v2BuybackKeys, v2LifecycleKeys, v3LaunchKeys, v4SwapKeys] = await Promise.all([
     readRawWindowKeys(envioPool, tables['v1-launch'], input.chainId, windowStart, input.fence),
     readRawWindowKeys(envioPool, tables['v1-swap'], input.chainId, windowStart, input.fence),
     readRawWindowKeys(envioPool, tables['v2-launch'], input.chainId, windowStart, input.fence),
     readRawWindowKeys(envioPool, tables['v2-curve'], input.chainId, windowStart, input.fence),
     readRawWindowKeys(envioPool, tables['v2-buyback'], input.chainId, windowStart, input.fence),
     readRawWindowKeys(envioPool, tables['v2-lifecycle'], input.chainId, windowStart, input.fence),
+    includeV3 ? readRawWindowKeys(envioPool, tables['v3-launch'], input.chainId, windowStart, input.fence) : Promise.resolve([]),
     readRawWindowKeys(envioPool, tables['v4-swap'], input.chainId, windowStart, input.fence),
   ]);
 
   await appDb.transaction(async (tx) => {
+    const checkMissing = indexedFromBlockFromEnv() === null;
     let removedLifecycleTokens: string[] = [];
-    for (const stream of STREAM_ORDER) {
+    for (const stream of activeStreams) {
       let staleTokens: string[] = [];
+      let missingFound = false;
       switch (stream) {
         case 'v1-launch': {
           const appRows = await appLaunchWindow(tx, input.chainId, v1SourceIds, windowStart);
           const stale = staleAppRows(v1LaunchKeys, appRows);
           await deleteLaunches(tx, input.chainId, stale.map((row) => row.tokenAddress));
           staleTokens = stale.map((row) => row.tokenAddress);
-          if (staleTokens.length > 0) cascadeRewind.add('v1-swap');
+          missingFound = checkMissing && hasMissingCanonicalRow(v1LaunchKeys, appRows);
+          if (staleTokens.length > 0 || missingFound) cascadeRewind.add('v1-swap');
           break;
         }
         case 'v1-swap': {
@@ -183,6 +206,7 @@ export async function repairEnvioWindow(envioPool: EnvioReadSource, appDb: Datab
           const stale = staleAppRows(v1SwapKeys, appRows);
           await deleteTrades(tx, input.chainId, stale);
           staleTokens = stale.map((row) => row.tokenAddress);
+          missingFound = checkMissing && hasMissingCanonicalRow(v1SwapKeys, appRows);
           break;
         }
         case 'v2-launch': {
@@ -190,7 +214,8 @@ export async function repairEnvioWindow(envioPool: EnvioReadSource, appDb: Datab
           const stale = staleAppRows(v2LaunchKeys, appRows);
           await deleteLaunches(tx, input.chainId, stale.map((row) => row.tokenAddress));
           staleTokens = stale.map((row) => row.tokenAddress);
-          if (staleTokens.length > 0) {
+          missingFound = checkMissing && hasMissingCanonicalRow(v2LaunchKeys, appRows);
+          if (staleTokens.length > 0 || missingFound) {
             for (const downstream of ['v2-curve', 'v2-buyback', 'v2-lifecycle', 'v4-initialize', 'v4-swap'] as const) cascadeRewind.add(downstream);
           }
           break;
@@ -203,6 +228,7 @@ export async function repairEnvioWindow(envioPool: EnvioReadSource, appDb: Datab
           const stale = staleAppRows(envioKeys, appRows);
           await deleteTrades(tx, input.chainId, stale);
           staleTokens = stale.map((row) => row.tokenAddress);
+          missingFound = checkMissing && hasMissingCanonicalRow(envioKeys, appRows);
           break;
         }
         case 'v2-lifecycle': {
@@ -211,6 +237,22 @@ export async function repairEnvioWindow(envioPool: EnvioReadSource, appDb: Datab
           await deleteLifecycleTransitions(tx, input.chainId, stale);
           staleTokens = stale.map((row) => row.tokenAddress);
           removedLifecycleTokens = staleTokens;
+          missingFound = checkMissing && hasMissingCanonicalRow(v2LifecycleKeys, appRows);
+          if (missingFound) {
+            cascadeRewind.add('v4-initialize');
+            cascadeRewind.add('v4-swap');
+          }
+          break;
+        }
+        case 'v3-launch': {
+          const appRows = await appLaunchWindow(tx, input.chainId, [v3Factory.id], windowStart);
+          const stale = staleAppRows(v3LaunchKeys, appRows);
+          await deleteLaunches(tx, input.chainId, stale.map((row) => row.tokenAddress));
+          staleTokens = stale.map((row) => row.tokenAddress);
+          missingFound = checkMissing && hasMissingCanonicalRow(v3LaunchKeys, appRows);
+          if (staleTokens.length > 0 || missingFound) {
+            for (const downstream of ['v4-initialize', 'v4-swap'] as const) cascadeRewind.add(downstream);
+          }
           break;
         }
         case 'v4-initialize': {
@@ -227,7 +269,7 @@ export async function repairEnvioWindow(envioPool: EnvioReadSource, appDb: Datab
         }
       }
       for (const tokenAddress of staleTokens) changed.set(`${input.chainId}:${tokenAddress}`, { chainId: input.chainId, tokenAddress });
-      await rewindStreamCursors(tx, input.chainId, stream, windowStart, input.fence, staleTokens.length > 0 || cascadeRewind.has(stream));
+      await rewindStreamCursors(tx, input.chainId, stream, windowStart, input.fence, staleTokens.length > 0 || missingFound || cascadeRewind.has(stream));
     }
     // Inside the same transaction so delivery only happens after the repair actually commits.
     await invalidateLaunchVolume(tx, [...changed.values()], new Date());

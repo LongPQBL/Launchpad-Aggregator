@@ -127,6 +127,7 @@ export const launches = pgTable('launches', {
   lifecycleStatus: text('lifecycle_status').notNull(),
   v4PoolFee: integer('v4_pool_fee'),
   v4TickSpacing: integer('v4_tick_spacing'),
+  v4Hooks: text('v4_hooks'),
   logoUri: text('logo_uri'),
   description: text('description'),
   websiteUrl: text('website_url'),
@@ -679,7 +680,7 @@ export const envioSyncCursors = pgTable('envio_sync_cursors', {
 }, (table) => [
   primaryKey({ columns: [table.chainId, table.stream, table.lane] }),
   check('envio_sync_cursors_valid_stream', sql`${table.stream} IN
-    ('v1-launch', 'v1-swap', 'v2-launch', 'v2-curve', 'v2-buyback', 'v2-lifecycle', 'v4-initialize', 'v4-swap')`),
+    ('v1-launch', 'v1-swap', 'v2-launch', 'v2-curve', 'v2-buyback', 'v2-lifecycle', 'v3-launch', 'v4-initialize', 'v4-swap')`),
   check('envio_sync_cursors_valid_lane', sql`${table.lane} IN ('tail', 'history')`),
 ]);
 
@@ -704,7 +705,7 @@ export const unresolvedEvents = pgTable('unresolved_events', {
   index('unresolved_events_due_idx').on(table.nextRetryAt),
   index('unresolved_events_block_idx').on(table.chainId, table.stream, table.blockNumber),
   check('unresolved_events_valid_stream', sql`${table.stream} IN
-    ('v1-launch', 'v1-swap', 'v2-launch', 'v2-curve', 'v2-buyback', 'v2-lifecycle', 'v4-initialize', 'v4-swap')`),
+    ('v1-launch', 'v1-swap', 'v2-launch', 'v2-curve', 'v2-buyback', 'v2-lifecycle', 'v3-launch', 'v4-initialize', 'v4-swap')`),
   check('unresolved_events_retry_count_valid', sql`${table.retryCount} >= 0`),
 ]);
 

@@ -1,10 +1,10 @@
 import type { Pool } from 'pg';
-import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import type { Address, Hash } from 'viem';
 import type { Database, DbOrTx } from '../db/client.js';
 import type { Launch, LifecycleStatus, Venue, VenueKind } from '../domain/types.js';
 import { launches, venues, trades, lifecycleTransitions, sources, launchCurveReserves, poolCatalog } from '../db/schema.js';
-import { claimSyncCursor, advanceSyncCursor, STREAMS, type Stream, type Lane, type CursorPosition, type SyncCursor } from './incrementalCursor.js';
+import { claimSyncCursor, advanceSyncCursor, STREAMS, streamsFor, type Stream, type Lane, type CursorPosition, type SyncCursor } from './incrementalCursor.js';
 import { readRawPage, readRawRowsByFieldValues, readRawRowsByIds, readRawRowsByTxLogBatch, type RawPage } from './incrementalPage.js';
 import { isEnvioGraphqlClient, type EnvioReadSource } from './envioGraphql.js';
 import { claimDueUnresolvedEvents, earliestUnresolvedBlock, enqueueUnresolvedEvent, settleUnresolvedEvent } from './unresolvedEvents.js';
@@ -14,6 +14,8 @@ import { hydrateV1Launch } from '../launchpads/pons/v1/adapter.js';
 import { envioRawLaunchToEvent, hydrateV1SwapFromDecoded, type EnvioRawLaunchRow, type EnvioRawSwapRow } from './transformV1Legacy.js';
 import { envioRawLaunchV2ToEvent, hydrateV2LaunchFromEnvio, hydrateCurveTradeFromDecoded, hydrateCurveBuybackFromDecoded,
   resolveKnownQuoteAsset, type EnvioRawLaunchV2Row, type EnvioRawCurveTradeRow, type EnvioRawCurveBuybackRow } from './transformV2.js';
+import { envioRawLaunchV3ToEvent, hydrateV3LaunchFromEnvio, openV3V4Venue, verifyV3V4PoolFromEnvio,
+  type EnvioRawLaunchV3Row } from './transformV3.js';
 import { envioRawLifecycleToTransition, type EnvioRawLifecycleRow } from './transformLifecycle.js';
 import { verifyV4PoolFromEnvio, openV4Venue, hydrateV4SwapFromDecoded,
   type EnvioRawV4InitializeRow, type EnvioRawV4SwapRow } from './transformV4.js';
@@ -31,6 +33,7 @@ export const DEFAULT_STREAM_TABLES: Record<Stream, string> = {
   'v2-curve': 'envio."RawCurveTrade"',
   'v2-buyback': 'envio."RawCurveBuyback"',
   'v2-lifecycle': 'envio."RawLifecycleTransition"',
+  'v3-launch': 'envio."RawLaunchV3"',
   'v4-initialize': 'envio."RawV4Initialize"',
   'v4-swap': 'envio."RawV4Swap"',
 };
@@ -38,7 +41,7 @@ export const DEFAULT_STREAM_TABLES: Record<Stream, string> = {
 // Dependency order within one pass: each downstream stream's apply step reads the app-DB state a
 // prior stream in this list just committed (its own transaction), never an in-memory map built from a
 // full-table scan — see the spec's "V1 launch -> V1 swap", "V2 launch -> curve/buyback/lifecycle", and
-// "V2 lifecycle -> verified V4 venue -> V4 swap" chains. STREAMS is already declared in this order.
+// "V2 lifecycle / V3 launch -> verified V4 venue -> V4 swap" chains. STREAMS is already declared in this order.
 export const STREAM_ORDER: readonly Stream[] = STREAMS;
 
 const v1Factories = getPonsFactorySources().filter((factory) => factory.version === 'v1');
@@ -48,7 +51,8 @@ function resolveV1Factory(factoryAddress: string): FactorySource {
   if (!factory) throw new Error(`Unknown V1 factory address ${factoryAddress} — not registered in sourceRegistry.ts`);
   return factory;
 }
-const v2Factory = getPonsFactorySources()[2]!;
+const v2Factory = getPonsFactorySources().find((factory) => factory.version === 'v2')!;
+const v3Factory = getPonsFactorySources().find((factory) => factory.version === 'v3')!;
 /** The Uniswap V4 PoolManager on Robinhood Chain: every V4 pool's events come from this one contract. */
 export const v4PoolManager = '0x8366a39cC670b4001a1121b8f6A443A643E40951';
 
@@ -64,7 +68,8 @@ function toLaunchFromRow(row: typeof launches.$inferSelect): Launch {
     launchBlock: row.launchBlock, launchTxHash: row.launchTxHash as Hash,
     quoteAsset: { address: row.quoteAssetAddress as Address, symbol: row.quoteAssetSymbol, decimals: row.quoteAssetDecimals },
     lifecycleStatus: row.lifecycleStatus as LifecycleStatus,
-    v4PoolFee: row.v4PoolFee, v4TickSpacing: row.v4TickSpacing, logoUri: row.logoUri, description: row.description,
+    v4PoolFee: row.v4PoolFee, v4TickSpacing: row.v4TickSpacing, v4Hooks: (row.v4Hooks as Address | null) ?? null,
+    logoUri: row.logoUri, description: row.description,
     websiteUrl: row.websiteUrl, twitterUrl: row.twitterUrl, launchTimestamp: row.launchTimestamp,
   };
 }
@@ -245,7 +250,10 @@ async function applyV2Launch(
 
 // The curve pricing replay keeps a per-launch checkpoint (reserves after its last priced trade). A trade that lands below it (Envio filling
 // a gap the fast lane left, or the history lane) would make those reserves wrong, so the checkpoint goes and the next tick replays in order.
+// Acquiring the same per-launch transaction advisory lock as `applyCurvePricingOnce` prevents PostgreSQL READ COMMITTED write-skew where an
+// uncommitted trade inside the replay window is invisible to `windowCount` while `DELETE` finds no checkpoint row yet.
 async function dropCurveCheckpointPassedBy(tx: DbOrTx, trade: { chainId: number; tokenAddress: string; blockNumber: bigint; logIndex: number }): Promise<void> {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(${trade.chainId}::int, hashtext('curve_cp:' || ${trade.tokenAddress.toLowerCase()}::text))`);
   await tx.delete(launchCurveReserves).where(and(
     eq(launchCurveReserves.chainId, trade.chainId), eq(launchCurveReserves.tokenAddress, trade.tokenAddress),
     sql`(${launchCurveReserves.lastBlockNumber}, ${launchCurveReserves.lastLogIndex}) > (${trade.blockNumber.toString()}::bigint, ${trade.logIndex})`));
@@ -290,7 +298,10 @@ async function flushPendingTrades(tx: DbOrTx, changes: ChangeNotification[]): Pr
     const known = lowest.get(key);
     if (!known || position.blockNumber < known.blockNumber || (position.blockNumber === known.blockNumber && position.logIndex < known.logIndex)) lowest.set(key, position);
   }
-  for (const position of lowest.values()) await dropCurveCheckpointPassedBy(tx, position);
+  // Acquire per-launch advisory locks in deterministic (chainId, tokenAddress) order to prevent multi-token deadlocks.
+  const orderedPositions = [...lowest.values()].sort((a, b) =>
+    a.chainId !== b.chainId ? a.chainId - b.chainId : a.tokenAddress.localeCompare(b.tokenAddress));
+  for (const position of orderedPositions) await dropCurveCheckpointPassedBy(tx, position);
 }
 
 // ---- v2-curve / v2-buyback ----
@@ -312,7 +323,9 @@ async function applyV2Curve(tx: DbOrTx, chainId: number, raw: Record<string, unk
     blockHash: trade.blockHash, txHash: trade.txHash, logIndex: trade.logIndex, timestamp: trade.timestamp, side: trade.side,
     tokenAmountRaw: trade.tokenAmountRaw.toString(), quoteAmountRaw: trade.quoteAmountRaw.toString(), activityKind: trade.activityKind,
     quoteAssetAddress: trade.quoteAssetAddress.toLowerCase(), sourceEvent: trade.sourceEvent, sourceLogId: null,
-    priceNumeratorRaw: null, priceDenominatorRaw: null, traderAddress: trade.traderAddress,
+    priceNumeratorRaw: trade.priceNumeratorRaw?.toString() ?? null,
+    priceDenominatorRaw: trade.priceDenominatorRaw?.toString() ?? null,
+    traderAddress: trade.traderAddress,
   }, true, changes);
   return 'applied';
 }
@@ -333,7 +346,9 @@ async function applyV2Buyback(tx: DbOrTx, chainId: number, raw: Record<string, u
     blockHash: trade.blockHash, txHash: trade.txHash, logIndex: trade.logIndex, timestamp: trade.timestamp, side: trade.side,
     tokenAmountRaw: trade.tokenAmountRaw.toString(), quoteAmountRaw: trade.quoteAmountRaw.toString(), activityKind: trade.activityKind,
     quoteAssetAddress: trade.quoteAssetAddress.toLowerCase(), sourceEvent: trade.sourceEvent, sourceLogId: null,
-    priceNumeratorRaw: null, priceDenominatorRaw: null, traderAddress: trade.traderAddress,
+    priceNumeratorRaw: trade.priceNumeratorRaw?.toString() ?? null,
+    priceDenominatorRaw: trade.priceDenominatorRaw?.toString() ?? null,
+    traderAddress: trade.traderAddress,
   }, true, changes);
   return 'applied';
 }
@@ -399,48 +414,143 @@ async function upstreamConfirmedPast(tx: DbOrTx, chainId: number, upstream: Stre
   return confirmed !== null && confirmed >= blockNumber;
 }
 
+// ---- v3-launch ----
+async function applyV3Launch(
+  tx: DbOrTx, chainId: number, raw: Record<string, unknown>, newQuoteAssets: QuoteAssetToEnqueue[], changes: ChangeNotification[],
+): Promise<ApplyOutcome> {
+  const row: EnvioRawLaunchV3Row = {
+    chainId,
+    tokenAddress: str(raw.tokenAddress),
+    deployerAddress: str(raw.deployerAddress),
+    pairTokenAddress: str(raw.pairTokenAddress),
+    factoryAddress: str(raw.factoryAddress ?? v3Factory.factory),
+    hookAddress: raw.hookAddress === undefined || raw.hookAddress === null ? null : str(raw.hookAddress),
+    launchConfigId: num(raw.launchConfigId ?? 0),
+    positionId: num(raw.positionId ?? 0),
+    startTick: int(raw.startTick ?? 0),
+    blockNumber: num(raw.blockNumber),
+    blockHash: str(raw.blockHash),
+    txHash: str(raw.txHash),
+    logIndex: int(raw.logIndex),
+  };
+  const event = envioRawLaunchV3ToEvent(row);
+  const existing = await lookupLaunch(tx, chainId, event.tokenAddress);
+  if (existing) return 'applied';
+  const knownQuote = resolveKnownQuoteAsset(event.pairToken);
+  const launch = hydrateV3LaunchFromEnvio(event, v3Factory, null, {
+    address: event.pairToken, symbol: knownQuote?.symbol ?? null, decimals: knownQuote?.decimals ?? null,
+  });
+  await tx.insert(launches).values({
+    chainId: launch.chainId, tokenAddress: launch.tokenAddress, sourceId: launch.sourceId, sourceLogId: null,
+    launchLogIndex: row.logIndex, name: launch.name, symbol: launch.symbol, tokenDecimals: launch.tokenDecimals,
+    platform: launch.platform, protocolVersion: launch.protocolVersion, factoryAddress: launch.factoryAddress,
+    deployerAddress: launch.deployerAddress, launchBlock: launch.launchBlock, launchBlockHash: row.blockHash,
+    launchTxHash: launch.launchTxHash, quoteAssetAddress: launch.quoteAsset.address.toLowerCase(),
+    quoteAssetSymbol: launch.quoteAsset.symbol, quoteAssetDecimals: launch.quoteAsset.decimals,
+    lifecycleStatus: launch.lifecycleStatus,
+    v4Hooks: launch.v4Hooks ?? null,
+  }).onConflictDoNothing();
+  newQuoteAssets.push({ chainId: launch.chainId, quoteAssetAddress: launch.quoteAsset.address.toLowerCase() });
+  changes.push({ kind: 'launch.changed', chainId: launch.chainId, tokenAddress: launch.tokenAddress, refreshStats: true });
+  return 'applied';
+}
+
 // ---- v4-initialize ----
-async function applyV4Initialize(tx: DbOrTx, chainId: number, raw: Record<string, unknown>, changes: ChangeNotification[]): Promise<ApplyOutcome> {
+async function applyV4Initialize(
+  tx: DbOrTx, chainId: number, raw: Record<string, unknown>, changes: ChangeNotification[], includeV3 = false,
+): Promise<ApplyOutcome> {
   const txHash = str(raw.txHash).toLowerCase();
-  const [graduation] = await tx.select().from(lifecycleTransitions)
-    .where(and(eq(lifecycleTransitions.chainId, chainId), eq(lifecycleTransitions.kind, 'graduated'), eq(lifecycleTransitions.txHash, txHash)));
-  if (!graduation) {
-    const settled = await upstreamConfirmedPast(tx, chainId, 'v2-lifecycle', num(raw.blockNumber));
-    return settled ? 'skipped' : 'unresolved'; // not a Pons graduation pool, or v2-lifecycle just hasn't caught up yet
-  }
-  const launch = await lookupLaunch(tx, chainId, graduation.tokenAddress);
-  const curveVenue = await lookupVenueByToken(tx, chainId, graduation.tokenAddress, 'curve');
-  if (!launch || !curveVenue) {
-    // A graduated launch that was never indexed (e.g. created before the indexed window) will not
-    // arrive later; once v2-launch has confirmed past this block it is settled, not pending.
-    const settled = await upstreamConfirmedPast(tx, chainId, 'v2-launch', num(raw.blockNumber));
-    return settled ? 'skipped' : 'unresolved';
-  }
-  const existingV4 = await lookupVenue(tx, chainId, 'v4_pool', str(raw.poolId));
-  if (existingV4) return 'applied';
   const row: EnvioRawV4InitializeRow = {
     poolId: str(raw.poolId), currency0: str(raw.currency0), currency1: str(raw.currency1), fee: int(raw.fee),
     tickSpacing: int(raw.tickSpacing), hooks: str(raw.hooks), blockNumber: num(raw.blockNumber), blockHash: str(raw.blockHash),
     txHash: str(raw.txHash), logIndex: int(raw.logIndex),
   };
-  const evidence = verifyV4PoolFromEnvio(row, graduation.txHash, graduation.blockHash, launch);
-  if (!evidence) return 'skipped'; // same tx, but not the verified Pons pool (e.g. an unrelated Initialize bundled in the same multicall)
-  const venue = openV4Venue(launch, curveVenue, evidence, { blockNumber: graduation.blockNumber, logIndex: graduation.logIndex });
-  await tx.insert(sources).values({
-    id: venue.sourceId, chainId: venue.chainId, version: 'v4', factoryAddress: v4PoolManager,
-    startBlock: venue.effectiveFromBlock, scannedToBlock: venue.effectiveFromBlock, confirmedToBlock: venue.effectiveFromBlock,
-    status: 'backfilling',
-  }).onConflictDoNothing();
-  await tx.insert(venues).values({
-    id: venue.id, chainId: venue.chainId, tokenAddress: venue.tokenAddress, kind: venue.kind, ref: venue.ref,
-    sourceId: venue.sourceId, sourceLogId: null, effectiveFromBlock: venue.effectiveFromBlock, official: venue.official,
-  }).onConflictDoNothing();
-  // Persist the verified V4 pool fee and tickSpacing onto `launches` so TVL/lens reads have them directly
-  // without depending on `pool_catalog` having synced the same Initialize event first.
-  await tx.update(launches).set({ v4PoolFee: row.fee, v4TickSpacing: row.tickSpacing })
-    .where(and(eq(launches.chainId, chainId), eq(launches.tokenAddress, venue.tokenAddress)));
-  changes.push({ kind: 'launch.changed', chainId, tokenAddress: venue.tokenAddress });
-  return 'applied';
+  const pairCurrencies = [row.currency0.toLowerCase(), row.currency1.toLowerCase()];
+
+  // 1. Check V2 graduation matching BOTH txHash and one of the Initialize event's currencies
+  //    (so a batched multicall graduating Token A + launching/initializing Token B never collides).
+  const graduations = await tx.select().from(lifecycleTransitions)
+    .where(and(
+      eq(lifecycleTransitions.chainId, chainId),
+      eq(lifecycleTransitions.kind, 'graduated'),
+      eq(lifecycleTransitions.txHash, txHash),
+      inArray(lifecycleTransitions.tokenAddress, pairCurrencies),
+    ));
+  let sawUnresolvedV2 = false;
+  for (const graduation of graduations) {
+    const launch = await lookupLaunch(tx, chainId, graduation.tokenAddress);
+    const curveVenue = await lookupVenueByToken(tx, chainId, graduation.tokenAddress, 'curve');
+    if (!launch || !curveVenue) {
+      const settled = await upstreamConfirmedPast(tx, chainId, 'v2-launch', row.blockNumber);
+      if (!settled) sawUnresolvedV2 = true;
+      continue;
+    }
+    const existingV4 = await lookupVenue(tx, chainId, 'v4_pool', row.poolId);
+    if (existingV4) return 'applied';
+    const existingTokenV4 = await lookupVenueByToken(tx, chainId, launch.tokenAddress, 'v4_pool');
+    if (existingTokenV4) continue; // launch already has its official V4 pool
+    const evidence = verifyV4PoolFromEnvio(row, graduation.txHash, graduation.blockHash, launch);
+    if (evidence) {
+      const venue = openV4Venue(launch, curveVenue, evidence, { blockNumber: graduation.blockNumber, logIndex: graduation.logIndex });
+      await tx.insert(sources).values({
+        id: venue.sourceId, chainId: venue.chainId, version: 'v4', factoryAddress: v4PoolManager,
+        startBlock: venue.effectiveFromBlock, scannedToBlock: venue.effectiveFromBlock, confirmedToBlock: venue.effectiveFromBlock,
+        status: 'backfilling',
+      }).onConflictDoNothing();
+      await tx.insert(venues).values({
+        id: venue.id, chainId: venue.chainId, tokenAddress: venue.tokenAddress, kind: venue.kind, ref: venue.ref,
+        sourceId: venue.sourceId, sourceLogId: null, effectiveFromBlock: venue.effectiveFromBlock, official: venue.official,
+      }).onConflictDoNothing();
+      // Persist the verified V4 pool fee, tickSpacing, and hooks onto `launches` so TVL/lens reads have them
+      // directly without depending on `pool_catalog` having synced the same Initialize event first.
+      await tx.update(launches).set({
+        v4PoolFee: row.fee, v4TickSpacing: row.tickSpacing, v4Hooks: row.hooks.toLowerCase(),
+      }).where(and(eq(launches.chainId, chainId), eq(launches.tokenAddress, venue.tokenAddress)));
+      changes.push({ kind: 'launch.changed', chainId, tokenAddress: venue.tokenAddress, refreshStats: true });
+      return 'applied';
+    }
+  }
+
+  // 2. Pons V3 instant launches emit UniswapV4PoolManager.Initialize inside the same tx as TokenLaunchedInstant
+  //    with no bonding curve or graduation transition. Match on both launchTxHash and pairCurrencies.
+  const v3Rows = await tx.select().from(launches)
+    .where(and(
+      eq(launches.chainId, chainId),
+      eq(launches.protocolVersion, 'v3'),
+      eq(launches.launchTxHash, txHash),
+      inArray(launches.tokenAddress, pairCurrencies),
+    ));
+  for (const v3Row of v3Rows) {
+    const existingV4 = await lookupVenue(tx, chainId, 'v4_pool', row.poolId);
+    if (existingV4) return 'applied';
+    const existingTokenV4 = await lookupVenueByToken(tx, chainId, v3Row.tokenAddress, 'v4_pool');
+    if (existingTokenV4) continue; // launch already has its official V4 pool
+    const v3Launch = toLaunchFromRow(v3Row);
+    const evidence = verifyV3V4PoolFromEnvio(row, v3Launch, v3Row.launchBlockHash);
+    if (!evidence) continue;
+    const venue = openV3V4Venue(v3Launch, evidence, { blockNumber: row.blockNumber, logIndex: row.logIndex });
+    await tx.insert(sources).values({
+      id: venue.sourceId, chainId: venue.chainId, version: 'v4', factoryAddress: v4PoolManager,
+      startBlock: venue.effectiveFromBlock, scannedToBlock: venue.effectiveFromBlock, confirmedToBlock: venue.effectiveFromBlock,
+      status: 'backfilling',
+    }).onConflictDoNothing();
+    await tx.insert(venues).values({
+      id: venue.id, chainId: venue.chainId, tokenAddress: venue.tokenAddress, kind: venue.kind, ref: venue.ref,
+      sourceId: venue.sourceId, sourceLogId: null, effectiveFromBlock: venue.effectiveFromBlock,
+      effectiveFromLogIndex: venue.effectiveFromLogIndex ?? 0, official: venue.official,
+    }).onConflictDoNothing();
+    await tx.update(launches).set({
+      v4PoolFee: row.fee, v4TickSpacing: row.tickSpacing, v4Hooks: row.hooks.toLowerCase(),
+    }).where(and(eq(launches.chainId, chainId), eq(launches.tokenAddress, venue.tokenAddress)));
+    changes.push({ kind: 'launch.changed', chainId, tokenAddress: venue.tokenAddress, refreshStats: true });
+    return 'applied';
+  }
+
+  if (sawUnresolvedV2) return 'unresolved';
+  if (graduations.length > 0 || v3Rows.length > 0) return 'skipped'; // same tx as graduation/launch, but not a verified official Pons pool
+  const v2Settled = await upstreamConfirmedPast(tx, chainId, 'v2-lifecycle', row.blockNumber);
+  const v3Settled = !includeV3 || await upstreamConfirmedPast(tx, chainId, 'v3-launch', row.blockNumber);
+  return v2Settled && v3Settled ? 'skipped' : 'unresolved'; // not a Pons pool, or upstream just hasn't caught up yet
 }
 
 // ---- v4-swap ----
@@ -461,7 +571,7 @@ async function applyV4Swap(tx: DbOrTx, chainId: number, raw: Record<string, unkn
   };
   let trade;
   try {
-    trade = hydrateV4SwapFromDecoded(row, venue, launch, launch.quoteAsset.decimals);
+    trade = hydrateV4SwapFromDecoded(row, venue, launch, launch.quoteAsset.decimals, launch.v4Hooks);
   } catch (error) {
     throw new Error(`Failed to apply V4 swap at tx ${row.txHash} log ${row.logIndex}: ${(error as Error).message}`, { cause: error });
   }
@@ -485,6 +595,7 @@ export interface ApplyPageInput {
   limit: number;
   tables?: Partial<Record<Stream, string>>;
   prefetchedPage?: RawPage;
+  includeV3?: boolean;
 }
 export interface ApplyPageResult { applied: number; unresolved: number; skipped: number; cursor: SyncCursor }
 
@@ -520,6 +631,7 @@ function effectiveStartAfter(cursor: SyncCursor, lane: Lane, fence: bigint): Cur
 interface OnDemandParents {
   v1Launches: Record<string, unknown>[];
   v2Launches: Record<string, unknown>[];
+  v3Launches: Record<string, unknown>[];
   v2Lifecycles: Record<string, unknown>[];
   v4Initializes: Record<string, unknown>[];
 }
@@ -578,18 +690,38 @@ async function selectExistingVenueRefs(appDb: Database, chainId: number, kind: V
   return known;
 }
 
-async function selectExistingLaunchTokens(appDb: Database, chainId: number, tokens: readonly string[]): Promise<Set<string>> {
-  const known = new Set<string>();
+interface ExistingLaunchTokenSet {
+  v2: Set<string>;
+  v3: Set<string>;
+  v3LaunchTxByToken: Map<string, string>;
+}
+
+async function selectExistingLaunchTokens(appDb: Database, chainId: number, tokens: readonly string[]): Promise<ExistingLaunchTokenSet> {
+  const v2 = new Set<string>();
+  const v3 = new Set<string>();
+  const v3LaunchTxByToken = new Map<string, string>();
   for (let i = 0; i < tokens.length; i += PREFETCH_IN_CHUNK) {
-    const found = await appDb.select({ tokenAddress: launches.tokenAddress }).from(launches)
+    const found = await appDb.select({
+      tokenAddress: launches.tokenAddress,
+      protocolVersion: launches.protocolVersion,
+      launchTxHash: launches.launchTxHash,
+    }).from(launches)
       .where(and(
         eq(launches.chainId, chainId),
-        eq(launches.protocolVersion, 'v2'),
+        inArray(launches.protocolVersion, ['v2', 'v3']),
         inArray(launches.tokenAddress, tokens.slice(i, i + PREFETCH_IN_CHUNK)),
       ));
-    for (const r of found) known.add(r.tokenAddress.toLowerCase());
+    for (const r of found) {
+      const addr = r.tokenAddress.toLowerCase();
+      if (r.protocolVersion === 'v3') {
+        v3.add(addr);
+        v3LaunchTxByToken.set(addr, r.launchTxHash.toLowerCase());
+      } else {
+        v2.add(addr);
+      }
+    }
   }
-  return known;
+  return { v2, v3, v3LaunchTxByToken };
 }
 
 async function selectGraduatedLaunchTxMap(appDb: Database, chainId: number, tokens: readonly string[]): Promise<Map<string, Set<string>>> {
@@ -664,9 +796,10 @@ async function prefetchMissingParents(
   rows: readonly Record<string, unknown>[],
   tables: Record<Stream, string>,
   fence: bigint,
+  includeV3 = false,
 ): Promise<OnDemandParents | null> {
   if (rows.length === 0 || historyStartBlockFromEnv() === null || indexedFromBlockFromEnv() !== null) return null;
-  const parents: OnDemandParents = { v1Launches: [], v2Launches: [], v2Lifecycles: [], v4Initializes: [] };
+  const parents: OnDemandParents = { v1Launches: [], v2Launches: [], v3Launches: [], v2Lifecycles: [], v4Initializes: [] };
   const nowMs = Date.now();
   const safeCacheBlock = fence > TAIL_SEED_DEPTH ? fence - TAIL_SEED_DEPTH : 0n;
   if (stream === 'v1-swap') {
@@ -694,7 +827,7 @@ async function prefetchMissingParents(
   if (stream === 'v2-lifecycle') {
     const tokens = [...new Set(rows.map((r) => String(r.tokenAddress).toLowerCase()))];
     const known = await selectExistingLaunchTokens(appDb, chainId, tokens);
-    const missing = tokens.filter((t) => !known.has(t));
+    const missing = tokens.filter((t) => !known.v2.has(t) && !known.v3.has(t));
     if (missing.length > 0) {
       parents.v2Launches = await readRawRowsByFieldValues(envioPool, tables['v2-launch'], chainId, 'tokenAddress', missing);
     }
@@ -712,23 +845,30 @@ async function prefetchMissingParents(
     const currencies = [...maxBlockByCurrency.keys()].filter((c) => !isKnownNonPonsToken(chainId, c, nowMs));
     if (currencies.length === 0) return parents;
     const known = await selectExistingLaunchTokens(appDb, chainId, currencies);
-    const missing = currencies.filter((c) => !known.has(c));
-    const foundTokens = new Set<string>();
+    const missing = currencies.filter((c) => !known.v2.has(c) && !known.v3.has(c));
+    const foundV2Tokens = new Set<string>();
+    const foundV3Tokens = new Set<string>();
     if (missing.length > 0) {
       parents.v2Launches = await readRawRowsByFieldValues(envioPool, tables['v2-launch'], chainId, 'tokenAddress', missing);
-      for (const r of parents.v2Launches) foundTokens.add(String(r.tokenAddress).toLowerCase());
+      for (const r of parents.v2Launches) foundV2Tokens.add(String(r.tokenAddress).toLowerCase());
+      if (includeV3) {
+        const missingAfterV2 = missing.filter((t) => !foundV2Tokens.has(t));
+        if (missingAfterV2.length > 0) {
+          parents.v3Launches = await readRawRowsByFieldValues(envioPool, tables['v3-launch'], chainId, 'tokenAddress', missingAfterV2);
+          for (const r of parents.v3Launches) foundV3Tokens.add(String(r.tokenAddress).toLowerCase());
+        }
+      }
       for (const token of missing) {
-        if (!foundTokens.has(token) && (maxBlockByCurrency.get(token) ?? fence) <= safeCacheBlock) {
+        if (!foundV2Tokens.has(token) && !foundV3Tokens.has(token) && (maxBlockByCurrency.get(token) ?? fence) <= safeCacheBlock) {
           rememberNonPonsToken(chainId, token, nowMs);
         }
       }
     }
-    // Check graduation lifecycle for BOTH newly-hydrated AND already-known launches so an earlier
-    // pre-window launch lacking its graduation row never drops its official V4 venue.
-    const allPonsTokens = [...new Set([...known, ...foundTokens])];
-    if (allPonsTokens.length > 0) {
-      const graduated = await selectGraduatedLaunchTxMap(appDb, chainId, allPonsTokens);
-      const needingLifecycle = allPonsTokens.filter((t) => !graduated.has(t));
+    // Check graduation lifecycle ONLY for V2 tokens (V3 instant launches have no v2-lifecycle events).
+    const allV2Tokens = [...new Set([...known.v2, ...foundV2Tokens])];
+    if (allV2Tokens.length > 0) {
+      const graduated = await selectGraduatedLaunchTxMap(appDb, chainId, allV2Tokens);
+      const needingLifecycle = allV2Tokens.filter((t) => !graduated.has(t));
       if (needingLifecycle.length > 0) {
         parents.v2Lifecycles = await readRawRowsByFieldValues(envioPool, tables['v2-lifecycle'], chainId, 'tokenAddress', needingLifecycle);
       }
@@ -759,28 +899,43 @@ async function prefetchMissingParents(
         }
       }
       const currencies = [...maxBlockByCurrency.keys()];
-      const knownTokens = currencies.length > 0 ? await selectExistingLaunchTokens(appDb, chainId, currencies) : new Set<string>();
+      const knownTokens = currencies.length > 0
+        ? await selectExistingLaunchTokens(appDb, chainId, currencies)
+        : { v2: new Set<string>(), v3: new Set<string>(), v3LaunchTxByToken: new Map<string, string>() };
       const missingTokens: string[] = [];
       for (const c of currencies) {
-        if (knownTokens.has(c) || isKnownNonPonsToken(chainId, c, nowMs)) continue;
+        if (knownTokens.v2.has(c) || knownTokens.v3.has(c) || isKnownNonPonsToken(chainId, c, nowMs)) continue;
         missingTokens.push(c);
       }
       const foundV2Tokens = new Set<string>();
+      const foundV3Tokens = new Set<string>();
+      const v3LaunchTxByToken = new Map<string, string>(knownTokens.v3LaunchTxByToken);
       if (missingTokens.length > 0) {
         parents.v2Launches = await readRawRowsByFieldValues(envioPool, tables['v2-launch'], chainId, 'tokenAddress', missingTokens);
         for (const r of parents.v2Launches) foundV2Tokens.add(String(r.tokenAddress).toLowerCase());
+        if (includeV3) {
+          const missingAfterV2 = missingTokens.filter((t) => !foundV2Tokens.has(t));
+          if (missingAfterV2.length > 0) {
+            parents.v3Launches = await readRawRowsByFieldValues(envioPool, tables['v3-launch'], chainId, 'tokenAddress', missingAfterV2);
+            for (const r of parents.v3Launches) {
+              const addr = String(r.tokenAddress).toLowerCase();
+              foundV3Tokens.add(addr);
+              v3LaunchTxByToken.set(addr, String(r.txHash).toLowerCase());
+            }
+          }
+        }
         for (const token of missingTokens) {
-          if (!foundV2Tokens.has(token) && (maxBlockByCurrency.get(token) ?? fence) <= safeCacheBlock) {
+          if (!foundV2Tokens.has(token) && !foundV3Tokens.has(token) && (maxBlockByCurrency.get(token) ?? fence) <= safeCacheBlock) {
             rememberNonPonsToken(chainId, token, nowMs);
           }
         }
       }
-      const allPonsTokens = [...new Set([...knownTokens, ...foundV2Tokens])];
-      const graduatedTxByToken = allPonsTokens.length > 0
-        ? await selectGraduatedLaunchTxMap(appDb, chainId, allPonsTokens)
+      const allV2Tokens = [...new Set([...knownTokens.v2, ...foundV2Tokens])];
+      const graduatedTxByToken = allV2Tokens.length > 0
+        ? await selectGraduatedLaunchTxMap(appDb, chainId, allV2Tokens)
         : new Map<string, Set<string>>();
-      if (allPonsTokens.length > 0) {
-        const needingLifecycle = allPonsTokens.filter((t) => !graduatedTxByToken.has(t));
+      if (allV2Tokens.length > 0) {
+        const needingLifecycle = allV2Tokens.filter((t) => !graduatedTxByToken.has(t));
         if (needingLifecycle.length > 0) {
           parents.v2Lifecycles = await readRawRowsByFieldValues(envioPool, tables['v2-lifecycle'], chainId, 'tokenAddress', needingLifecycle);
           for (const lc of parents.v2Lifecycles) {
@@ -794,25 +949,34 @@ async function prefetchMissingParents(
         }
       }
       // Only pass Pons-relevant V4 initializes into the DB transaction; negative-cache verified non-Pons V4 pools
-      // (both unrelated pairs and third-party/secondary pools of already-graduated Pons tokens) when safely past the reorg window.
+      // (both unrelated pairs and third-party/secondary pools of already-graduated V2 or launched V3 Pons tokens)
+      // when safely past the reorg window.
       for (const init of inits) {
         const c0 = String(init.currency0).toLowerCase();
         const c1 = String(init.currency1).toLowerCase();
         const initBlock = BigInt(String(init.blockNumber));
         const initTx = String(init.txHash).toLowerCase();
         const poolId = String(init.poolId).toLowerCase();
-        const c0IsPons = knownTokens.has(c0) || foundV2Tokens.has(c0);
-        const c1IsPons = knownTokens.has(c1) || foundV2Tokens.has(c1);
+        const c0IsV2 = knownTokens.v2.has(c0) || foundV2Tokens.has(c0);
+        const c1IsV2 = knownTokens.v2.has(c1) || foundV2Tokens.has(c1);
+        const c0IsV3 = knownTokens.v3.has(c0) || foundV3Tokens.has(c0);
+        const c1IsV3 = knownTokens.v3.has(c1) || foundV3Tokens.has(c1);
+        const c0IsPons = c0IsV2 || c0IsV3;
+        const c1IsPons = c1IsV2 || c1IsV3;
         if (c0IsPons || c1IsPons) {
-          const matchesGraduation = (c0IsPons && (graduatedTxByToken.get(c0)?.has(initTx) ?? false))
-            || (c1IsPons && (graduatedTxByToken.get(c1)?.has(initTx) ?? false));
-          if (matchesGraduation) {
+          const matchesOfficial =
+            (c0IsV3 && v3LaunchTxByToken.get(c0) === initTx)
+            || (c1IsV3 && v3LaunchTxByToken.get(c1) === initTx)
+            || (c0IsV2 && (graduatedTxByToken.get(c0)?.has(initTx) ?? false))
+            || (c1IsV2 && (graduatedTxByToken.get(c1)?.has(initTx) ?? false));
+          if (matchesOfficial) {
             parents.v4Initializes.push(init);
           } else {
-            // Every Pons side already has a different graduation tx (a launch graduates once) and this init is finalized:
-            // definitely a secondary non-Pons V4 pool (e.g. third-party MRV/USDG pool) — cache so we stop re-scanning it.
-            const allPonsSidesGraduated = (!c0IsPons || graduatedTxByToken.has(c0)) && (!c1IsPons || graduatedTxByToken.has(c1));
-            if (allPonsSidesGraduated && initBlock <= safeCacheBlock) {
+            // Every Pons side already has its single official launch/graduation tx (distinct from `initTx`)
+            // and this init is finalized: definitely a secondary non-Pons V4 pool — negative-cache it.
+            const c0Resolved = !c0IsPons || c0IsV3 || graduatedTxByToken.has(c0);
+            const c1Resolved = !c1IsPons || c1IsV3 || graduatedTxByToken.has(c1);
+            if (c0Resolved && c1Resolved && initBlock <= safeCacheBlock) {
               rememberNonPonsV4Pool(chainId, poolId, nowMs);
             } else {
               parents.v4Initializes.push(init);
@@ -853,7 +1017,7 @@ export async function applyEnvioPage(envioPool: EnvioReadSource, appDb: Database
   const page = input.prefetchedPage ?? await readRawPage(envioPool, {
     table: tables[input.stream], chainId: input.chainId, after: effectiveAfter, fence: input.fence, limit: input.limit,
   });
-  const onDemandParents = await prefetchMissingParents(envioPool, appDb, input.chainId, input.stream, page.rows, tables, input.fence);
+  const onDemandParents = await prefetchMissingParents(envioPool, appDb, input.chainId, input.stream, page.rows, tables, input.fence, input.includeV3 === true);
 
   const newQuoteAssets: QuoteAssetToEnqueue[] = [];
   const changes: ChangeNotification[] = [];
@@ -864,13 +1028,14 @@ export async function applyEnvioPage(envioPool: EnvioReadSource, appDb: Database
     if (onDemandParents) {
       for (const raw of onDemandParents.v1Launches) await applyV1Launch(tx, input.chainId, raw, newQuoteAssets, changes);
       for (const raw of onDemandParents.v2Launches) await applyV2Launch(tx, input.chainId, raw, newQuoteAssets, changes);
+      for (const raw of onDemandParents.v3Launches) await applyV3Launch(tx, input.chainId, raw, newQuoteAssets, changes);
       for (const raw of onDemandParents.v2Lifecycles) await applyV2Lifecycle(tx, input.chainId, raw, changes);
-      for (const raw of onDemandParents.v4Initializes) await applyV4Initialize(tx, input.chainId, raw, changes);
+      for (const raw of onDemandParents.v4Initializes) await applyV4Initialize(tx, input.chainId, raw, changes, input.includeV3 === true);
     }
     const isTradeStream = input.stream === 'v1-swap' || input.stream === 'v2-curve' || input.stream === 'v2-buyback' || input.stream === 'v4-swap';
     openTradeScope(tx, isTradeStream);
     for (const raw of page.rows) {
-      const outcome = await applyRow(tx, input.chainId, input.stream, raw, newQuoteAssets, changes);
+      const outcome = await applyRow(tx, input.chainId, input.stream, raw, newQuoteAssets, changes, input.includeV3 === true);
       if (outcome === 'applied') applied += 1;
       else if (outcome === 'skipped') skipped += 1;
       else if (outcome === 'unresolved') {
@@ -910,11 +1075,11 @@ export function isBeforeIndexedWindow(blockNumber: unknown, indexedFrom: bigint 
 
 async function applyRow(
   tx: DbOrTx, chainId: number, stream: Stream, raw: Record<string, unknown>,
-  newQuoteAssets: QuoteAssetToEnqueue[], changes: ChangeNotification[],
+  newQuoteAssets: QuoteAssetToEnqueue[], changes: ChangeNotification[], includeV3 = false,
 ): Promise<ApplyOutcome> {
   // Only launches created from the indexed window's first block on belong in this database. Envio's handlers already withhold the rest;
   // this keeps the rule true when the app is pointed at an Envio database that holds older rows.
-  if ((stream === 'v1-launch' || stream === 'v2-launch') && isBeforeIndexedWindow(raw.blockNumber)) return 'skipped';
+  if ((stream === 'v1-launch' || stream === 'v2-launch' || stream === 'v3-launch') && isBeforeIndexedWindow(raw.blockNumber)) return 'skipped';
   switch (stream) {
     case 'v1-launch': return applyV1Launch(tx, chainId, raw, newQuoteAssets, changes);
     case 'v1-swap': return applyV1Swap(tx, chainId, raw, changes);
@@ -922,7 +1087,8 @@ async function applyRow(
     case 'v2-curve': return applyV2Curve(tx, chainId, raw, changes);
     case 'v2-buyback': return applyV2Buyback(tx, chainId, raw, changes);
     case 'v2-lifecycle': return applyV2Lifecycle(tx, chainId, raw, changes);
-    case 'v4-initialize': return applyV4Initialize(tx, chainId, raw, changes);
+    case 'v3-launch': return applyV3Launch(tx, chainId, raw, newQuoteAssets, changes);
+    case 'v4-initialize': return applyV4Initialize(tx, chainId, raw, changes, includeV3);
     case 'v4-swap': return applyV4Swap(tx, chainId, raw, changes);
   }
 }
@@ -958,6 +1124,7 @@ export interface RetryUnresolvedInput {
   limit: number;
   tables?: Partial<Record<Stream, string>>;
   now?: Date;
+  includeV3?: boolean;
 }
 
 /**
@@ -986,7 +1153,7 @@ export async function retryUnresolvedEvents(envioPool: EnvioReadSource, appDb: D
     const changes: ChangeNotification[] = [];
     let outcome: ApplyOutcome = 'unresolved';
     await appDb.transaction(async (tx) => {
-      outcome = await applyRow(tx, input.chainId, input.stream, raw, newQuoteAssets, changes);
+      outcome = await applyRow(tx, input.chainId, input.stream, raw, newQuoteAssets, changes, input.includeV3 === true);
       await settleUnresolvedEvent(tx, claim, outcome !== 'unresolved', now, claim.retryCount);
       await invalidateLaunchVolume(tx, launchKeysFromChanges(changes), now);
       await notifyChanged(tx, changes);
@@ -1093,16 +1260,17 @@ export async function advanceSourceCoverage(
   });
 }
 
-export async function syncSourceCoverage(appDb: Database, chainId: number, headBlock: bigint): Promise<void> {
+export async function syncSourceCoverage(appDb: Database, chainId: number, headBlock: bigint, includeV3 = false): Promise<void> {
+  const activeStreams = streamsFor(includeV3);
   // Batch-read all history-lane cursors and earliest unresolved gaps once (2 queries instead of ~24 per 250ms tick).
   const [cursorResult, gapResult] = await Promise.all([
     appDb.$client.query(
       `SELECT stream, processed_watermark FROM envio_sync_cursors WHERE chain_id = $1 AND lane = 'history' AND stream = ANY($2::text[])`,
-      [chainId, STREAM_ORDER],
+      [chainId, activeStreams],
     ),
     appDb.$client.query(
       `SELECT stream, min(block_number) AS earliest FROM unresolved_events WHERE chain_id = $1 AND stream = ANY($2::text[]) GROUP BY stream`,
-      [chainId, STREAM_ORDER],
+      [chainId, activeStreams],
     ),
   ]);
   const watermarkByStream = new Map<string, bigint>();
@@ -1144,6 +1312,12 @@ export async function syncSourceCoverage(appDb: Database, chainId: number, headB
     const v4Confirmed = confirmedFor(['v2-launch', 'v2-lifecycle', 'v4-initialize', 'v4-swap']);
     if (v4Confirmed !== null) await advanceSourceCoverage(appDb, { prefix: 'pons-v2-v4:%' }, v4Confirmed, headBlock, chainId);
   }
+  if (includeV3 && v3Factory.chainId === chainId) {
+    const v3LaunchConfirmed = confirmedFor(['v3-launch']);
+    if (v3LaunchConfirmed !== null) await advanceSourceCoverage(appDb, { id: v3Factory.id }, v3LaunchConfirmed, headBlock, chainId);
+    const v3V4Confirmed = confirmedFor(['v3-launch', 'v4-initialize', 'v4-swap']);
+    if (v3V4Confirmed !== null) await advanceSourceCoverage(appDb, { prefix: 'pons-v3-v4:%' }, v3V4Confirmed, headBlock, chainId);
+  }
 }
 
 // V1/V4 swap prices (sourceEvent 'Swap') are left null only because the launch's decimals were
@@ -1157,20 +1331,25 @@ export async function syncSourceCoverage(appDb: Database, chainId: number, headB
 export async function repriceNullPricedTrades(
   envioPool: EnvioReadSource, db: DbOrTx, launch: Launch, tablesOverride: Partial<Record<Stream, string>> = {},
 ): Promise<number> {
-  if (launch.tokenDecimals === null || launch.quoteAsset.decimals === null) return 0;
+  if (launch.tokenDecimals === null || launch.quoteAsset.decimals === null
+    || !Number.isInteger(launch.tokenDecimals) || launch.tokenDecimals < 0 || launch.tokenDecimals > 36
+    || !Number.isInteger(launch.quoteAsset.decimals) || launch.quoteAsset.decimals < 0 || launch.quoteAsset.decimals > 36) return 0;
   const tableByStream = { ...DEFAULT_STREAM_TABLES, ...tablesOverride };
   const rows = await db.select({ trade: trades, venueKind: venues.kind }).from(trades)
     .innerJoin(venues, eq(trades.venueId, venues.id))
     .where(and(eq(trades.chainId, launch.chainId), eq(trades.tokenAddress, launch.tokenAddress.toLowerCase()),
-      eq(trades.sourceEvent, 'Swap'), isNull(trades.priceNumeratorRaw)));
+      inArray(trades.sourceEvent, ['Swap', 'CurveBuy', 'CurveSell']),
+      or(isNull(trades.priceNumeratorRaw), isNull(trades.priceDenominatorRaw))));
   if (rows.length === 0) return 0;
   const tokenIsBase = launch.tokenAddress.toLowerCase() < launch.quoteAsset.address.toLowerCase();
   const q192 = 2n ** 192n;
   const decimalScale = 10n ** BigInt(launch.tokenDecimals);
   const quoteScale = 10n ** BigInt(launch.quoteAsset.decimals);
-  // Batch-read Envio raw swaps per table (1 query per venue type instead of N+1).
+  // Batch-read Envio raw swaps per table (1 query per venue type instead of N+1). Curve trades
+  // compute their exact Pons execution price directly from stored token/quote legs with 0 Envio I/O.
+  const swapRows = rows.filter(({ trade }) => trade.sourceEvent === 'Swap');
   const byTable = new Map<string, { txHash: string; logIndex: number }[]>();
-  for (const { trade, venueKind } of rows) {
+  for (const { trade, venueKind } of swapRows) {
     const table = venueKind === 'v3_pool' ? tableByStream['v1-swap'] : tableByStream['v4-swap'];
     const list = byTable.get(table) ?? [];
     list.push({ txHash: trade.txHash, logIndex: trade.logIndex });
@@ -1186,10 +1365,22 @@ export async function repriceNullPricedTrades(
   }));
   const updates: { txHash: string; logIndex: number; num: string; den: string }[] = [];
   for (const { trade } of rows) {
+    if (trade.sourceEvent === 'CurveBuy' || trade.sourceEvent === 'CurveSell') {
+      const quoteRaw = BigInt(trade.quoteAmountRaw);
+      const tokenRaw = BigInt(trade.tokenAmountRaw);
+      if (quoteRaw <= 0n || tokenRaw <= 0n) continue;
+      updates.push({
+        txHash: trade.txHash,
+        logIndex: trade.logIndex,
+        num: (quoteRaw * decimalScale).toString(),
+        den: (tokenRaw * quoteScale).toString(),
+      });
+      continue;
+    }
     const raw = rawByKey.get(`${trade.txHash.toLowerCase()}:${trade.logIndex}`);
     if (!raw) continue; // a reorg replaced/removed the raw row since this trade was recorded
     const sqrtPriceX96 = BigInt(String(raw.sqrtPriceX96));
-    if (sqrtPriceX96 === 0n) continue;
+    if (sqrtPriceX96 <= 0n) continue;
     const sqrtSquared = sqrtPriceX96 * sqrtPriceX96;
     const priceNumeratorRaw = tokenIsBase ? sqrtSquared * decimalScale : q192 * decimalScale;
     const priceDenominatorRaw = tokenIsBase ? q192 * quoteScale : sqrtSquared * quoteScale;
@@ -1226,6 +1417,7 @@ export interface RunPassInput {
   fence: bigint;
   limit: number;
   tables?: Partial<Record<Stream, string>>;
+  includeV3?: boolean;
 }
 
 const HISTORY_STREAM_PARENTS: Partial<Record<Stream, readonly Stream[]>> = {
@@ -1237,8 +1429,11 @@ const HISTORY_STREAM_PARENTS: Partial<Record<Stream, readonly Stream[]>> = {
   'v4-swap': ['v4-initialize'],
 };
 
-function historyFenceFor(stream: Stream, baseFence: bigint, watermarks: ReadonlyMap<Stream, bigint | null>): bigint | null {
-  const parents = HISTORY_STREAM_PARENTS[stream];
+function historyFenceFor(stream: Stream, baseFence: bigint, watermarks: ReadonlyMap<Stream, bigint | null>, includeV3 = false): bigint | null {
+  const baseParents = HISTORY_STREAM_PARENTS[stream];
+  const parents = stream === 'v4-initialize' && includeV3
+    ? [...(baseParents ?? []), 'v3-launch' as const]
+    : baseParents;
   if (!parents) return baseFence;
   let fence = baseFence;
   for (const parent of parents) {
@@ -1250,11 +1445,13 @@ function historyFenceFor(stream: Stream, baseFence: bigint, watermarks: Readonly
 }
 
 async function runPass(lane: Lane, input: RunPassInput): Promise<SyncReport> {
+  const includeV3 = input.includeV3 === true;
+  const activeStreams = streamsFor(includeV3);
   const results: SyncReport['results'] = {};
   const tables = { ...DEFAULT_STREAM_TABLES, ...input.tables };
   const cursors = new Map<Stream, SyncCursor>();
   const watermarks = new Map<Stream, bigint | null>();
-  await Promise.all(STREAM_ORDER.map(async (stream) => {
+  await Promise.all(activeStreams.map(async (stream) => {
     const cursor = await claimSyncCursor(input.appDb, { chainId: input.chainId, stream, lane });
     cursors.set(stream, cursor);
     watermarks.set(stream, cursor.processedWatermark);
@@ -1263,14 +1460,14 @@ async function runPass(lane: Lane, input: RunPassInput): Promise<SyncReport> {
   // Compute each stream's prefetch fence: during deep backfill, child streams stay fenced to parent
   // watermarks so lightweight launch/lifecycle/initialize streams drain first. Once parents are
   // caught up (within TAIL_SEED_DEPTH of `input.fence`), prefetch child streams straight to
-  // `input.fence` so all 8 streams advance to `input.fence` in ONE single pass (zero multi-tick
+  // `input.fence` so all streams advance to `input.fence` in ONE single pass (zero multi-tick
   // cascading lag that would otherwise leave V4 sources stuck in `backfilling` at head).
   const fences = new Map<Stream, bigint | null>();
-  for (const stream of STREAM_ORDER) {
+  for (const stream of activeStreams) {
     if (lane !== 'history') {
       fences.set(stream, input.fence);
     } else {
-      const parentFence = historyFenceFor(stream, input.fence, watermarks);
+      const parentFence = historyFenceFor(stream, input.fence, watermarks, includeV3);
       const nearHead = parentFence !== null && (input.fence <= parentFence || input.fence - parentFence <= TAIL_SEED_DEPTH);
       fences.set(stream, nearHead ? input.fence : parentFence);
     }
@@ -1279,7 +1476,7 @@ async function runPass(lane: Lane, input: RunPassInput): Promise<SyncReport> {
   let prefetchedPages: Map<string, RawPage> | null = null;
   // When reading from Envio Cloud GraphQL, fetch all streams needing work in ONE HTTP round-trip!
   if (isEnvioGraphqlClient(input.envioPool)) {
-    const requests = STREAM_ORDER.flatMap((stream) => {
+    const requests = activeStreams.flatMap((stream) => {
       const cursor = cursors.get(stream)!;
       const effectiveFence = fences.get(stream);
       if (effectiveFence === null || effectiveFence === undefined) return [];
@@ -1291,8 +1488,8 @@ async function runPass(lane: Lane, input: RunPassInput): Promise<SyncReport> {
     prefetchedPages = requests.length > 0 ? await input.envioPool.readRawPagesBatch(requests) : new Map();
   }
 
-  for (const stream of STREAM_ORDER) {
-    const effectiveFence = lane === 'history' ? historyFenceFor(stream, input.fence, watermarks) : input.fence;
+  for (const stream of activeStreams) {
+    const effectiveFence = lane === 'history' ? historyFenceFor(stream, input.fence, watermarks, includeV3) : input.fence;
     if (effectiveFence === null) {
       results[stream] = { applied: 0, unresolved: 0, skipped: 0 };
       continue;
@@ -1305,7 +1502,7 @@ async function runPass(lane: Lane, input: RunPassInput): Promise<SyncReport> {
     const prefetchedPage = hasPrefetched ? prefetchedPages!.get(stream) : undefined;
     const result = await applyEnvioPage(input.envioPool, input.appDb, {
       chainId: input.chainId, stream, lane, fence: applyFence, limit: input.limit, tables: input.tables,
-      prefetchedPage,
+      prefetchedPage, includeV3,
     });
     watermarks.set(stream, result.cursor.processedWatermark);
     results[stream] = { applied: result.applied, unresolved: result.unresolved, skipped: result.skipped };

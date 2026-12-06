@@ -457,6 +457,7 @@ describe('new stats fields degrade per-launch, not per-page (Review Focus)', () 
         if (address.toLowerCase() === brokenToken.toLowerCase()) throw new Error('execution reverted');
         return 1_000_000n * 10n ** 18n;
       }
+      if (functionName === 'balanceOf') return 0n;
       throw new Error(`unexpected ${functionName}`);
     });
   }
@@ -620,6 +621,7 @@ describe('new stats fields degrade per-launch, not per-page (Review Focus)', () 
         if (functionName === 'getLaunchedToken') return { exists: true, phase: 0, token: goodToken, curve };
         if (functionName === 'realQuoteReserve') return 15_700_717n;
         if (functionName === 'totalSupply') return 1_000_000n * 10n ** 18n;
+        if (functionName === 'balanceOf') return 0n;
         throw new Error(functionName);
       });
       await pool.query('DELETE FROM launch_stats');
@@ -758,6 +760,7 @@ describe('new stats fields degrade per-launch, not per-page (Review Focus)', () 
         if (functionName === 'decimals') return 8;
         if (functionName === 'latestRoundData') return [1n, 269170223591n, FRESH_FEED_UPDATED_AT, FRESH_FEED_UPDATED_AT, 1n];
         if (functionName === 'totalSupply') return 1_000_000n * 10n ** 18n;
+        if (functionName === 'balanceOf') return 0n;
         if (reservesWork && functionName === 'quoteReserve') return 2n * 10n ** 18n;
         if (reservesWork && functionName === 'tokenReserve') return 1_000_000n * 10n ** 18n;
         throw new Error(`unexpected ${functionName}`);
@@ -806,6 +809,7 @@ describe('new stats fields degrade per-launch, not per-page (Review Focus)', () 
         if (functionName === 'decimals') return 8;
         if (functionName === 'latestRoundData') return [1n, 269170223591n, FRESH_FEED_UPDATED_AT, FRESH_FEED_UPDATED_AT, 1n];
         if (functionName === 'totalSupply') return 1_000_000n * 10n ** 18n;
+        if (functionName === 'balanceOf') return 0n;
         if (functionName === 'getLaunchedToken') return { exists: true, phase: 2, curve: '0x' + '9'.repeat(40) };
         if (functionName === 'getPoolTVL') return { coreAmount0: 3n * 10n ** 18n, coreAmount1: 500_000n * 10n ** 18n, sqrtPriceX96: 2n ** 96n / 1000n, hasCustomAccounting: false };
         throw new Error(`unexpected ${functionName}`);

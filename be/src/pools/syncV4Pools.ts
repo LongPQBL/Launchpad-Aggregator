@@ -63,13 +63,20 @@ function rawPosition(raw: Record<string, unknown>) {
     txHash: String(raw.txHash), logIndex: Number(raw.logIndex) };
 }
 
-async function applyInitialize(tx: DbOrTx, chainId: number, raw: Record<string, unknown>): Promise<void> {
+async function applyInitialize(tx: DbOrTx, chainId: number, raw: Record<string, unknown>, changes?: ChangeNotification[]): Promise<void> {
   const pool = verifyV4Initialize({
     chainId, poolId: String(raw.poolId), currency0: String(raw.currency0), currency1: String(raw.currency1),
     fee: Number(raw.fee), tickSpacing: Number(raw.tickSpacing), hooks: String(raw.hooks), ...rawPosition(raw),
   });
   if (!pool) throw new Error(`Invalid V4 Initialize Pool ID at raw row ${String(raw.id)}`);
-  await upsertVerifiedPool(tx, pool);
+  const inserted = await upsertVerifiedPool(tx, pool);
+  if (inserted && changes) {
+    const rawTs = raw.timestamp !== undefined && raw.timestamp !== null ? Number(raw.timestamp) : undefined;
+    changes.push({
+      kind: 'pool.changed', chainId, poolId: pool.poolId, poolTokens: [pool.currency0, pool.currency1],
+      ...(rawTs !== undefined && Number.isSafeInteger(rawTs) && rawTs > 0 ? { blockTimestamp: rawTs } : {}),
+    });
+  }
 }
 
 const BULK_CHUNK = 500;
@@ -319,8 +326,9 @@ export async function syncV4PoolPage(envioPool: EnvioReadSource, appDb: Database
   // Only the tail lane announces swaps: the history lane replays old blocks and would flood the stream during a backfill.
   const changes: ChangeNotification[] = [];
   await appDb.transaction(async (tx) => {
+    const tailChanges = input.lane === 'tail' ? changes : undefined;
     if (input.stream === 'initialize') {
-      for (const raw of page.rows) { await applyInitialize(tx, input.chainId, raw); applied += 1; }
+      for (const raw of page.rows) { await applyInitialize(tx, input.chainId, raw, tailChanges); applied += 1; }
       if (prefetchedPending) {
         for (let i = 0; i < prefetchedPending.missingIds.length; i += BULK_CHUNK) {
           await tx.delete(poolPendingSwaps).where(and(
@@ -335,8 +343,8 @@ export async function syncV4PoolPage(envioPool: EnvioReadSource, appDb: Database
         }
       }
     } else {
-      for (const raw of onDemandInitializes) await applyInitialize(tx, input.chainId, raw);
-      const outcome = await applySwapBatch(tx, input.chainId, page.rows, input.lane === 'tail' ? changes : undefined);
+      for (const raw of onDemandInitializes) await applyInitialize(tx, input.chainId, raw, tailChanges);
+      const outcome = await applySwapBatch(tx, input.chainId, page.rows, tailChanges);
       applied += outcome.applied;
       pending += outcome.pending;
     }
@@ -386,12 +394,14 @@ export async function repairPoolWindow(envioPool: EnvioReadSource, appDb: Databa
         eq(poolCatalog.protocol, row.protocol), eq(poolCatalog.poolId, row.poolId)));
       removedPools += 1;
     }
+    const rewindWatermark = start > 0n ? start - 1n : 0n;
     for (const stream of ['initialize', 'swap'] as const) {
       for (const lane of ['tail', 'history'] as const) {
         const cursor = await claimCursor(tx, { chainId: input.chainId, stream, lane });
         const stale = stream === 'initialize' ? removedPools > 0 : removedSwaps > 0 || removedPools > 0;
-        if ((stale || cursor.blockNumber > input.fence || (cursor.processedWatermark ?? 0n) > input.fence) && cursor.blockNumber > start) {
-          await tx.update(poolSyncCursors).set({ blockNumber: start, logIndex: -1, rawId: '', processedWatermark: start })
+        const pastStart = cursor.blockNumber > start || (cursor.processedWatermark ?? 0n) > rewindWatermark;
+        if ((stale || cursor.blockNumber > input.fence || (cursor.processedWatermark ?? 0n) > input.fence) && pastStart) {
+          await tx.update(poolSyncCursors).set({ blockNumber: start, logIndex: -1, rawId: '', processedWatermark: rewindWatermark })
             .where(and(eq(poolSyncCursors.chainId, input.chainId), eq(poolSyncCursors.stream, stream), eq(poolSyncCursors.lane, lane)));
         }
       }

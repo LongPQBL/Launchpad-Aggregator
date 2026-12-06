@@ -25,6 +25,8 @@ export interface CurrentTvlInput {
   venue: { kind: VenueAmountInput['kind']; ref: string } | null;
   v4PoolFee: number | null; v4TickSpacing: number | null;
   v4Hooks?: string | null;
+  /** Minimum block at which the launch/venue exists on-chain; prevents a lagging RPC from poisoning fresh launches with `phase_unverified`. */
+  minBlockNumber?: bigint | null;
 }
 
 export async function readCurrentTvl(pool: Pool, client: UsdPriceClient & TvlReadClient, input: CurrentTvlInput,
@@ -37,6 +39,9 @@ export async function readCurrentTvl(pool: Pool, client: UsdPriceClient & TvlRea
     ]);
     if (blockResult.status === 'rejected') return { ...NULL_TVL, tvlUnavailableReason: 'chain_read_failed' };
     const blockNumber = blockResult.value;
+    if (input.minBlockNumber !== undefined && input.minBlockNumber !== null && blockNumber < input.minBlockNumber) {
+      return { ...NULL_TVL, tvlBlockNumber: blockNumber.toString(), tvlUnavailableReason: 'rpc_behind_launch' };
+    }
     if (quoteResult.status === 'rejected') return { ...NULL_TVL, tvlBlockNumber: blockNumber.toString(),
       tvlUnavailableReason: 'quote_price_read_failed' };
     if (!quoteResult.value) return { ...NULL_TVL, tvlBlockNumber: blockNumber.toString(),
@@ -61,6 +66,7 @@ export async function readCurrentTvl(pool: Pool, client: UsdPriceClient & TvlRea
     }
     if (!input.venue) return { ...NULL_TVL, ...priced, tvlUnavailableReason: 'venue_unavailable' };
     const amounts = await readVenueAmounts(client, { chainId: input.chainId, platform: input.platform,
+      protocolVersion: input.protocolVersion,
       kind: input.venue.kind, ref: input.venue.ref,
       token: input.token, quote: input.quote, blockNumber,
       v4PoolFee: input.v4PoolFee, v4TickSpacing: input.v4TickSpacing, v4Hooks: input.v4Hooks });

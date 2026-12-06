@@ -1,8 +1,13 @@
 import type { Address, Hash } from 'viem';
 import { derivePonsV4PoolId, transitionOfficialVenue, type GraduatedPoolEvidence, type V4PoolTerms } from '../launchpads/pons/v2/poolKey.js';
+import { PONS_V3_DEFAULT_HOOK } from '../launchpads/pons/v3/adapter.js';
 import type { Launch, Trade, Venue } from '../domain/types.js';
 
 const PONS_HOOK: Address = '0xe5e702641ea86f4ae6cc3cdaed2b886f976be044';
+const KNOWN_PONS_HOOKS = new Set<string>([
+  PONS_HOOK.toLowerCase(),
+  PONS_V3_DEFAULT_HOOK.toLowerCase(),
+]);
 
 export interface EnvioRawV4InitializeRow {
   poolId: string;
@@ -81,19 +86,28 @@ export interface EnvioRawV4SwapRow {
 // always-numeric field — this phase's sync layer has no RPC access to a real ERC20's decimals, so
 // unlike the RPC-scan path (which always knows them), price must be left null rather than computed
 // from a faked value, matching transformV2.ts's resolveKnownQuoteAsset discipline for curve trades.
-export function hydrateV4SwapFromDecoded(row: EnvioRawV4SwapRow, venue: Venue, launch: Launch, quoteAssetDecimals: number | null): Trade | null {
-  if (venue.kind !== 'v4_pool' || !venue.official || row.poolId.toLowerCase() !== venue.ref.toLowerCase()) {
+export function hydrateV4SwapFromDecoded(
+  row: EnvioRawV4SwapRow, venue: Venue, launch: Launch, quoteAssetDecimals: number | null, poolHook?: string | null,
+): Trade | null {
+  if (venue.kind !== 'v4_pool' || !venue.official
+    || venue.chainId !== launch.chainId
+    || venue.tokenAddress.toLowerCase() !== launch.tokenAddress.toLowerCase()
+    || row.poolId.toLowerCase() !== venue.ref.toLowerCase()) {
     throw new Error('Swap is not from the official V4 pool');
   }
-  const protocolSwap = row.sender.toLowerCase() === PONS_HOOK.toLowerCase();
+  const senderLower = row.sender.toLowerCase();
+  const protocolSwap = KNOWN_PONS_HOOKS.has(senderLower)
+    || (typeof poolHook === 'string' && poolHook.length > 0 && senderLower === poolHook.toLowerCase());
   const tokenIsCurrency0 = launch.tokenAddress.toLowerCase() < launch.quoteAsset.address.toLowerCase();
   const tokenSigned = tokenIsCurrency0 ? row.amount0 : row.amount1;
   const quoteSigned = tokenIsCurrency0 ? row.amount1 : row.amount0;
   if (tokenSigned === 0n || quoteSigned === 0n) return null;
-  if (tokenSigned * quoteSigned >= 0n || row.sqrtPriceX96 === 0n) throw new Error('Invalid V4 swap amounts or price');
+  if (tokenSigned * quoteSigned >= 0n || row.sqrtPriceX96 <= 0n) throw new Error('Invalid V4 swap amounts or price');
   const q192 = 2n ** 192n;
   const sqrtSquared = row.sqrtPriceX96 * row.sqrtPriceX96;
-  const decimalsKnown = quoteAssetDecimals !== null && launch.tokenDecimals !== null;
+  const decimalsKnown = quoteAssetDecimals !== null && launch.tokenDecimals !== null
+    && Number.isInteger(quoteAssetDecimals) && quoteAssetDecimals >= 0 && quoteAssetDecimals <= 36
+    && Number.isInteger(launch.tokenDecimals) && launch.tokenDecimals >= 0 && launch.tokenDecimals <= 36;
   return {
     chainId: launch.chainId, tokenAddress: launch.tokenAddress, venueId: venue.id,
     blockNumber: row.blockNumber, blockHash: row.blockHash.toLowerCase() as Hash,

@@ -36,7 +36,8 @@ export function buildOfficialCandles(trades: readonly Trade[], intervalSeconds: 
   }
   const result: Candle[] = [];
   for (const [bucketStart, rows] of byBucket) {
-    if (rows.some((trade) => trade.priceNumeratorRaw === null || trade.priceDenominatorRaw === null)) continue;
+    if (rows.some((trade) => trade.priceNumeratorRaw === null || trade.priceDenominatorRaw === null
+      || trade.priceNumeratorRaw < 0n || trade.priceDenominatorRaw <= 0n)) continue;
     rows.sort((a, b) => a.blockNumber < b.blockNumber ? -1 : a.blockNumber > b.blockNumber ? 1 : a.logIndex - b.logIndex);
     const high = rows.reduce((best, row) => comparePrice(row, best) > 0 ? row : best, rows[0]);
     const low = rows.reduce((best, row) => comparePrice(row, best) < 0 ? row : best, rows[0]);

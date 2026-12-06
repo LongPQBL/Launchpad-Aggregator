@@ -39,6 +39,7 @@ export interface Launch {
   lifecycleStatus: LifecycleStatus;
   v4PoolFee?: number | null;
   v4TickSpacing?: number | null;
+  v4Hooks?: Address | null;
   logoUri?: string | null;
   description?: string | null;
   websiteUrl?: string | null;

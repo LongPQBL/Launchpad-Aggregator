@@ -1,0 +1,1 @@
+ALTER TABLE "launches" ADD COLUMN "v4_hooks" text;

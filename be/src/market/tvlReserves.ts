@@ -21,6 +21,7 @@ export interface TvlReadClient {
 export interface VenueAmountInput {
   chainId?: number;
   platform?: string;
+  protocolVersion?: string;
   kind: 'curve' | 'v3_pool' | 'v4_pool'; ref: string; token: string; quote: string;
   blockNumber: bigint; v4PoolFee?: number | null; v4TickSpacing?: number | null; v4Hooks?: string | null;
 }
@@ -69,12 +70,13 @@ export async function readVenueAmounts(client: TvlReadClient, input: VenueAmount
     if (input.kind === 'v4_pool') {
       const chainId = input.chainId ?? client.chain?.id ?? DEFAULT_CHAIN_ID;
       const platform = input.platform ?? 'pons';
-      const hooks = (input.v4Hooks ?? getLaunchpadV4Hook(platform, chainId))?.toLowerCase();
+      const hooks = (input.v4Hooks ?? getLaunchpadV4Hook(platform, chainId, input.protocolVersion))?.toLowerCase();
       const fee = input.v4PoolFee;
       const spacing = input.v4TickSpacing;
+      const isPonsV2 = platform === 'pons' && (input.protocolVersion === undefined || input.protocolVersion === 'v2');
       const validFee = typeof fee === 'number' && Number.isInteger(fee)
-        && (platform === 'pons' ? fee === 0 : (fee >= 0 && (fee <= 1_000_000 || fee === DYNAMIC_FEE_FLAG)));
-      if (!hooks || !isAddress(hooks) || !validFee || typeof spacing !== 'number' || !Number.isInteger(spacing) || spacing <= 0) return null;
+        && (isPonsV2 ? fee === 0 : (fee >= 0 && (fee <= 1_000_000 || fee === DYNAMIC_FEE_FLAG)));
+      if (!hooks || !isAddress(hooks) || !validFee || typeof spacing !== 'number' || !Number.isInteger(spacing) || spacing <= 0 || spacing > 0x7fffff) return null;
       const [currency0, currency1] = token < quote ? [token, quote] : [quote, token];
       const poolId = keccak256(encodeAbiParameters([
         { type: 'address' }, { type: 'address' }, { type: 'uint24' }, { type: 'int24' }, { type: 'address' },

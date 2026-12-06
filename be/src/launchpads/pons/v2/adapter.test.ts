@@ -218,7 +218,8 @@ describe('pons v2 curve trades', () => {
     expect(sell.side).toBe('sell');
     expect(sell.tokenAmountRaw).toBeGreaterThan(0n);
     expect(sell.quoteAmountRaw).toBeGreaterThan(0n);
-    expect(buy.priceNumeratorRaw).toBeNull();
+    expect(buy.priceNumeratorRaw).toBe(buy.quoteAmountRaw * 10n ** 18n);
+    expect(buy.priceDenominatorRaw).toBe(buy.tokenAmountRaw * 10n ** 18n);
     expect(buy.traderAddress).toBe(trader.toLowerCase());
   });
 

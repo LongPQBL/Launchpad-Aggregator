@@ -5,6 +5,7 @@ import type { SecurityOptions } from '../security.js';
 const MAX_STREAMS = 500;
 const MAX_STREAMS_PER_IP = 10;
 const HEARTBEAT_MS = 25_000;
+const MAX_SSE_BACKPRESSURE_BYTES = 64 * 1024;
 
 export function registerEventsRoute(app: FastifyInstance, events: ApiEventBus, security: SecurityOptions = {}): { openStreams: () => number } {
   const limits = { total: security.maxEventStreams ?? MAX_STREAMS, perIp: security.maxEventStreamsPerIp ?? MAX_STREAMS_PER_IP };
@@ -54,6 +55,11 @@ export function registerEventsRoute(app: FastifyInstance, events: ApiEventBus, s
         release();
         return;
       }
+      if (reply.raw.writableLength > MAX_SSE_BACKPRESSURE_BYTES) {
+        release();
+        reply.raw.destroy();
+        return;
+      }
       try {
         reply.raw.write(chunk);
       } catch {
@@ -61,6 +67,7 @@ export function registerEventsRoute(app: FastifyInstance, events: ApiEventBus, s
       }
     };
     request.raw.on('close', release);
+    reply.raw.on('close', release);
     reply.raw.on('error', release);
     writeRaw(': connected\n\n');
     if (released) return;

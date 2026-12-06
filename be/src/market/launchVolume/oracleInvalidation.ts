@@ -87,7 +87,7 @@ export async function invalidateForCoverageChange(tx: SqlExecutor, sourceIds: re
         SELECT 1 FROM venues v
         WHERE v.chain_id = l.chain_id AND v.token_address = l.token_address AND v.official = true
           AND ((v.kind = 'curve' AND 'pons-v2-curve' = ANY(${ids}))
-            OR (v.kind = 'v4_pool' AND ('pons-v2-v4:' || v.ref) = ANY(${ids}))
+            OR (v.kind = 'v4_pool' AND (('pons-v2-v4:' || v.ref) = ANY(${ids}) OR v.source_id = ANY(${ids})))
             OR (v.kind = 'v3_pool' AND (l.source_id || '-trades') = ANY(${ids}))))`);
   const keys = toKeys(readRows<KeyRow>(affectedResult));
   if (keys.length > 0) {
