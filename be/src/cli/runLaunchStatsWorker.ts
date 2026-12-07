@@ -4,9 +4,9 @@ import { refreshLaunchStatsOnce } from '../api/launchStatsWorker.js';
 
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) throw new Error('DATABASE_URL is required');
-const batchLimit = Number(process.env.LAUNCH_STATS_BATCH_LIMIT ?? 400);
-const tickMs = Number(process.env.LAUNCH_STATS_TICK_MS ?? 10_000);
-const concurrency = Number(process.env.LAUNCH_STATS_CONCURRENCY ?? 8);
+const batchLimit = Number(process.env.LAUNCH_STATS_BATCH_LIMIT ?? 500);
+const tickMs = Number(process.env.LAUNCH_STATS_TICK_MS ?? 2_000);
+const concurrency = Number(process.env.LAUNCH_STATS_CONCURRENCY ?? 12);
 const pool = new Pool({ connectionString: databaseUrl, max: concurrency + 1 });
 const rpcClients = createChainClientRegistry(process.env);
 let stopping = false;

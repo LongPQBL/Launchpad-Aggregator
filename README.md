@@ -22,7 +22,7 @@ Mở giao diện tại **`http://localhost:3000`** và API tại **`http://127.0
 Lệnh `npm run up` tự động thực hiện trọn gói:
 1. Tạo `be/.env` và `fe/.env.local` từ file `.env.example` nếu chưa có và tự sinh `VOLUME_CURSOR_SECRET` ngẫu nhiên.
 2. Tự khởi động PostgreSQL qua `docker compose up -d postgres` (nếu `DATABASE_URL` trỏ cổng `55432` và DB chưa mở) hoặc kết nối trực tiếp PostgreSQL local có sẵn.
-3. Chạy `db:migrate` + `seed:known-quote-feeds` (ETH, WETH, USDG, NVDA).
+3. Chạy `db:migrate` + `seed:known-quote-feeds` (ETH, WETH, USDG, cbBTC, NVDA).
 4. Khởi chạy Envio Cloud sync (`sync:envio`), BE API (`:3001`), đủ 7 worker nền (`candles`, `pool-candles`, `launch-volume`, `launch-stats`, `curve-pricing`, `prices`, `pool-tvl`), tự chạy backfill lịch sử một lần sau khi bắt kịp head (`stack-after-catchup.sh`), và chạy Next.js production server (`:3000`).
 
 ### Các lệnh vận hành nhanh
@@ -49,7 +49,12 @@ Lệnh `npm run up` tự động thực hiện trọn gói:
 ```
 
 ### Luồng dữ liệu & Realtime
-- **Ingestion:** `be/src/cli/syncEnvio.ts` tách 2 luồng độc lập (`tail` ưu tiên sub-second + `history` backfill với `EnvioGraphqlClient` chia sẻ rate limiter chung) → ghi PostgreSQL → bắn `pg_notify('launchpad_events')` → Fastify SSE `/v1/events` → cập nhật DOM trình duyệt realtime.
+- **Ingestion (`~1.9–2.2s` p50 mặc định):** `be/src/cli/syncEnvio.ts` tách 2 luồng độc lập (`tail` 1-RTT `_meta + 15 streams` và `history` backfill dùng chung `sharedPageCache` + adaptive rate limiter khớp hạn mức `100 req/60s` của Envio Cloud) → ghi PostgreSQL → `pg_notify('launchpad_events')` → Fastify SSE `/v1/events` → cập nhật DOM/chart trình duyệt realtime (`~150ms`). Toàn bộ thông số tối ưu đã được cấu hình sẵn trong `be/.env.example` và default trong code, nên người clone mới chạy `npm run up` sẽ đạt cùng tốc độ ngay khi `history` bắt kịp head.
+- **Lưu ý về hạn mức IP Envio Cloud & tăng tốc clone mới:**
+  - Hạn mức `100 req/60s` của Envio Cloud tính **theo từng IP**, nên mỗi máy clone ở mạng khác nhau đều có đủ `100 req/60s` độc lập (nếu nhiều máy chạy cùng một IP văn phòng/NAT, hãy dùng chung 1 BE hoặc tự deploy endpoint Envio riêng).
+  - Trong lúc backfill lần đầu (~10M block gần nhất, mất vài phút), `tail` tự động tạm giãn nhịp `2s` để nhường quota cho `history`; ngay khi bắt kịp head sẽ tự chuyển về full tốc độ `~1.9–2.2s` và chạy xong `stack-after-catchup.sh` (oracle, nến, volume, parity V2/V3).
+  - Để người clone không phải đợi backfill lần đầu: chạy `npm run db:snapshot` rồi gửi file `.dump`, người nhận chạy `npm run db:restore -- <file>` + `npm run up` là bắt kịp realtime trong ~10 giây.
+  - **Tùy chọn `< 1s` (WebSocket Fast Lane):** nếu có private WSS RPC (Alchemy/QuickNode), mở comment `FAST_LANE_MODE=on` và `RH_WS_RPC_URL=wss://...` trong `be/.env` rồi chạy `npm run up` — script tự khởi chạy `fast-lane`.
 - **Định giá USD & Oracle:** `prices:worker` đồng bộ trực tiếp Chainlink aggregators, giá dẫn xuất cho token quote phụ, và cầu nối phiên nghỉ cuối tuần cho cổ phiếu tokenized (`stockReference.ts`, giới hạn fail-closed 96h).
 - **Charts & Metrics:**
   - **Candles (`1m / 5m / 1H / 4H / 1D`):** đọc nến dựng sẵn từ `candles` / `launch_usd_candle_buckets` / `pool_candles` kèm 52W High/Low.

@@ -137,6 +137,12 @@ start prices         npm run prices:worker -w be
 start pool-tvl       npm run pools:tvl-snapshots:worker -w be
 start after-catchup  bash "$root/scripts/stack-after-catchup.sh"
 
+fast_lane_mode="${FAST_LANE_MODE:-$(env_val "$root/be/.env" FAST_LANE_MODE)}"
+ws_rpc_url="${RH_WS_RPC_URL:-$(env_val "$root/be/.env" RH_WS_RPC_URL)}"
+if [ -n "$ws_rpc_url" ] && { [ "$fast_lane_mode" = "on" ] || [ "$fast_lane_mode" = "auto" ] || [ "$fast_lane_mode" = "after-catchup" ]; }; then
+  start fast-lane    npm run fast-lane:run -w be
+fi
+
 if [ "$with_fe" = "1" ]; then
   start fe env NEXT_PUBLIC_BE_API_URL="http://127.0.0.1:${api_port}" BE_API_URL="http://127.0.0.1:${api_port}" PORT="$fe_port" \
     npm run start -w fe -- -p "$fe_port"

@@ -11,8 +11,8 @@ const envioDatabaseUrl = process.env.ENVIO_DATABASE_URL;
 if (!databaseUrl) throw new Error('DATABASE_URL is required');
 if (!envioGraphqlUrl && !envioDatabaseUrl) throw new Error('ENVIO_GRAPHQL_URL or ENVIO_DATABASE_URL is required');
 const batchLimit = Number(process.env.CURVE_PRICING_BATCH_LIMIT ?? 100);
-const concurrency = Number(process.env.CURVE_PRICING_CONCURRENCY ?? 8);
-const tickMs = Number(process.env.CURVE_PRICING_TICK_MS ?? 3_000);
+const concurrency = Number(process.env.CURVE_PRICING_CONCURRENCY ?? 3);
+const tickMs = Number(process.env.CURVE_PRICING_TICK_MS ?? 2_000);
 const pool = new Pool({ connectionString: databaseUrl, keepAlive: true });
 pool.on('error', (error) => { console.error('Curve pricing worker pool error:', error); });
 const envioPool: EnvioReadSource = envioGraphqlUrl
