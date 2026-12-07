@@ -59,31 +59,33 @@ const chainConfig = getChainConfig(chainId);
 if (!chainConfig) throw new Error(`Unsupported ENVIO_CHAIN_ID=${chainId}; register it in be/src/chains/registry.ts first`);
 
 const additionalPoolSourcesAllowed = process.env.ENABLE_ADDITIONAL_POOL_SOURCES !== 'false';
-const tailIntervalMs = positiveIntEnv('ENVIO_TAIL_PASS_INTERVAL_MS', 700, 50);
-const postCommitDelayMs = positiveIntEnv('ENVIO_TAIL_POST_COMMIT_DELAY_MS', 700, 0);
+const tailIntervalMs = positiveIntEnv('ENVIO_TAIL_PASS_INTERVAL_MS', 100, 50);
+const postCommitDelayMs = positiveIntEnv('ENVIO_TAIL_POST_COMMIT_DELAY_MS', 0, 0);
 const backfillTailIntervalMs = positiveIntEnv('ENVIO_TAIL_BACKFILL_INTERVAL_MS', 2_000, 50);
-const caughtUpHistoryIntervalMs = positiveIntEnv('ENVIO_HISTORY_CAUGHT_UP_INTERVAL_MS', 2_000, 0);
+const caughtUpHistoryIntervalMs = positiveIntEnv('ENVIO_HISTORY_CAUGHT_UP_INTERVAL_MS', 0, 0);
 const limit = Math.min(positiveIntEnv('ENVIO_INCREMENTAL_PAGE_LIMIT', ENVIO_GRAPHQL_MAX_PAGE_SIZE, 1), ENVIO_GRAPHQL_MAX_PAGE_SIZE);
 const explicitRepairTicks = process.env.ENVIO_REPAIR_EVERY_TICKS ? positiveIntEnv('ENVIO_REPAIR_EVERY_TICKS', 30, 1) : null;
 const repairIntervalMs = positiveIntEnv('ENVIO_REPAIR_INTERVAL_MS', 10 * 60_000, 10_000);
 
 const { db, pool } = createDatabase(databaseUrl);
 
-// Isolate tail and history micro-batch queues & page caches on separate EnvioGraphqlClient instances
-// sharing one rate-limit pacer so deep history backfills never coalesce into sub-second tail polls.
-const sharedLimiter = createEnvioGraphqlRateLimiter(positiveIntEnv('ENVIO_GRAPHQL_MIN_INTERVAL_MS', 500, 0));
+// Isolate tail and history micro-batch queues on separate EnvioGraphqlClient instances sharing
+// ONE rate-limit pacer and ONE pageCache so caught-up history reuses the exact pages tail just
+// prefetched with 0 extra Envio Cloud GraphQL requests (leaving ~100% of the 100 req/min quota to tail).
+const sharedLimiter = createEnvioGraphqlRateLimiter(positiveIntEnv('ENVIO_GRAPHQL_MIN_INTERVAL_MS', 600, 0));
+const sharedPageCache = createEnvioGraphqlPageCache();
 const baseGqlOpts = {
   endpoint: envioGraphqlUrl,
   token: process.env.ENVIO_GRAPHQL_TOKEN || undefined,
   timeoutMs: positiveIntEnv('ENVIO_STATEMENT_TIMEOUT_MS', 30_000, 1_000),
   rateLimiter: sharedLimiter,
 };
-const tailClient = new EnvioGraphqlClient({ ...baseGqlOpts, pageCache: createEnvioGraphqlPageCache() });
+const tailClient = new EnvioGraphqlClient({ ...baseGqlOpts, pageCache: sharedPageCache });
 const historyClient = new EnvioGraphqlClient({
   ...baseGqlOpts,
   microBatchWindowMs: 25,
   historyMultiSlice: true,
-  pageCache: createEnvioGraphqlPageCache(),
+  pageCache: sharedPageCache,
 });
 
 const metadataClient = createChainPublicClient(chainConfig, process.env);
@@ -153,6 +155,8 @@ const probePonsV3Ready = async (client: EnvioGraphqlClient): Promise<boolean> =>
 let latestProgress: EnvioChainProgress | null = null;
 let lastTailBlock: bigint | null = null;
 let lastHistoryBlock: bigint | null = null;
+const pendingTailFences: bigint[] = [];
+const MAX_PENDING_TAIL_FENCES = 8;
 let lastIdleProgressAt = Date.now();
 
 const v3Factory = getPonsFactorySources().find((f) => f.version === 'v3' && f.chainId === chainId);
@@ -202,6 +206,7 @@ const onPonsV3Enabled = async (options: { resetTail?: boolean } = {}) => {
     lastTailBlock = null;
   }
   lastHistoryBlock = null;
+  pendingTailFences.length = 0;
   console.log(`Pons V3 detected — V3 instant-launch sync enabled (v4 + pool history rewound to block ${rewindStart}).`);
 };
 
@@ -292,6 +297,7 @@ const runExclusiveRepair = async (startedAt: string, reason: 'periodic' | 'rollb
     if (hadChanges || effectiveRollback) {
       lastTailBlock = null;
       lastHistoryBlock = null;
+      pendingTailFences.length = 0;
       console.log(`[${startedAt}] Envio reorg repair (${reason}) applied changes:`, {
         launches: repairReport.changedLaunchKeys.length,
         v4Pools: poolRepair,
@@ -417,7 +423,13 @@ const runTailLoop = async () => {
       hasTailBacklog = hasFullStreamPage(tail) || hasFullPoolPage(poolPages)
         || (additionalPoolPages !== null && hasFullPoolPage(additionalPoolPages));
       if (!hasTailBacklog && !hasPendingRollback()) {
-        lastTailBlock = progress.processedBlock;
+        if (lastTailBlock === null || progress.processedBlock > lastTailBlock) {
+          lastTailBlock = progress.processedBlock;
+          if (lastHistoryBlock !== null) {
+            if (pendingTailFences.length >= MAX_PENDING_TAIL_FENCES) pendingTailFences.length = 0;
+            pendingTailFences.push(progress.processedBlock);
+          }
+        }
         wakeHistory();
       }
       const tailHadStreamProgress = hasStreamProgress(tail);
@@ -447,8 +459,8 @@ const runTailLoop = async () => {
     if (!hasTailBacklog && !hasPendingRollback()) {
       const nextWait = lastHistoryBlock === null
         ? Math.max(postCommitDelayMs, backfillTailIntervalMs)
-        : (postCommitDelayMs > 0 ? postCommitDelayMs : tailIntervalMs);
-      await interruptibleSleep(nextWait);
+        : postCommitDelayMs;
+      if (nextWait > 0) await interruptibleSleep(nextWait);
     }
   }
 };
@@ -459,7 +471,9 @@ const runHistoryLoop = async () => {
   let tick = 0;
   let lastPeriodicRepairAt = Date.now();
   let lastCaughtUpHistoryAt = 0;
+  let lastCoverageSyncedAt = 0;
   let pinnedBackfillFence: bigint | null = null;
+  const COVERAGE_SYNC_INTERVAL_MS = 5_000;
 
   while (!stopping) {
     if (hasPendingRollback()) {
@@ -490,8 +504,27 @@ const runHistoryLoop = async () => {
       } else {
         pinnedBackfillFence = null;
       }
-      const historyTarget: EnvioChainProgress = lastHistoryBlock !== null && lastTailBlock !== null
-        ? { processedBlock: lastTailBlock, headBlock: lastTailBlock + envioLag }
+      let nextTailFence: bigint | null = null;
+      if (lastHistoryBlock !== null) {
+        if (lastTailBlock !== null && lastTailBlock - lastHistoryBlock > 64n) {
+          // Fell behind by >64 blocks (e.g. transient DB contention): jump straight to latest tail
+          // fence in one batch instead of chasing older expired-cache fences one by one.
+          pendingTailFences.length = 0;
+        } else {
+          while (pendingTailFences.length > 0 && pendingTailFences[0]! <= lastHistoryBlock) {
+            pendingTailFences.shift();
+          }
+          nextTailFence = pendingTailFences[0] ?? null;
+        }
+      }
+      const targetBlock = nextTailFence ?? lastTailBlock;
+      const historyTarget: EnvioChainProgress = lastHistoryBlock !== null && targetBlock !== null
+        ? {
+          processedBlock: targetBlock,
+          // When stepping through a queued tail fence, evaluate coverage against that fence's head
+          // rather than a newer `lastTailBlock` so draining cached fences never flaps coverage status.
+          headBlock: (nextTailFence !== null ? targetBlock : (lastTailBlock ?? targetBlock)) + envioLag,
+        }
         : (pinnedBackfillFence !== null
           ? { processedBlock: pinnedBackfillFence, headBlock: progress.headBlock }
           : progress);
@@ -525,13 +558,17 @@ const runHistoryLoop = async () => {
           }
         } catch { /* transient GraphQL/network error — retry on next probe */ }
       }
+      const skipCoverageSync = lastHistoryBlock !== null && Date.now() - lastCoverageSyncedAt < COVERAGE_SYNC_INTERVAL_MS;
       const [{ history }, poolPages, additionalPoolPages] = await Promise.all([
-        runIncrementalCycle(historyClient, db, chainId, { limit, progress: historyTarget, lanes: ['history'], onRollbackDetected, includeV3: ponsV3SourcesReady }),
+        runIncrementalCycle(historyClient, db, chainId, {
+          limit, progress: historyTarget, lanes: ['history'], onRollbackDetected, includeV3: ponsV3SourcesReady, skipCoverageSync,
+        }),
         runPoolCatalogCycle(historyClient, db, chainId, { limit, tables: DEFAULT_POOL_TABLES, progress: historyTarget, lanes: ['history'], onRollbackDetected }),
         additionalPoolSourcesReady
           ? runAdditionalPoolCatalogCycle(historyClient, db, chainId, { limit, progress: historyTarget, lanes: ['history'], onRollbackDetected })
           : Promise.resolve(null),
       ]);
+      if (!skipCoverageSync) lastCoverageSyncedAt = Date.now();
       failureStreak = 0;
       hasBacklogPage = hasFullStreamPage(history) || hasFullPoolPage(poolPages, historyTarget.processedBlock)
         || (additionalPoolPages !== null && hasFullPoolPage(additionalPoolPages, historyTarget.processedBlock));
@@ -542,6 +579,7 @@ const runHistoryLoop = async () => {
         } else {
           pinnedBackfillFence = null;
           lastHistoryBlock = historyTarget.processedBlock;
+          if (pendingTailFences[0] === historyTarget.processedBlock) pendingTailFences.shift();
           lastCaughtUpHistoryAt = Date.now();
         }
       }
@@ -580,7 +618,7 @@ const runHistoryLoop = async () => {
       } catch (error) { console.error(`[${startedAt}] Envio periodic reorg repair failed:`, error); }
     }
     if (stopping) break;
-    if (!hasBacklogPage && !hasPendingRollback()) await sleepHistory(tailIntervalMs);
+    if (!hasBacklogPage && !hasPendingRollback() && pendingTailFences.length === 0) await sleepHistory(tailIntervalMs);
   }
 };
 

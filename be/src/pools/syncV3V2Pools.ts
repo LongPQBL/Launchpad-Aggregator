@@ -1,5 +1,5 @@
 import { notifyChanged, type ChangeNotification } from '../envioSync/notifyChanges.js';
-import { and, asc, eq, gte, inArray, isNotNull, lte, or, sql } from 'drizzle-orm';
+import { and, asc, eq, gte, inArray, isNotNull, lte, ne, or, sql } from 'drizzle-orm';
 import type { Database, DbOrTx } from '../db/client.js';
 import { poolCatalog, poolMembers, poolPendingSwaps, poolSourceAudits, poolSyncCursors, poolTrades } from '../db/schema.js';
 import { readRawPage, readRawRowsByFieldValues, readRawRowsByIds, readRawWindowKeys, type RawPage } from '../envioSync/incrementalPage.js';
@@ -489,7 +489,7 @@ export async function updateAdditionalPoolCoverage(appDb: Database, chainId: num
     const status = complete && pending.length === 0 && audit?.status === 'complete'
       ? 'caught_up' : 'incomplete';
     await appDb.update(poolCatalog).set({ coverageStatus: status }).where(and(eq(poolCatalog.chainId, chainId),
-      eq(poolCatalog.protocol, source), lte(poolCatalog.blockNumber, safeFence)));
+      eq(poolCatalog.protocol, source), lte(poolCatalog.blockNumber, safeFence), ne(poolCatalog.coverageStatus, status)));
   }
 }
 

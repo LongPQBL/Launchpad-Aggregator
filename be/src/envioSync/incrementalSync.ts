@@ -595,6 +595,7 @@ export interface ApplyPageInput {
   limit: number;
   tables?: Partial<Record<Stream, string>>;
   prefetchedPage?: RawPage;
+  cursor?: SyncCursor;
   includeV3?: boolean;
 }
 export interface ApplyPageResult { applied: number; unresolved: number; skipped: number; cursor: SyncCursor }
@@ -1010,7 +1011,7 @@ async function prefetchMissingParents(
 export async function applyEnvioPage(envioPool: EnvioReadSource, appDb: Database, input: ApplyPageInput): Promise<ApplyPageResult> {
   const tables = { ...DEFAULT_STREAM_TABLES, ...input.tables };
   const key = { chainId: input.chainId, stream: input.stream, lane: input.lane };
-  const cursor = await claimSyncCursor(appDb, key);
+  const cursor = input.cursor ?? await claimSyncCursor(appDb, key);
   // Skip without mutating cursor if Envio has not yet reached ENVIO_HISTORY_START_BLOCK.
   if (isBeforeHistoryStart(cursor, input.lane, input.fence)) {
     return { applied: 0, unresolved: 0, skipped: 0, cursor };
@@ -1023,6 +1024,23 @@ export async function applyEnvioPage(envioPool: EnvioReadSource, appDb: Database
   const page = input.prefetchedPage ?? await readRawPage(envioPool, {
     table: tables[input.stream], chainId: input.chainId, after: effectiveAfter, fence: input.fence, limit: input.limit,
   });
+  // Empty-page fast path: skip transaction/notification/volume overhead when nothing arrived on this stream.
+  if (page.rows.length === 0) {
+    const pageFull = page.hasMore === true;
+    const confirmedBlock = page.confirmedBlock !== undefined
+      ? page.confirmedBlock
+      : (pageFull && page.lastPosition
+        ? (page.lastPosition.blockNumber > 0n ? page.lastPosition.blockNumber - 1n : 0n)
+        : input.fence);
+    const nextPosition = page.lastPosition ?? effectiveAfter;
+    await advanceSyncCursor(appDb, key, nextPosition, confirmedBlock);
+    return {
+      applied: 0,
+      unresolved: 0,
+      skipped: 0,
+      cursor: { ...cursor, position: nextPosition, processedWatermark: confirmedBlock, updatedAt: new Date() },
+    };
+  }
   const onDemandParents = await prefetchMissingParents(envioPool, appDb, input.chainId, input.stream, input.lane, page.rows, tables, input.fence, input.includeV3 === true);
 
   const newQuoteAssets: QuoteAssetToEnqueue[] = [];
@@ -1237,6 +1255,44 @@ export async function readConfirmedSourceBlock(pool: Pool, chainId: number, stre
 // guards against ever moving a source backward across cycles.
 // Only a source whose completeness flips (confirmed crosses the head in either direction) changes any
 // launch's cached volume; routine progress without a flip does not enqueue recomputation.
+async function applySourceCoverageUpdate(
+  tx: DbOrTx,
+  idOrPrefix: { id: string } | { prefix: string },
+  confirmed: bigint,
+  headBlock: bigint,
+  chainId?: number,
+): Promise<string[]> {
+  const idMatch = 'id' in idOrPrefix ? sql`id = ${idOrPrefix.id}` : sql`id LIKE ${idOrPrefix.prefix}`;
+  const target = chainId !== undefined ? sql`chain_id = ${chainId} AND ${idMatch}` : idMatch;
+  const toleratedHead = (headBlock > COVERAGE_HEAD_TOLERANCE_BLOCKS
+    ? headBlock - COVERAGE_HEAD_TOLERANCE_BLOCKS : 0n).toString();
+  const confirmedText = confirmed.toString();
+  const result = await tx.execute(sql`
+    WITH before AS (
+      SELECT id, status, confirmed_to_block, scanned_to_block
+      FROM sources
+      WHERE ${target}
+        AND (
+          confirmed_to_block < ${confirmedText}::bigint
+          OR scanned_to_block < ${confirmedText}::bigint
+          OR status <> CASE WHEN GREATEST(confirmed_to_block, ${confirmedText}::bigint) >= ${toleratedHead}::bigint
+            THEN 'caught_up' ELSE 'backfilling' END
+        )
+    ),
+    updated AS (
+      UPDATE sources s SET
+        confirmed_to_block = GREATEST(s.confirmed_to_block, ${confirmedText}::bigint),
+        scanned_to_block = GREATEST(s.scanned_to_block, ${confirmedText}::bigint),
+        status = CASE WHEN GREATEST(s.confirmed_to_block, ${confirmedText}::bigint) >= ${toleratedHead}::bigint
+          THEN 'caught_up' ELSE 'backfilling' END
+      FROM before WHERE s.id = before.id
+      RETURNING s.id, s.status
+    )
+    SELECT updated.id FROM updated JOIN before ON before.id = updated.id
+    WHERE before.status <> updated.status`);
+  return (result as unknown as { rows: { id: string }[] }).rows.map((row) => row.id);
+}
+
 export async function advanceSourceCoverage(
   db: DbOrTx,
   idOrPrefix: { id: string } | { prefix: string },
@@ -1244,27 +1300,9 @@ export async function advanceSourceCoverage(
   headBlock: bigint,
   chainId?: number,
 ): Promise<void> {
-  const idMatch = 'id' in idOrPrefix ? sql`id = ${idOrPrefix.id}` : sql`id LIKE ${idOrPrefix.prefix}`;
-  const target = chainId !== undefined ? sql`chain_id = ${chainId} AND ${idMatch}` : idMatch;
-  const toleratedHead = (headBlock > COVERAGE_HEAD_TOLERANCE_BLOCKS
-    ? headBlock - COVERAGE_HEAD_TOLERANCE_BLOCKS : 0n).toString();
-  const confirmedText = confirmed.toString();
   await db.transaction(async (tx) => {
-    const result = await tx.execute(sql`
-      WITH before AS (SELECT id, status FROM sources WHERE ${target}),
-      updated AS (
-        UPDATE sources s SET
-          confirmed_to_block = GREATEST(s.confirmed_to_block, ${confirmedText}::bigint),
-          scanned_to_block = GREATEST(s.scanned_to_block, ${confirmedText}::bigint),
-          status = CASE WHEN GREATEST(s.confirmed_to_block, ${confirmedText}::bigint) >= ${toleratedHead}::bigint
-            THEN 'caught_up' ELSE 'backfilling' END
-        FROM before WHERE s.id = before.id
-        RETURNING s.id, s.status
-      )
-      SELECT updated.id FROM updated JOIN before ON before.id = updated.id
-      WHERE before.status <> updated.status`);
-    const flipped = (result as unknown as { rows: { id: string }[] }).rows.map((row) => row.id);
-    await invalidateForCoverageChange(tx, flipped);
+    const flipped = await applySourceCoverageUpdate(tx, idOrPrefix, confirmed, headBlock, chainId);
+    if (flipped.length > 0) await invalidateForCoverageChange(tx, flipped);
   });
 }
 
@@ -1301,31 +1339,44 @@ export async function syncSourceCoverage(appDb: Database, chainId: number, headB
     }
     return min;
   };
+  const updates: { target: { id: string } | { prefix: string }; confirmed: bigint }[] = [];
   const v1Confirmed = confirmedFor(['v1-launch', 'v1-swap']);
   if (v1Confirmed !== null) {
     for (const factory of v1Factories) {
       if (factory.chainId !== chainId) continue;
       for (const id of [factory.id, `${factory.id}-trades`]) {
-        await advanceSourceCoverage(appDb, { id }, v1Confirmed, headBlock, chainId);
+        updates.push({ target: { id }, confirmed: v1Confirmed });
       }
     }
   }
   if (v2Factory.chainId === chainId) {
     const v2LaunchConfirmed = confirmedFor(['v2-launch']);
-    if (v2LaunchConfirmed !== null) await advanceSourceCoverage(appDb, { id: v2Factory.id }, v2LaunchConfirmed, headBlock, chainId);
+    if (v2LaunchConfirmed !== null) updates.push({ target: { id: v2Factory.id }, confirmed: v2LaunchConfirmed });
     const v2TradeConfirmed = confirmedFor(['v2-launch', 'v2-curve', 'v2-buyback']);
-    if (v2TradeConfirmed !== null) await advanceSourceCoverage(appDb, { id: 'pons-v2-curve' }, v2TradeConfirmed, headBlock, chainId);
+    if (v2TradeConfirmed !== null) updates.push({ target: { id: 'pons-v2-curve' }, confirmed: v2TradeConfirmed });
     const v2LifecycleConfirmed = confirmedFor(['v2-launch', 'v2-lifecycle']);
-    if (v2LifecycleConfirmed !== null) await advanceSourceCoverage(appDb, { id: 'pons-v2-lifecycle' }, v2LifecycleConfirmed, headBlock, chainId);
+    if (v2LifecycleConfirmed !== null) updates.push({ target: { id: 'pons-v2-lifecycle' }, confirmed: v2LifecycleConfirmed });
     const v4Confirmed = confirmedFor(['v2-launch', 'v2-lifecycle', 'v4-initialize', 'v4-swap']);
-    if (v4Confirmed !== null) await advanceSourceCoverage(appDb, { prefix: 'pons-v2-v4:%' }, v4Confirmed, headBlock, chainId);
+    if (v4Confirmed !== null) updates.push({ target: { prefix: 'pons-v2-v4:%' }, confirmed: v4Confirmed });
   }
   if (includeV3 && v3Factory.chainId === chainId) {
     const v3LaunchConfirmed = confirmedFor(['v3-launch']);
-    if (v3LaunchConfirmed !== null) await advanceSourceCoverage(appDb, { id: v3Factory.id }, v3LaunchConfirmed, headBlock, chainId);
+    if (v3LaunchConfirmed !== null) updates.push({ target: { id: v3Factory.id }, confirmed: v3LaunchConfirmed });
     const v3V4Confirmed = confirmedFor(['v3-launch', 'v4-initialize', 'v4-swap']);
-    if (v3V4Confirmed !== null) await advanceSourceCoverage(appDb, { prefix: 'pons-v3-v4:%' }, v3V4Confirmed, headBlock, chainId);
+    if (v3V4Confirmed !== null) updates.push({ target: { prefix: 'pons-v3-v4:%' }, confirmed: v3V4Confirmed });
   }
+  if (updates.length === 0) return;
+  // Run all source coverage updates in ONE single transaction and deduplicate flipped source IDs so a
+  // coverage transition invalidates affected launches ONCE instead of 10x sequentially.
+  await appDb.transaction(async (tx) => {
+    const flipped = new Set<string>();
+    for (const entry of updates) {
+      for (const id of await applySourceCoverageUpdate(tx, entry.target, entry.confirmed, headBlock, chainId)) {
+        flipped.add(id);
+      }
+    }
+    if (flipped.size > 0) await invalidateForCoverageChange(tx, [...flipped]);
+  });
 }
 
 // V1/V4 swap prices (sourceEvent 'Swap') are left null only because the launch's decimals were
@@ -1535,7 +1586,7 @@ async function runPass(lane: Lane, input: RunPassInput): Promise<SyncReport> {
     const prefetchedPage = hasPrefetched ? prefetchedPages!.get(stream) : undefined;
     const result = await applyEnvioPage(input.envioPool, input.appDb, {
       chainId: input.chainId, stream, lane, fence: applyFence, limit: input.limit, tables: input.tables,
-      prefetchedPage, includeV3,
+      prefetchedPage, cursor: cursors.get(stream), includeV3,
     });
     watermarks.set(stream, result.cursor.processedWatermark);
     results[stream] = {

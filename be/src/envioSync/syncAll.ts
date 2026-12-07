@@ -27,6 +27,8 @@ export interface IncrementalSyncDeps {
   onRollbackDetected?: () => void;
   /** Enables optional Pons V3 (`RawLaunchV3`) sync once the Envio deployment exposes `RawLaunchV3`. */
   includeV3?: boolean;
+  /** Skip per-tick bulk `sources` coverage updates between periodic checkpoints while already caught up. */
+  skipCoverageSync?: boolean;
 }
 
 /**
@@ -75,8 +77,10 @@ export async function runIncrementalCycle(
     // Advance source coverage first, then mirror chain progress so `envio_chain_progress.head_block`
     // never races ahead of `sources.confirmed_to_block` by a single tail tick and flaps caught-up
     // launches to 'backfilling' (which skips live stats and re-enqueues thousands of volume jobs).
-    await (deps.includeV3 ? syncSourceCoverage(appDb, chainId, headBlock, true) : syncSourceCoverage(appDb, chainId, headBlock));
-    await recordEnvioChainProgress(appDb, chainId, headBlock);
+    if (!deps.skipCoverageSync) {
+      await (deps.includeV3 ? syncSourceCoverage(appDb, chainId, headBlock, true) : syncSourceCoverage(appDb, chainId, headBlock));
+      await recordEnvioChainProgress(appDb, chainId, headBlock);
+    }
   }
   return { tail, history };
 }

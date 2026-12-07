@@ -19,7 +19,7 @@ const envioPool: EnvioReadSource = envioGraphqlUrl
   ? new EnvioGraphqlClient({
     endpoint: envioGraphqlUrl,
     token: process.env.ENVIO_GRAPHQL_TOKEN || undefined,
-    minRequestIntervalMs: Number(process.env.ENVIO_GRAPHQL_MIN_INTERVAL_MS ?? 600),
+    minRequestIntervalMs: Number(process.env.CURVE_PRICING_ENVIO_MIN_INTERVAL_MS ?? process.env.ENVIO_GRAPHQL_MIN_INTERVAL_MS ?? 2000),
   })
   : new Pool({ connectionString: envioDatabaseUrl });
 const client = createRobinhoodPublicClient(process.env.RH_HTTP_RPC_URL ?? 'https://rpc.mainnet.chain.robinhood.com');

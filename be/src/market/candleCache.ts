@@ -122,6 +122,49 @@ async function rebuildInterval(client: PoolClient, dirty: readonly DirtyBucket[]
       open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low, close = EXCLUDED.close, quote_volume_raw = EXCLUDED.quote_volume_raw`, insertParams);
 }
 
+async function rollupCoarseIntervalFromMinutes(
+  client: PoolClient,
+  dirty: readonly DirtyBucket[],
+  intervalSeconds: number,
+): Promise<void> {
+  const keys = affectedKeys(dirty, intervalSeconds);
+  if (keys.length === 0) return;
+  const { placeholders, params } = values(keys);
+  await client.query(`WITH affected(chain_id, token_address, bucket_start) AS (VALUES ${placeholders})
+    DELETE FROM candles c USING affected a
+    WHERE c.chain_id = a.chain_id AND c.token_address = a.token_address
+      AND c.bucket_start = a.bucket_start AND c.interval_seconds = $${params.length + 1}::int`,
+  [...params, intervalSeconds]);
+  // Roll up directly from precomputed 60s candles (exact string preservation via numeric ordering)
+  // instead of re-scanning 24 hours of raw trades from disk on every dirty minute.
+  await client.query(`WITH affected(chain_id, token_address, bucket_start) AS (VALUES ${placeholders})
+    INSERT INTO candles (chain_id, token_address, interval_seconds, bucket_start, open, high, low, close, quote_volume_raw)
+    SELECT a.chain_id, a.token_address, $${params.length + 1}::int, a.bucket_start,
+      x.open, x.high, x.low, x.close, x.quote_volume_raw
+    FROM affected a
+    CROSS JOIN LATERAL (
+      SELECT
+        (array_agg(b.open ORDER BY b.bucket_start ASC))[1] AS open,
+        (array_agg(b.high ORDER BY b.high::numeric DESC))[1] AS high,
+        (array_agg(b.low ORDER BY b.low::numeric ASC))[1] AS low,
+        (array_agg(b.close ORDER BY b.bucket_start DESC))[1] AS close,
+        sum(b.quote_volume_raw) AS quote_volume_raw
+      FROM candles b
+      WHERE b.chain_id = a.chain_id AND b.token_address = a.token_address
+        AND b.interval_seconds = 60
+        AND b.bucket_start >= a.bucket_start AND b.bucket_start < a.bucket_start + $${params.length + 1}::int
+      HAVING count(*) > 0
+    ) x
+    WHERE NOT EXISTS (
+      SELECT 1 FROM candle_unpriced_buckets u
+      WHERE u.chain_id = a.chain_id AND u.token_address = a.token_address
+        AND u.bucket_start >= a.bucket_start AND u.bucket_start < a.bucket_start + $${params.length + 1}::int
+    )
+    ON CONFLICT (chain_id, token_address, interval_seconds, bucket_start) DO UPDATE SET
+      open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low, close = EXCLUDED.close, quote_volume_raw = EXCLUDED.quote_volume_raw`,
+  [...params, intervalSeconds]);
+}
+
 /** Rebuild at most `limit` distinct minute buckets atomically; safe to retry after any crash. */
 // Newest buckets first: they are the ones a page is showing, and they are cheap (few trades); the old ones a price-round backfill marks dirty can each
 // mean rebuilding 100k trades and must not hold a live trade's candle back. Every bucket is still rebuilt.
@@ -143,8 +186,17 @@ export async function refreshDirtyCandles(pool: Pool, limit = 100): Promise<numb
     // The `candles` table is read only once its backfill has started (candle_cache_state has a row); before that nothing looks at it, and keeping it
     // current means re-reading a token's whole day of trades for every dirty minute (50,000 disk reads for 35 dirty minutes on the dev database),
     // which kept the USD candles the chart does read waiting for minutes.
-    const legacyCandlesInUse = (await client.query('SELECT 1 FROM candle_cache_state WHERE id = 1')).rows.length > 0;
-    if (legacyCandlesInUse) for (const intervalSeconds of CANDLE_INTERVALS) await rebuildInterval(client, dirty, intervalSeconds);
+    const cacheState = await client.query('SELECT backfill_complete FROM candle_cache_state WHERE id = 1');
+    const legacyCandlesInUse = cacheState.rows.length > 0;
+    const backfillComplete = cacheState.rows[0]?.backfill_complete === true;
+    if (legacyCandlesInUse) {
+      await rebuildInterval(client, dirty, 60);
+      for (const intervalSeconds of CANDLE_INTERVALS) {
+        if (intervalSeconds === 60) continue;
+        if (backfillComplete) await rollupCoarseIntervalFromMinutes(client, dirty, intervalSeconds);
+        else await rebuildInterval(client, dirty, intervalSeconds);
+      }
+    }
     await rebuildLaunchVolume(client, dirty);
     await rebuildUsdCandles(client, dirty);
     const { placeholders, params } = values(dirty);
